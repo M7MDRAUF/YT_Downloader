@@ -4,7 +4,10 @@
 # it, yt-dlp can fall back to fetching the scripts from GitHub at runtime, but
 # the bundled package is offline, deterministic, and version-pinned against the
 # installed yt-dlp. See https://github.com/yt-dlp/yt-dlp/wiki/EJS
-yt-dlp[default]>=2025.10.0
+#
+# This is only the floor for a fresh install: the GUI upgrades yt-dlp and every
+# package it depends on each time it starts (see updater.py).
+yt-dlp[default]>=2026.8.19
 
 # Optional: thumbnail preview support
-# Pillow>=10.0.0
+# Pillow>=12.3.0

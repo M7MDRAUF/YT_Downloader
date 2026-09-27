@@ -15,21 +15,22 @@ requires-python = ">=3.11"
 authors = [{ name = "M7MDRAUF" }]
 # yt-dlp[default] pulls in yt-dlp-ejs (EJS challenge solver scripts) which is
 # required for YouTube downloads on modern yt-dlp releases. See README.md.
-dependencies = ["yt-dlp[default]>=2025.10.0"]
+# A floor only: the GUI upgrades this whole tree on every start (updater.py).
+dependencies = ["yt-dlp[default]>=2026.8.19"]
 
 [project.optional-dependencies]
-thumbnails = ["Pillow>=10.0.0"]
+thumbnails = ["Pillow>=12.3.0"]
 dev = [
-    "ruff>=0.15.0",
-    "mypy>=1.15.0",
-    "pytest>=8.0.0",
-    "pytest-cov>=6.0.0",
-    "bandit>=1.9.0",
-    "pip-audit>=2.9.0",
-    "vulture>=2.14",
+    "ruff>=0.16.9",
+    "mypy>=2.3.1",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "bandit>=1.9.4",
+    "pip-audit>=2.10.1",
+    "vulture>=2.16",
     # Without this mypy falls back to ignore_missing_imports for yt_dlp, so CI
     # and a developer machine that happens to have the stubs disagree.
-    "types-yt-dlp",
+    "types-yt-dlp>=2026.8.19.20260912",
 ]
 
 [project.scripts]
