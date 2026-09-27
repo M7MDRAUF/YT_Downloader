@@ -193,6 +193,31 @@ class TestRunUpdateWithSplash:
         )
         assert result is CURRENT
 
+    def test_interrupted_splash_still_waits_for_pip(self) -> None:
+        # Ctrl+C in the console that started the app: the check is
+        # abandoned, but nothing (not the lock, not the error) goes until pip
+        # has stopped.
+        finished: list[bool] = []
+
+        def check_until_cancelled(
+            _progress: updater.Progress, cancel: threading.Event
+        ) -> UpdateResult:
+            finished.append(cancel.wait(10))
+            return UpdateResult(Outcome.SKIPPED, "Update check skipped")
+
+        class InterruptedSplash:
+            def __init__(self, cancel: threading.Event) -> None:
+                pass
+
+            def run(self, events: launcher.Events) -> None:
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            launcher.run_update_with_splash(
+                update=check_until_cancelled, splash_factory=InterruptedSplash
+            )
+        assert finished == [True]
+
     def test_crashing_update_still_releases_the_splash(self) -> None:
         def crash(_progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
             raise RuntimeError("boom")
@@ -264,6 +289,19 @@ class TestMain:
         with pytest.raises(RuntimeError, match="Tcl crashed"):
             launcher.main([], update=lambda _argv: None, load_app=lambda: crashing_app)
         assert held_locks[0].closed
+
+    def test_update_that_raises_still_opens_the_app(self, lock_path: pathlib.Path) -> None:
+        # A bug in the update path must cost the update, not the app.
+        def broken_update(_argv: Sequence[str]) -> UpdateResult | None:
+            raise RuntimeError("state file unreadable")
+
+        opened: list[UpdateResult | None] = []
+        code = launcher.main([], update=broken_update, load_app=lambda: opened.append)
+        assert code == 0
+        assert len(opened) == 1
+        assert opened[0] is not None
+        assert opened[0].outcome is Outcome.FAILED
+        assert "state file unreadable" in opened[0].message
 
     def test_app_that_cannot_load_is_reported(
         self, lock_path: pathlib.Path, messages: list[tuple[str, str, bool]]

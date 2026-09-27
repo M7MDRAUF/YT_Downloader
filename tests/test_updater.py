@@ -29,12 +29,19 @@ def versions(mapping: dict[str, str]) -> Callable[[str], str | None]:
     return lambda name: normalised.get(canonical(name))
 
 
-def run_update(pip: FakePip, **kwargs: object) -> UpdateResult:
+def run_update(
+    pip: FakePip,
+    progress: updater.Progress | None = None,
+    cancel: threading.Event | None = None,
+    state_path: str | None = None,
+) -> UpdateResult:
     return updater.update_dependencies(
+        progress,
+        cancel,
         runner=pip,
         version_of=pip.version_of,
         log_path=None,
-        **kwargs,  # type: ignore[arg-type]
+        state_path=state_path,
     )
 
 
@@ -98,6 +105,12 @@ class TestRuntimeRequirements:
         reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.4.10.235301.dev0"}))
         assert reqs == ["yt-dlp[default]>=2026.4.10.235301.dev0"]
 
+    def test_nightly_channel_for_a_final_release(self) -> None:
+        # A stable release that outranked the nightlies still follows
+        # nightly: .dev0 below it admits pre-releases and never goes lower.
+        reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.9.20"}), nightly=True)
+        assert reqs == ["yt-dlp[default]>=2026.9.20.dev0"]
+
     def test_installed_optional_package_is_kept_current(self) -> None:
         reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.8.19", "pillow": "12.2.0"}))
         assert reqs == ["yt-dlp[default]", "Pillow"]
@@ -135,6 +148,16 @@ class TestCommands:
     def test_check_passes_every_requirement(self) -> None:
         cmd = updater.build_check_command(["yt-dlp[default]", "Pillow"], "r.json")
         assert cmd[-2:] == ["yt-dlp[default]", "Pillow"]
+
+    def test_check_and_install_take_wheels_only(self) -> None:
+        # Resolving a source-only release runs its build code, unattended.
+        assert "--only-binary=:all:" in updater.build_check_command(["yt-dlp"], "r.json")
+        assert "--only-binary=:all:" in updater.build_install_command([("yt-dlp", "1")])
+
+    def test_rollback_may_reinstall_a_source_release(self) -> None:
+        # The version being restored may exist only as a source release.
+        cmd = updater.build_install_command([("brotli", "1.1.0")], wheels_only=False)
+        assert "--only-binary=:all:" not in cmd
 
     def test_install_applies_exactly_the_checked_versions(self) -> None:
         cmd = updater.build_install_command([("yt-dlp", "2026.8.19"), ("certifi", "2026.7.22")])
@@ -247,6 +270,20 @@ class TestRunCommand:
         assert not result.cancelled
         assert not result.ok
 
+    def test_pip_cannot_be_redirected_by_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # PIP_TARGET / PIP_USER would install somewhere this app never imports from.
+        monkeypatch.setenv("PIP_TARGET", "somewhere-else")
+        monkeypatch.setenv("PIP_PREFIX", "somewhere-else")
+        monkeypatch.setenv("PIP_USER", "1")
+        code = (
+            "import os; print(os.environ.get('PIP_TARGET'), os.environ.get('PIP_PREFIX'),"
+            " os.environ.get('PIP_USER'))"
+        )
+        result = updater.run_command([sys.executable, "-c", code])
+        assert result.stdout.split() == ["None", "None", "0"]
+
     def test_missing_program_is_a_result_not_an_exception(self, tmp_path: pathlib.Path) -> None:
         result = updater.run_command([str(tmp_path / "no-such-program")])
         assert result.returncode is None
@@ -319,6 +356,16 @@ class TestUpdateDependencies:
         )
         result = run_update(pip)
         assert result.message == "Updated yt-dlp 2, certifi 2, idna 2 and 2 more"
+
+    def test_source_only_release_is_never_built(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.8.19", "brotli": "1.2.0"},
+            latest={"yt-dlp": "2026.8.19", "brotli": "1.2.0"},
+            sdist_only={"brotli": "1.3.0"},  # its wheels are not uploaded yet
+        )
+        assert run_update(pip).outcome is Outcome.CURRENT
+        assert pip.builds == []
+        assert pip.installed["brotli"] == "1.2.0"
 
     def test_report_is_read_as_utf8(self) -> None:
         # pip writes the report as UTF-8 whatever the locale. Opening it with
@@ -398,6 +445,29 @@ class TestUpdateDependencies:
         assert result.outcome is Outcome.SKIPPED
         assert pip.installed == {"yt-dlp": "2026.6.9"}
 
+    def test_skip_pressed_as_the_check_finishes_is_honoured(self) -> None:
+        # The splash already says "Skipping"; pip exiting 0 a moment later
+        # must not start an install that can no longer be skipped.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        cancel = threading.Event()
+
+        def check_then_skip(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel_event: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel_event, stop_when)
+            cancel.set()
+            return result
+
+        result = updater.update_dependencies(
+            None, cancel, runner=check_then_skip, version_of=pip.version_of, log_path=None
+        )
+        assert result.outcome is Outcome.SKIPPED
+        assert pip.kinds() == ["check"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
     # -- installing ---------------------------------------------------------
 
     def test_skip_is_ignored_once_pip_is_installing(self) -> None:
@@ -459,6 +529,34 @@ class TestUpdateDependencies:
         assert pip.installed == {"certifi": "2026.2.25", "yt-dlp": "2026.8.19"}
         assert result.changes == (PackageChange("yt-dlp", "2026.6.9", "2026.8.19"),)
 
+    def test_install_that_lands_outside_this_python_is_not_reported_as_updated(
+        self,
+    ) -> None:
+        # pip configured with target/prefix in pip.ini reports success, but
+        # the app keeps importing the old versions.
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            redirect_installs=True,
+        )
+        result = run_update(pip)
+        assert result.outcome is Outcome.FAILED
+        assert "target" in result.message
+        assert result.changes == ()
+
+    def test_self_test_failure_with_a_partial_rollback(self) -> None:
+        pip = FakePip(
+            installed={"certifi": "2026.2.25", "yt-dlp": "2026.6.9"},
+            latest={"certifi": "2026.7.22", "yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+            failing_pins={"certifi==2026.2.25"},
+        )
+        result = run_update(pip)
+        assert result.outcome is Outcome.FAILED
+        assert "partly rolled back" in result.message
+        assert pip.installed == {"certifi": "2026.7.22", "yt-dlp": "2026.6.9"}
+        assert result.changes == (PackageChange("certifi", "2026.2.25", "2026.7.22"),)
+
     def test_broken_release_is_rolled_back(self) -> None:
         pip = FakePip(
             installed={"yt-dlp": "2026.6.9", "certifi": "2026.2.25"},
@@ -468,6 +566,18 @@ class TestUpdateDependencies:
         result = run_update(pip)
         assert result.outcome is Outcome.ROLLED_BACK
         assert pip.installed == {"yt-dlp": "2026.6.9", "certifi": "2026.2.25"}
+
+    def test_rollback_restores_a_version_that_exists_only_as_source(self) -> None:
+        # The brotli being replaced was built here from its source release;
+        # wheels-only would make it impossible to put back.
+        pip = FakePip(
+            installed={"brotli": "1.1.0", "yt-dlp": "2026.6.9"},
+            latest={"brotli": "1.2.0", "yt-dlp": "2026.8.19"},
+            sdist_only={"brotli": "1.1.0"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        assert run_update(pip).outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"brotli": "1.1.0", "yt-dlp": "2026.6.9"}
 
     def test_failed_rollback_is_reported_as_broken(self) -> None:
         pip = FakePip(
@@ -516,6 +626,94 @@ class TestUpdateDependencies:
         assert result.outcome is Outcome.UPDATED
 
 
+class TestNightlyChannel:
+    def test_survives_a_stable_release_that_outranks_the_nightlies(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # pip takes the highest allowed version, so a stable release made
+        # after the last nightly gets installed. The next nightly must still
+        # be picked up afterwards.
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.9.16.232951.dev0"},
+            latest={"yt-dlp": "2026.9.20"},
+            prereleases={"yt-dlp": "2026.9.16.232951.dev0"},
+        )
+        run_update(pip, state_path=state)
+        assert pip.installed["yt-dlp"] == "2026.9.20"
+        pip.prereleases["yt-dlp"] = "2026.9.21.232951.dev0"  # the next night's build
+        run_update(pip, state_path=state)
+        assert pip.installed["yt-dlp"] == "2026.9.21.232951.dev0"
+
+    def test_installing_stable_by_hand_leaves_the_nightly_channel(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.9.16.232951.dev0"},
+            latest={"yt-dlp": "2026.9.20"},
+            prereleases={"yt-dlp": "2026.9.16.232951.dev0"},
+        )
+        run_update(pip, state_path=state)
+        pip.installed["yt-dlp"] = "2026.9.22"  # the user's own pip install
+        pip.latest["yt-dlp"] = "2026.9.22"
+        pip.prereleases["yt-dlp"] = "2026.9.23.232951.dev0"
+        run_update(pip, state_path=state)
+        assert pip.installed["yt-dlp"] == "2026.9.22"
+        pip.prereleases["yt-dlp"] = "2026.9.24.232951.dev0"
+        run_update(pip, state_path=state)  # and it stays on stable afterwards
+        assert pip.installed["yt-dlp"] == "2026.9.22"
+
+    def test_unreadable_state_is_ignored(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        state.write_text("{corrupt", encoding="utf-8")
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
+
+
+class TestBrokenUpdateIsNotRetried:
+    """A release that fails its self-test would otherwise cost an install,
+    a rollback and two self-tests on every start until the next release."""
+
+    @staticmethod
+    def _broken_once(state: str) -> FakePip:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        assert run_update(pip, state_path=state).outcome is Outcome.ROLLED_BACK
+        pip.calls.clear()
+        return pip
+
+    def test_the_same_update_is_held_back(self, tmp_path: pathlib.Path) -> None:
+        pip = self._broken_once(str(tmp_path / "state.json"))
+        result = run_update(pip, state_path=str(tmp_path / "state.json"))
+        assert result.outcome is Outcome.HELD_BACK
+        assert "yt-dlp 2026.8.19" in result.message
+        assert pip.kinds() == ["check"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_a_newer_release_is_tried(self, tmp_path: pathlib.Path) -> None:
+        pip = self._broken_once(str(tmp_path / "state.json"))
+        pip.latest["yt-dlp"] = "2026.8.20"  # the fix
+        result = run_update(pip, state_path=str(tmp_path / "state.json"))
+        assert result.outcome is Outcome.UPDATED
+        assert pip.installed == {"yt-dlp": "2026.8.20"}
+
+    def test_a_failed_install_is_retried(self, tmp_path: pathlib.Path) -> None:
+        # Unlike a broken release, a locked file is usually gone next time.
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            failing_pins={"yt-dlp==2026.8.19"},
+        )
+        assert run_update(pip, state_path=state).outcome is Outcome.FAILED
+        pip.failing_pins.clear()
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+
 class TestSeverity:
     """How loudly the GUI reports each outcome."""
 
@@ -529,6 +727,7 @@ class TestSeverity:
             (Outcome.CHECK_FAILED, "warn"),
             (Outcome.FAILED, "warn"),
             (Outcome.ROLLED_BACK, "warn"),
+            (Outcome.HELD_BACK, "warn"),
             (Outcome.BROKEN, "error"),
         ],
     )
@@ -548,7 +747,7 @@ class TestUnavailableReason:
         monkeypatch.delitem(sys.modules, "yt_dlp", raising=False)
         monkeypatch.delattr(sys, "frozen", raising=False)
         monkeypatch.setattr(updater, "_pip_available", lambda: True)
-        monkeypatch.setattr(updater, "_externally_managed", lambda: False)
+        monkeypatch.setattr(updater, "_in_virtualenv", lambda: True)
         monkeypatch.setattr(updater, "_installed_from_source", lambda _name: False)
 
     def test_normal_environment_can_be_updated(self) -> None:
@@ -561,16 +760,21 @@ class TestUnavailableReason:
     def test_yt_dlp_already_loaded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Replacing files under a running import mixes old and new modules,
         # and Windows refuses to replace a loaded .pyd at all.
+        # It only happens when something imported gui first -- a launcher
+        # script from before the entry point moved -- so say how to fix that.
         monkeypatch.setitem(sys.modules, "yt_dlp", object())
-        assert "already loaded" in (updater.unavailable_reason() or "")
+        assert "reinstall" in (updater.unavailable_reason() or "")
 
     def test_no_pip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(updater, "_pip_available", lambda: False)
         assert "pip" in (updater.unavailable_reason() or "")
 
-    def test_os_managed_python(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(updater, "_externally_managed", lambda: True)
-        assert "package manager" in (updater.unavailable_reason() or "")
+    def test_shared_python(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Eagerly upgrading requests, urllib3 and the rest would change
+        # packages other programs use, and pip checks no other package's
+        # requirements for these commands.
+        monkeypatch.setattr(updater, "_in_virtualenv", lambda: False)
+        assert "virtual environment" in (updater.unavailable_reason() or "")
 
     def test_yt_dlp_installed_from_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(updater, "_installed_from_source", lambda name: name == "yt-dlp")
@@ -578,29 +782,17 @@ class TestUnavailableReason:
 
 
 class TestEnvironmentProbes:
-    def test_externally_managed_python(
+    def test_virtual_environment_is_recognised(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
     ) -> None:
-        (tmp_path / "EXTERNALLY-MANAGED").write_text("[externally-managed]\n", encoding="utf-8")
-        monkeypatch.setattr(updater.sysconfig, "get_path", lambda _name: str(tmp_path))
-        monkeypatch.setattr(sys, "prefix", sys.base_prefix)
-        assert updater._externally_managed() is True
-
-    def test_virtualenv_is_never_externally_managed(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-    ) -> None:
-        # PEP 668 applies to the OS interpreter, not to a venv built from it.
-        (tmp_path / "EXTERNALLY-MANAGED").write_text("[externally-managed]\n", encoding="utf-8")
-        monkeypatch.setattr(updater.sysconfig, "get_path", lambda _name: str(tmp_path))
         monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
-        assert updater._externally_managed() is False
+        assert updater._in_virtualenv() is True
 
-    def test_no_marker_is_not_externally_managed(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    def test_base_interpreter_is_not_a_virtual_environment(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(updater.sysconfig, "get_path", lambda _name: str(tmp_path))
         monkeypatch.setattr(sys, "prefix", sys.base_prefix)
-        assert updater._externally_managed() is False
+        assert updater._in_virtualenv() is False
 
     def test_index_install_is_not_from_source(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -625,6 +817,17 @@ class TestEnvironmentProbes:
 
     def test_installed_version_of_a_missing_package(self) -> None:
         assert updater.installed_version("no-such-distribution-xyz") is None
+
+    def test_installed_version_survives_unreadable_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A failed install can leave a half-written dist-info behind; the
+        # rollback that follows must still get to run.
+        def unreadable(_name: str) -> str:
+            raise OSError("half-written dist-info")
+
+        monkeypatch.setattr(updater.importlib.metadata, "version", unreadable)
+        assert updater.installed_version("yt-dlp") is None
 
 
 def _fake_distribution(root: pathlib.Path, name: str, direct_url: str | None) -> None:

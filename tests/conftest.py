@@ -107,6 +107,18 @@ def _no_browser_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_update_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep the updater's log and state out of the real data directory."""
+    import updater
+
+    scratch = tmp_path_factory.mktemp("update-files")
+    monkeypatch.setattr(updater, "LOG_FILE", str(scratch / "update.log"))
+    monkeypatch.setattr(updater, "STATE_FILE", str(scratch / "update_state.json"))
+
+
 @pytest.fixture
 def real_cookie_probe(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Restore the genuine ``get_cookies_browser`` for tests that target it.

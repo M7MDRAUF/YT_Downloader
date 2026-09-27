@@ -50,7 +50,7 @@ startup.
 
 ### It installs updates from PyPI every time the GUI starts
 
-Before the main window opens, `updater.py` runs pip in the same Python
+Before the main window opens, `updater.py` runs pip in the app's virtual
 environment to upgrade yt-dlp, everything in its `[default]` dependency tree,
 and Pillow if it is installed. That is new third-party code, installed and then
 imported **without asking each time**. You are trusting:
@@ -70,17 +70,27 @@ What limits the blast radius:
 - The update checks with `pip install --dry-run` first and then installs exactly
   the versions that check chose (`--no-deps`, `name==version`). It never uses
   `--pre`, which would pull pre-releases of every package.
+- **Wheels only** (`--only-binary=:all:`): no package is built from source, so
+  no setup script or build backend from PyPI runs — not even while the check
+  resolves metadata. A release without a wheel for your platform is skipped.
+  (Rolling back may reinstall a previous version from source if that is how
+  it was installed.)
 - It only adds what the app needs: yt-dlp itself if it is missing, and whatever
   a new yt-dlp release newly requires. Pillow and yt-dlp's optional extras
   (`curl-cffi`, `deno`, `secretstorage`) are upgraded only when already
   installed.
 - After installing, yt-dlp is imported in a separate process. If that fails, or
   pip stops part-way, the previous versions are reinstalled.
-- It stays out of environments it should not touch: a packaged (frozen) build,
-  an OS-managed interpreter (PEP 668), and a yt-dlp installed from a VCS, a
-  local path, or a direct URL.
+- It only modifies a **virtual environment**. A Python shared with other
+  programs (the system interpreter, a conda base environment, a PEP 668 distro
+  Python) is left alone: pip does not check other packages' requirements for
+  these commands, so eager upgrades there could break them silently. It also
+  skips packaged (frozen) builds and a yt-dlp installed from a VCS, a local
+  path, or a direct URL.
 - pip runs with `--no-input` and a closed stdin, so it cannot stop and wait for
-  credentials.
+  credentials. `PIP_TARGET`, `PIP_PREFIX`, `PIP_ROOT` and `PIP_USER` are
+  removed from its environment, and an install that still lands outside the
+  running Python (a `target=` in pip.ini) is reported, not claimed as done.
 
 To turn it off, untick **Update yt-dlp & dependencies at startup** in the GUI,
 start it with `--no-update`, or set `YT_DOWNLOADER_NO_UPDATE=1`. The last run's

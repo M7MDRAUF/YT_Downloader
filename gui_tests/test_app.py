@@ -8,6 +8,7 @@ import pytest
 import config
 import gui
 import launcher
+import updater
 from gui_tests.helpers import find_widget
 from theme import TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
@@ -102,6 +103,11 @@ class TestLauncherHandsOverToTheWindow:
             self.after(300, self.destroy)
             real_mainloop(self, n)
 
+        def pip_must_not_run(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("--no-update ran the update")
+
+        # If the flag ever broke, fail here instead of running pip for real.
+        monkeypatch.setattr(updater, "update_dependencies", pip_must_not_run)
         monkeypatch.setattr(gui.App, "mainloop", mainloop_briefly)
         assert launcher.main(["--no-update"]) == 0  # real startup_update decides
         assert opened[0].startswith("Ready \u2014 EJS solver:")

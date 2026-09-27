@@ -92,24 +92,49 @@ class TestRunUpdateWithTheRealSplash:
     """The worker thread and the Tk main loop together, as at startup."""
 
     def test_progress_from_the_worker_reaches_the_window(self) -> None:
-        shown: list[str] = []
+        # A handshake, not a sleep: the worker holds its result until the
+        # window has shown its progress, however slow the machine is.
+        shown: list[tuple[str, str]] = []
+        seen = threading.Event()
 
         def update(progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
-            progress("Checking for updates\u2026", True)
-            time.sleep(0.3)
             progress("Installing 1 update: yt-dlp\u2026", False)
-            time.sleep(0.3)
+            assert seen.wait(10), "the window never showed the progress"
             return CURRENT
 
         def watched_splash(cancel: threading.Event) -> launcher.UpdateSplash:
             window = launcher.UpdateSplash(cancel)
-            window.root.after(450, lambda: shown.append(window.status_var.get()))
+
+            def look() -> None:
+                if window.status_var.get() != "Installing 1 update: yt-dlp\u2026":
+                    window.root.after(20, look)
+                    return
+                shown.append((window.status_var.get(), str(window.skip_btn["state"])))
+                seen.set()
+
+            window.root.after(20, look)
             return window
 
         assert (
             launcher.run_update_with_splash(update=update, splash_factory=watched_splash) is CURRENT
         )
-        assert shown == ["Installing 1 update: yt-dlp\u2026"]
+        assert shown == [("Installing 1 update: yt-dlp\u2026", "disabled")]
+
+    def test_a_bad_progress_event_does_not_stall_the_window(
+        self, destroy_later: Callable[[tk.Misc], None]
+    ) -> None:
+        # If one event breaks show(), polling must go on: a window that
+        # never sees "done" (and ignores close during an install) would
+        # keep the app from opening at all.
+        window = launcher.UpdateSplash(threading.Event())
+        destroy_later(window.root)
+        window.root.report_callback_exception = lambda *_exc: None  # type: ignore[method-assign]
+        events: launcher.Events = queue.Queue()
+        events.put(("progress", ("a message without its skippable flag",)))
+        window.root.after(300, lambda: events.put(("done", CURRENT)))
+        window.root.after(5000, window.root.destroy)  # the safety net if it stalls
+        window.run(events)
+        assert events.empty(), "the window stopped polling and never saw done"
 
     def test_skip_ends_a_check_that_hangs(self) -> None:
         # pip stuck on a dead network: Skip has to get the user to the app.

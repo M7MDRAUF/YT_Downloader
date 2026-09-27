@@ -118,12 +118,17 @@ def run_update_with_splash(
     except tk.TclError:
         splash = None  # no display: update without a window
     worker.start()
-    if splash is not None:
-        with contextlib.suppress(tk.TclError):  # the window died: carry on without it
-            splash.run(events)
-    # Never hand over to the GUI while pip may still be running, even if the
-    # window went away early.
-    worker.join()
+    try:
+        if splash is not None:
+            with contextlib.suppress(tk.TclError):  # the window died: carry on without it
+                splash.run(events)
+    except BaseException:
+        cancel.set()  # e.g. Ctrl+C in the console: abandon the check (an install finishes)
+        raise
+    finally:
+        # Never hand over to the GUI — or, via main(), give up the lock —
+        # while pip may still be running, even if the window went away early.
+        worker.join()
     return results[0]
 
 
@@ -222,17 +227,25 @@ class UpdateSplash:
         self.root.mainloop()
 
     def _poll(self, events: Events) -> None:
+        done = False
         try:
-            while True:
+            while not done:
                 kind, payload = events.get_nowait()
                 if kind == "done":
-                    self.progress.stop()
-                    self.root.destroy()
-                    return
-                self.show(*payload)
+                    done = True
+                else:
+                    self.show(*payload)
         except queue.Empty:
             pass
-        self.root.after(_POLL_MS, self._poll, events)
+        finally:
+            # Even when show() raises: a poll that stops rescheduling never
+            # sees "done", and a splash that cannot be closed during an
+            # install would then keep the app from ever opening.
+            if done:
+                self.progress.stop()
+                self.root.destroy()
+            else:
+                self.root.after(_POLL_MS, self._poll, events)
 
     def show(self, message: str, skippable: bool) -> None:
         self._skippable = skippable
@@ -289,7 +302,10 @@ def main(
         )
         return 0
     try:
-        result = update(args)
+        try:
+            result = update(args)
+        except Exception as exc:  # a bug here must cost the update, not the app
+            result = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
         try:
             run_app = load_app()
         except Exception as exc:

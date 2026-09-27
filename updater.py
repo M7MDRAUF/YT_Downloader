@@ -12,9 +12,14 @@ the part that changes nothing:
 1. **check** — ``pip install --dry-run --report``: resolve the newest versions
    and list what would change. Safe to kill, so Skip and the timeout apply.
 2. **install** — install exactly the versions the check chose, then import
-   yt-dlp in a fresh interpreter. If that self-test fails, put the previous
-   versions back. pip is never killed here: an interrupted install can leave a
-   package half removed.
+   yt-dlp in a fresh interpreter. If pip fails part-way or that self-test
+   fails, put the previous versions back. Skip cannot stop this phase: an
+   interrupted install can leave a package half removed. Only a last-resort
+   timeout (``INSTALL_TIMEOUT``) ends a pip that has stopped responding.
+
+Both phases take wheels only: resolving a source-only release runs its build
+code, which an unattended update must never do. Only a virtual environment
+is updated — a Python shared with other programs is left alone.
 
 Standard library only: this module is imported before any third-party package.
 """
@@ -29,7 +34,6 @@ import os
 import re
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import threading
 import time
@@ -38,11 +42,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import IO, Any, Protocol
 
-from config import DATA_DIR
+from config import DATA_DIR, atomic_write_json
 
 DISABLE_FLAG = "--no-update"
 DISABLE_ENV = "YT_DOWNLOADER_NO_UPDATE"
 LOG_FILE = os.path.join(DATA_DIR, "update.log")
+# What the next start needs to know: the nightly channel (see
+# _follows_nightly) and an update that failed its self-test.
+STATE_FILE = os.path.join(DATA_DIR, "update_state.json")
 
 # The check only reads the index, so it can be given up on; pip's own
 # --timeout/--retries below bound each network call inside it.
@@ -56,6 +63,10 @@ SELF_TEST_TIMEOUT = 120.0
 
 _POLL_SECONDS = 0.1
 
+# Resolved when called, not when defined, so tests can redirect LOG_FILE and
+# STATE_FILE away from the real data directory.
+_DEFAULT_PATH: Any = object()
+
 # yt-dlp extras whose packages are optional: kept current *through the extra*
 # (so yt-dlp's own version caps apply) but only when the user installed them.
 _OPTIONAL_YT_DLP_EXTRAS: dict[str, str] = {
@@ -65,6 +76,11 @@ _OPTIONAL_YT_DLP_EXTRAS: dict[str, str] = {
 }
 # The app's own optional packages: upgraded when present, never installed.
 _OPTIONAL_PACKAGES = ("Pillow",)
+
+# A source-only release would run its build code during the check and try
+# to compile during the install. Without a wheel, pip keeps the installed
+# version instead.
+_WHEELS_ONLY = "--only-binary=:all:"
 
 _PIP_ARGS = (
     "--disable-pip-version-check",
@@ -106,6 +122,7 @@ class Outcome(StrEnum):
     FAILED = "failed"  # some or all installs failed; what is installed still works
     ROLLED_BACK = "rolled back"  # an update failed its self-test and was undone
     BROKEN = "broken"  # an update failed its self-test and could not be undone
+    HELD_BACK = "held back"  # the same update failed its self-test last time
 
 
 _SEVERITY: dict[Outcome, str] = {
@@ -117,6 +134,7 @@ _SEVERITY: dict[Outcome, str] = {
     Outcome.FAILED: "warn",
     Outcome.ROLLED_BACK: "warn",
     Outcome.BROKEN: "error",
+    Outcome.HELD_BACK: "warn",
 }
 
 
@@ -192,11 +210,22 @@ def unavailable_reason() -> str | None:
     if getattr(sys, "frozen", False):
         return "Auto-update is not available in a packaged build"
     if "yt_dlp" in sys.modules:
-        return "Auto-update skipped: yt-dlp was already loaded (restart the app to update)"
+        # Only a launcher script from before yt-downloader-gui moved to
+        # launcher:main imports gui (and so yt-dlp) first.
+        return (
+            "Auto-update skipped: started by an old launcher script"
+            " \u2014 reinstall the app (pip install .) to enable it"
+        )
+    if not _in_virtualenv():
+        # Eagerly upgrading requests, urllib3 and the rest would change
+        # packages other programs use, and pip checks no other package's
+        # requirements for these commands. It also covers PEP 668 Pythons.
+        return (
+            "Auto-update runs only in a virtual environment:"
+            " this Python is shared with other programs"
+        )
     if not _pip_available():
         return "Auto-update unavailable: pip is not installed for this Python"
-    if _externally_managed():
-        return "Auto-update unavailable: this Python is managed by the OS package manager"
     if _installed_from_source("yt-dlp"):
         return "Auto-update skipped: yt-dlp was installed from source, not from PyPI"
     return None
@@ -206,12 +235,9 @@ def _pip_available() -> bool:
     return importlib.util.find_spec("pip") is not None
 
 
-def _externally_managed() -> bool:
-    """PEP 668: pip refuses to modify a distro's Python outside a virtualenv."""
-    if sys.prefix != sys.base_prefix:
-        return False
-    stdlib = sysconfig.get_path("stdlib")
-    return bool(stdlib) and os.path.isfile(os.path.join(stdlib, "EXTERNALLY-MANAGED"))
+def _in_virtualenv() -> bool:
+    """True in a venv/virtualenv: an environment of the app's own."""
+    return sys.prefix != sys.base_prefix
 
 
 def _installed_from_source(name: str) -> bool:
@@ -237,7 +263,7 @@ def installed_version(name: str) -> str | None:
     importlib.invalidate_caches()
     try:
         return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
+    except Exception:  # absent, or a half-written dist-info after a failed install
         return None
 
 
@@ -255,17 +281,25 @@ def canonical_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def runtime_requirements(version_of: VersionLookup = installed_version) -> list[str]:
-    """The requirement strings whose whole dependency tree gets upgraded."""
+def runtime_requirements(
+    version_of: VersionLookup = installed_version, nightly: bool | None = None
+) -> list[str]:
+    """The requirement strings whose whole dependency tree gets upgraded.
+
+    *nightly* defaults to "the installed yt-dlp is a pre-release".
+    """
     extras = ["default"]
     extras += [extra for extra, dist in _OPTIONAL_YT_DLP_EXTRAS.items() if version_of(dist)]
     yt_dlp = f"yt-dlp[{','.join(extras)}]"
     current = version_of("yt-dlp")
-    if current and is_prerelease(current):
-        # Stay on the nightly channel. A specifier that names a pre-release
-        # lets pip consider pre-releases for yt-dlp alone; --pre would pull
-        # alphas of urllib3, requests and everything else as well.
-        yt_dlp += f">={current}"
+    if nightly is None:
+        nightly = current is not None and is_prerelease(current)
+    if current and nightly:
+        # A specifier that names a pre-release lets pip consider
+        # pre-releases for yt-dlp alone; --pre would pull alphas of urllib3,
+        # requests and everything else. For a final release, .dev0 of the
+        # same version is the lowest pre-release that is no downgrade.
+        yt_dlp += f">={current if is_prerelease(current) else current + '.dev0'}"
     return [yt_dlp, *(name for name in _OPTIONAL_PACKAGES if version_of(name))]
 
 
@@ -285,20 +319,28 @@ def build_check_command(requirements: Sequence[str], report_path: str) -> list[s
         "--quiet",
         "--report",
         report_path,
+        _WHEELS_ONLY,
         *_PIP_ARGS,
         *requirements,
     ]
 
 
-def build_install_command(pins: Sequence[tuple[str, str]]) -> list[str]:
+def build_install_command(
+    pins: Sequence[tuple[str, str]], *, wheels_only: bool = True
+) -> list[str]:
     """pip installing exactly *pins*. --no-deps: the check already resolved the
-    full set, and a second resolution could pick different versions."""
+    full set, and a second resolution could pick different versions.
+
+    A rollback passes ``wheels_only=False``: the version it restores may
+    exist only as a source release, built here the first time.
+    """
     return [
         sys.executable,
         "-m",
         "pip",
         "install",
         "--no-deps",
+        *([_WHEELS_ONLY] if wheels_only else []),
         *_PIP_ARGS,
         *(f"{name}=={version}" for name, version in pins),
     ]
@@ -330,6 +372,11 @@ def run_command(
     """Run *cmd*, killing it on *timeout*, when *cancel* is set, or as soon as
     a line of its stderr satisfies *stop_when*. Never raises."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PIP_NO_INPUT="1")
+    # Settings that would install somewhere this interpreter never imports
+    # from. (The same keys in pip.ini are caught after the install.)
+    for key in ("PIP_TARGET", "PIP_PREFIX", "PIP_ROOT"):
+        env.pop(key, None)
+    env["PIP_USER"] = "0"
     try:
         proc = subprocess.Popen(
             list(cmd),
@@ -400,10 +447,19 @@ def update_dependencies(
     *,
     runner: Runner = run_command,
     version_of: VersionLookup = installed_version,
-    log_path: str | None = LOG_FILE,
+    log_path: str | None = _DEFAULT_PATH,
+    state_path: str | None = _DEFAULT_PATH,
 ) -> UpdateResult:
     """Upgrade the runtime dependency tree. Never raises: the app must start
-    whatever happens here, so every failure becomes a result."""
+    whatever happens here, so every failure becomes a result.
+
+    *log_path* and *state_path* default to LOG_FILE and STATE_FILE; None
+    turns either off.
+    """
+    log_path = LOG_FILE if log_path is _DEFAULT_PATH else log_path
+    state_path = STATE_FILE if state_path is _DEFAULT_PATH else state_path
+    state = _read_state(state_path) if state_path else {}
+    before = dict(state)
     log = _UpdateLog()
     try:
         result = _update(
@@ -412,12 +468,40 @@ def update_dependencies(
             runner,
             version_of,
             log,
+            state,
         )
     except Exception as exc:
         result = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
+        state = before  # half-updated bookkeeping is worse than none
+    if state_path and state != before:
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            atomic_write_json(state_path, state)
     if log_path:
         log.write(log_path, result)
     return result
+
+
+def _read_state(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _follows_nightly(current: str | None, state: Mapping[str, Any]) -> bool:
+    """Whether yt-dlp is on the nightly channel.
+
+    pip takes the highest version a specifier allows, so a stable release
+    made after the last nightly replaces the nightly. That release is
+    remembered as the "nightly holdover": while it is still installed, the
+    channel is still nightly. A different final release means the user
+    installed stable on purpose.
+    """
+    if current is None:
+        return False
+    return is_prerelease(current) or current == state.get("nightly_holdover")
 
 
 def _update(
@@ -426,16 +510,20 @@ def _update(
     runner: Runner,
     version_of: VersionLookup,
     log: "_UpdateLog",
+    state: dict[str, Any],
 ) -> UpdateResult:
+    nightly = _follows_nightly(version_of("yt-dlp"), state)
     progress("Checking for updates\u2026", True)
     with tempfile.TemporaryDirectory(prefix="yt-downloader-update-") as tmp:
         report_path = os.path.join(tmp, "report.json")
-        cmd = build_check_command(runtime_requirements(version_of), report_path)
+        cmd = build_check_command(runtime_requirements(version_of, nightly), report_path)
         # Any connection failure already means "could not check", so stop
         # there rather than wait for pip to fail on every package in turn.
         check = runner(cmd, CHECK_TIMEOUT, cancel, lambda line: _NETWORK_TROUBLE in line)
         log.add("check", cmd, check)
-        if check.cancelled:
+        # A Skip that lands as pip exits cleanly still counts: the splash
+        # already says it is skipping, and the install cannot be skipped.
+        if check.cancelled or cancel.is_set():
             return UpdateResult(Outcome.SKIPPED, "Update check skipped")
         if not check.ok or _NETWORK_TROUBLE in check.stderr:
             return UpdateResult(
@@ -445,9 +533,32 @@ def _update(
         with open(report_path, encoding="utf-8") as f:
             pins = parse_report(f.read())
 
-    if not pins:
-        return UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
-    return _install(pins, progress, runner, version_of, log)
+    attempt = sorted([canonical_name(name), version] for name, version in pins)
+    if pins and state.get("held_back") == attempt:
+        # The same versions failed their self-test last time; installing,
+        # rolling back and testing twice again on every start helps nobody.
+        shown = _summarise([f"{name} {version}" for name, version in pins], 3)
+        return UpdateResult(
+            Outcome.HELD_BACK, f"Not reinstalling {shown}: it failed its self-test last time"
+        )
+    if pins:
+        result = _install(pins, progress, runner, version_of, log)
+    else:
+        result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+
+    # Remember what the next start needs. Only a self-test failure is held
+    # back: an install that failed (a locked file, the network) may work
+    # next time.
+    if result.outcome in (Outcome.ROLLED_BACK, Outcome.BROKEN):
+        state["held_back"] = attempt
+    else:
+        state.pop("held_back", None)
+    now = version_of("yt-dlp")
+    if nightly and now is not None and not is_prerelease(now):
+        state["nightly_holdover"] = now
+    else:
+        state.pop("nightly_holdover", None)
+    return result
 
 
 def _install(
@@ -468,6 +579,13 @@ def _install(
 
     progress("Verifying the update\u2026", False)
     if install.ok and _self_test(runner, log):
+        if any(version_of(name) != new for name, new in pins):
+            # pip.ini with target/prefix/root: pip succeeded, somewhere else.
+            return UpdateResult(
+                Outcome.FAILED,
+                "pip reported success, but the new versions are not in this Python"
+                " (check pip's target, prefix and root settings)",
+            )
         changes = _yt_dlp_first(PackageChange(name, before[name], new) for name, new in pins)
         return UpdateResult(Outcome.UPDATED, _describe(changes), changes)
 
@@ -511,7 +629,7 @@ def _restore(
         (name, old) for name, old in before.items() if old is not None and version_of(name) != old
     ]
     if previous:
-        cmd = build_install_command(previous)
+        cmd = build_install_command(previous, wheels_only=False)
         log.add("rollback", cmd, runner(cmd, INSTALL_TIMEOUT, None))
 
 

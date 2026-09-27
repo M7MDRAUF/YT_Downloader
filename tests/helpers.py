@@ -11,6 +11,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from packaging.version import Version
+
 from updater import CommandResult
 
 
@@ -152,15 +154,23 @@ class FakePip:
     - a resolve (``--report``) upgrades only what the options allow: nothing
       without ``--upgrade``, only the named packages unless the strategy is
       ``eager``, and pre-releases only for a requirement whose specifier names
-      one (or for everything under ``--pre``). Without ``--dry-run`` it also
-      installs, exactly like pip.
-    - a pinned install applies ``name==version`` in pip's own order — not
+      one (or for everything under ``--pre``) -- and then, like pip, it takes
+      the *highest* allowed version, so a stable release newer than the
+      newest nightly wins. A release in ``sdist_only`` has no wheel: without
+      ``--only-binary=:all:`` pip picks it when it is newest and runs its
+      build code to get its metadata (recorded in ``builds``). Without
+      ``--dry-run`` a resolve also installs, exactly like pip.
+    - a pinned install refuses a version in ``sdist_only`` under
+      ``--only-binary=:all:`` (no wheel to take), and otherwise
+      applies ``name==version`` in pip's own order — not
       the order given: unrelated requirements go in reverse name order
       (seen in a real run: yt-dlp, websockets, urllib3, ...) — and stops at
       the first pin listed in ``failing_pins``, keeping what it already
       applied.
     - the self-test (``python -c``) fails while any ``broken`` version is
       installed.
+    - with ``redirect_installs`` (pip configured with ``target``/``prefix``),
+      installs report success but land outside the environment.
 
     Offline, each index request costs seconds (Windows takes ~2s to refuse
     even a loopback connection), so ``index_requests`` counts how many the
@@ -170,6 +180,8 @@ class FakePip:
     installed: dict[str, str]
     latest: dict[str, str]
     prereleases: dict[str, str] = field(default_factory=dict)
+    sdist_only: dict[str, str] = field(default_factory=dict)
+    redirect_installs: bool = False
     broken: set[tuple[str, str]] = field(default_factory=set)
     failing_pins: set[str] = field(default_factory=set)
     offline: bool = False
@@ -177,6 +189,7 @@ class FakePip:
     check_times_out: bool = False
     calls: list[PipCall] = field(default_factory=list)
     index_requests: int = 0
+    builds: list[str] = field(default_factory=list)
 
     def version_of(self, name: str) -> str | None:
         return self.installed.get(canonical(name))
@@ -244,6 +257,7 @@ class FakePip:
             "--upgrade-strategy" in args and args[args.index("--upgrade-strategy") + 1] == "eager"
         )
         global_pre = "--pre" in args
+        wheels_only = "--only-binary=:all:" in args
 
         pins: list[tuple[str, str]] = []
         for name, stable in self.latest.items():
@@ -251,7 +265,14 @@ class FakePip:
             if installed is not None and (not upgrade or (not eager and name not in requested)):
                 continue  # already satisfied and pip was not asked to upgrade it
             wants_pre = global_pre or _names_prerelease(requested.get(name, ""))
-            target = self.prereleases.get(name, stable) if wants_pre else stable
+            candidates = [stable]
+            if wants_pre and name in self.prereleases:
+                candidates.append(self.prereleases[name])
+            if not wheels_only and name in self.sdist_only:
+                candidates.append(self.sdist_only[name])
+            target = max(candidates, key=Version)
+            if self.sdist_only.get(name) == target:
+                self.builds.append(f"{name}=={target}")  # setup code ran
             if installed != target:
                 pins.append((name, target))
 
@@ -274,7 +295,17 @@ class FakePip:
                     ),
                 )
             name, _, version = pin.partition("==")
-            self.installed[canonical(name)] = version
+            if "--only-binary=:all:" in args and self.sdist_only.get(canonical(name)) == version:
+                return CommandResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ERROR: Could not find a version that satisfies the requirement {pin}"
+                        " (from versions: none)\n"
+                    ),
+                )
+            if not self.redirect_installs:
+                self.installed[canonical(name)] = version
         return CommandResult(returncode=0, stdout="", stderr="")
 
     def _self_test(self) -> CommandResult:

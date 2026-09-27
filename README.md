@@ -73,35 +73,48 @@ python gui.py
 
 #### Automatic updates on startup
 
-Every time the GUI opens, a small window checks PyPI and upgrades **yt-dlp and
-its entire dependency tree** (`yt-dlp-ejs`, `requests`, `urllib3`, `certifi`,
-`websockets`, `brotli`, `mutagen`, `pycryptodomex`, ...) plus **Pillow** if you
-installed it. The main window then opens and its status line says what changed,
-for example *Updated yt-dlp 2026.8.19, certifi 2026.7.22 and 2 more*.
+Every time the GUI opens from its virtual environment, a small window checks
+PyPI and upgrades **yt-dlp and its entire dependency tree** (`yt-dlp-ejs`,
+`requests`, `urllib3`, `certifi`, `websockets`, `brotli`, `mutagen`,
+`pycryptodomex`, ...) plus **Pillow** if you installed it. The main window then
+opens and its status line says what changed, for example *Updated yt-dlp
+2026.8.19, certifi 2026.7.22 and 2 more*.
 
 - **It runs before yt-dlp is loaded.** Windows cannot replace a loaded native
   extension, and upgrading a package that is already imported mixes old and new
   code in one process.
 - **Your yt-dlp channel is kept.** On a nightly build (`2026.9.16.232951.dev0`)
-  you get the newest nightly; on a stable release, the newest stable one. Only
-  yt-dlp follows the nightly channel — every other package stays on stable
-  releases.
-- **Skip** is available while the app checks for updates, and the check gives
-  up at the first connection failure, so being offline costs a few seconds and
-  is reported as such, never as "up to date". Once pip starts installing it
-  cannot be interrupted, because an interrupted install can leave a package
-  half-removed.
+  you get the newest nightly, and you stay on nightly even when a stable
+  release briefly outranks it. On a stable release you get the newest stable
+  one. Only yt-dlp follows the nightly channel — every other package stays on
+  stable releases.
+- **Wheels only.** A release published without a wheel for your platform is
+  skipped (you keep the version you have), so no package is ever built from
+  source — which would run its build code — during an unattended update.
+- **Skip** is available while the app checks for updates. The check gives up
+  at the first failed connection, so being offline costs a few seconds and is
+  reported as such. (An index that answers with an error page instead — a
+  captive portal, a proxy refusing access — can still look like "up to
+  date".) Once pip starts installing it cannot be skipped, because an
+  interrupted install can leave a package half-removed.
 - **A bad update is undone.** After installing, yt-dlp is imported in a fresh
   process. If that fails, or pip stops part-way, the previous versions are put
-  back.
+  back. An update that failed that self-test is not tried again on every
+  start: it is held back until a newer release appears.
 - The last run's pip output is written to `update.log` in the app's data
   directory (see [Configuration](#configuration)).
 
 To start without updating, untick **Update yt-dlp & dependencies at startup**
 under *Options* (saved immediately), start with `python gui.py --no-update`, or
-set `YT_DOWNLOADER_NO_UPDATE=1`. Nothing is updated in a packaged (frozen)
-build, an OS-managed Python ([PEP 668](https://peps.python.org/pep-0668/)), or
-when yt-dlp was installed from source (git or a local path).
+set `YT_DOWNLOADER_NO_UPDATE=1`.
+
+It only ever updates the app's own **virtual environment** (see
+[Installation](#installation)). Started with a Python shared with other
+programs — the system Python, a conda base environment — it leaves packages
+alone and says so in the status line: eagerly upgrading `requests`, `urllib3`
+and friends there could silently break other software. It also does nothing in
+a packaged (frozen) build or when yt-dlp was installed from source (git or a
+local path).
 
 ### CLI
 
@@ -188,7 +201,9 @@ Settings are auto-saved to `.yt_config.json` under the app's platform-specific d
 Download history is kept separately in `.yt_history.json` in the same directory,
 capped at the 50 most recent entries. Both files are migrated automatically from
 the older location beside the source files, if one exists. The same directory
-holds `update.log`, the pip output of the most recent startup update.
+holds `update.log`, the pip output of the most recent startup update, and
+`update_state.json`, which remembers the nightly channel and any update held
+back after failing its self-test.
 
 ## Security notes
 

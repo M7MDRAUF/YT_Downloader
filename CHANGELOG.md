@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Dependencies update themselves when the GUI starts.** Before the main
   window loads, `updater.py` upgrades yt-dlp and its whole `[default]`
-  dependency tree (`--upgrade-strategy eager`), plus Pillow and yt-dlp's
-  optional extras when they are installed. A splash window shows progress, and
+  dependency tree (`--upgrade-strategy eager`) in the app's virtual
+  environment, plus Pillow and yt-dlp's optional extras when they are
+  installed. A splash window shows progress, and
   the main window's status line reports the outcome — green when something was
   updated, yellow when the check or install failed.
   - It runs **before yt-dlp is imported**. Windows refuses to replace a loaded
@@ -33,16 +34,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The yt-dlp channel is kept.** A nightly build is upgraded to the newest
     nightly and a stable release to the newest stable one, with a pre-release
     specifier rather than `--pre`, which would pull alphas of every package.
+    pip takes the highest version allowed, so a stable release made after
+    the last nightly replaces it; that release is remembered (in
+    `update_state.json`) so the next nightly is still picked up.
+  - **Wheels only** (`--only-binary=:all:`) in the check and the install.
+    Resolving a source-only release runs its build code, and building one
+    usually fails on Windows anyway; without a wheel, the installed version
+    is kept. A rollback may still reinstall a previous source build.
+  - **A broken release is held back.** One that fails the import self-test
+    is rolled back and not tried again until a newer release appears,
+    instead of costing an install, a rollback and two self-tests on every
+    start. Install failures (a locked file, the network) are retried.
   - **Offline is reported as offline.** When the index is unreachable, pip
     falls back to the installed versions and exits 0 with an empty report, which
     reads as "up to date". The check now treats urllib3's connection-retry
     warning as a failure and stops pip at the first one: an offline start went
-    from 51 seconds to about 4.
+    from 51 seconds to about 4. (An index that answers with an error page —
+    a captive portal, a proxy refusing access — is still not detected.)
   - An **Update yt-dlp & dependencies at startup** checkbox (config key
     `auto_update`, saved as soon as it changes), a `--no-update` flag, and a
     `YT_DOWNLOADER_NO_UPDATE` environment variable switch it off. It never
-    touches a packaged build, an OS-managed Python (PEP 668), or a yt-dlp
-    installed from source.
+    touches a Python shared with other programs (anything but a virtual
+    environment — pip checks no other package's requirements for these
+    commands, so eager upgrades there could break them silently), a packaged
+    build, or a yt-dlp installed from source. `PIP_TARGET`/`PIP_PREFIX`/
+    `PIP_ROOT`/`PIP_USER` are dropped from pip's environment, and an install
+    that still lands elsewhere is reported rather than claimed.
   - The last run's pip output goes to `update.log` in the app's data directory.
 - `gui_tests/`: real-window tests for the splash, the main window and the
   launcher's hand-over — Skip, the install-phase close guard, the worker thread
