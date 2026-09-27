@@ -1,9 +1,11 @@
 # Project Guidelines
 
 ## Architecture
-- This workspace is a small Python 3.11+ desktop app with two entry points: [gui.py](../gui.py) for the tkinter app and [download.py](../download.py) for CLI downloads.
+- This workspace is a small Python 3.11+ desktop app with two entry points: [gui.py](../gui.py) for the tkinter app (started through [launcher.py](../launcher.py)) and [download.py](../download.py) for CLI downloads.
 - Keep module responsibilities stable: [download.py](../download.py) owns URL validation, browser cookie detection, format presets, and the canonical `build_ydl_opts()` implementation; [gui.py](../gui.py) owns UI state, worker-thread orchestration, history UI, and single-instance behavior; [config.py](../config.py) owns platform-aware data locations and atomic JSON writes.
 - When adding download features, extend `build_ydl_opts()` instead of building a second yt-dlp options dict in the GUI.
+- [launcher.py](../launcher.py) owns GUI start-up (single-instance lock, update splash, hand-over to `gui.run_app()`); [updater.py](../updater.py) owns the startup dependency upgrade (skippable `pip --dry-run` check, uninterruptible pinned install, import self-test, rollback); [theme.py](../theme.py) owns colours and fonts.
+- Nothing may import yt-dlp or any other third-party package before the update finishes: `launcher.py`, `updater.py`, `theme.py` and `config.py` import only the standard library at module level, and the block at the top of `gui.py` that hands `python gui.py` to the launcher must stay above `gui.py`'s imports. On Windows a loaded native extension cannot be replaced.
 
 ## Build And Run
 - Use Python 3.11+.
@@ -13,7 +15,8 @@
 - Quality toolchain (all configured in `pyproject.toml`, all must stay green):
   - `pytest tests/` — unit tests; `pytest tests/ --cov=. --cov-report=term-missing` for coverage.
   - `ruff check .` and `ruff format --check .` — lint and formatting.
-  - `mypy config.py download.py gui.py` — type checking.
+  - `mypy config.py download.py gui.py launcher.py theme.py updater.py tests gui_tests` — type checking.
+  - `pytest gui_tests` — real-window GUI tests; need a display and their own pytest process (`xvfb-run -a` on headless Linux).
   - `bandit -c pyproject.toml -r .`, `vulture`, `pip-audit` — security and dead code.
 - CI runs these on every push and PR to `main` (`.github/workflows/ci.yml`).
 - Real downloads require `ffmpeg` on `PATH`. `Pillow` and `deno` are optional and must remain optional.
@@ -32,4 +35,5 @@
 ## Safety Checks
 - Keep `_is_safe_url()` protections around thumbnail fetching in [gui.py](../gui.py); do not relax the localhost/private-address guard.
 - Keep the Firefox-first browser probing order in [download.py](../download.py); it avoids noisy Chrome/DPAPI issues on Windows.
-- Keep the single-instance lock in [gui.py](../gui.py) unless the task explicitly changes the process model.
+- Keep the single-instance lock in [launcher.py](../launcher.py), taken before the dependency update, unless the task explicitly changes the process model.
+- Never let the install phase of the startup update be interrupted, and never pass `--pre` to pip: only yt-dlp may follow the nightly channel, through a pre-release specifier.

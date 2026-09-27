@@ -1,0 +1,64 @@
+"""Real-Tk GUI tests: they build actual windows, so they need a display.
+
+Run them on their own — tests/conftest.py swaps tkinter for a stub, and a
+single pytest process cannot have both:
+
+    python -m pytest gui_tests
+
+On Linux without a desktop, use ``xvfb-run -a python -m pytest gui_tests``.
+Everything here is skipped when no display is available.
+"""
+
+import contextlib
+import pathlib
+import tkinter as tk
+from collections.abc import Callable, Iterator
+
+import pytest
+
+
+def _why_tk_is_unusable() -> str | None:
+    if not hasattr(tk.Tk, "mainloop"):
+        return "tkinter is stubbed out: run gui_tests in their own pytest invocation"
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        return f"no display: {exc}"
+    root.destroy()
+    return None
+
+
+_SKIP_REASON = _why_tk_is_unusable()
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if _SKIP_REASON is None:
+        return
+    skip = pytest.mark.skip(reason=_SKIP_REASON)
+    for item in items:
+        if "gui_tests" in item.nodeid:
+            item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    """Never read or write the real settings, history, lock or cookie stores."""
+    import config
+    import download
+    import gui
+    import launcher
+
+    monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / ".yt_config.json"))
+    monkeypatch.setattr(gui, "HISTORY_FILE", str(tmp_path / ".yt_history.json"))
+    monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
+    monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
+
+
+@pytest.fixture
+def destroy_later() -> Iterator[Callable[[tk.Misc], None]]:
+    """Register windows to close at teardown, even when a test fails."""
+    roots: list[tk.Misc] = []
+    yield roots.append
+    for root in roots:
+        with contextlib.suppress(tk.TclError):
+            root.destroy()

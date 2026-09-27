@@ -1,3 +1,14 @@
+"""tkinter front end: the main window, its worker threads and the history UI."""
+
+# `python gui.py` starts through the launcher, which upgrades yt-dlp and its
+# dependencies before anything imports them. Keep this above the imports
+# below: once yt-dlp is loaded its files cannot be safely replaced (and on
+# Windows its native extensions cannot be replaced at all).
+if __name__ == "__main__":
+    import launcher
+
+    raise SystemExit(launcher.main())
+
 import contextlib
 import csv
 import datetime
@@ -35,6 +46,28 @@ from download import (
     is_valid_url,
     playlist_metadata_opts,
 )
+from theme import (
+    ACCENT,
+    ACCENT_DARK,
+    ACCENT_GLOW,
+    BG,
+    BG_CARD,
+    BG_INPUT,
+    BORDER,
+    FONT_BTN,
+    FONT_HIST,
+    FONT_INPUT,
+    FONT_LABEL,
+    FONT_SMALL,
+    FONT_SUB,
+    FONT_TITLE,
+    TXT_ERROR,
+    TXT_MUTED,
+    TXT_PRIMARY,
+    TXT_SUCCESS,
+    TXT_WARN,
+)
+from updater import UpdateResult
 
 _has_pil: bool | None = None  # None = not yet checked
 _Image: Any = None
@@ -89,38 +122,6 @@ def _format_speed_label(raw_speed: str) -> str:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-BG = "#0d1117"
-BG_CARD = "#161b22"
-BG_INPUT = "#21262d"
-ACCENT = "#e94560"
-ACCENT_DARK = "#c73652"
-ACCENT_GLOW = "#ff6b84"
-TXT_PRIMARY = "#f0f6fc"
-TXT_MUTED = "#8b949e"
-TXT_SUCCESS = "#3fb950"
-TXT_ERROR = "#f85149"
-TXT_WARN = "#d29922"
-BORDER = "#30363d"
-
-
-def _ui_font() -> str:
-    """Return a platform-appropriate sans-serif font family."""
-    if sys.platform == "win32":
-        return "Segoe UI"
-    if sys.platform == "darwin":
-        return "Helvetica Neue"
-    return "Helvetica"
-
-
-_FONT = _ui_font()
-FONT_TITLE = (_FONT, 20, "bold")
-FONT_SUB = (_FONT, 11)
-FONT_LABEL = (_FONT, 11, "bold")
-FONT_INPUT = (_FONT, 12)
-FONT_BTN = (_FONT, 12, "bold")
-FONT_SMALL = (_FONT, 10)
-FONT_HIST = (_FONT, 10)
-
 HISTORY_FILE = os.path.join(DATA_DIR, ".yt_history.json")
 
 # Migrate from legacy location (next to source) if different
@@ -214,6 +215,19 @@ def history_csv_rows(history: list[dict[str, str]]) -> list[list[str]]:
     return rows
 
 
+def startup_status(update_result: UpdateResult | None, ejs_status: str) -> tuple[str, str]:
+    """The (message, state) the status line opens with.
+
+    Shows the startup dependency update's outcome, when one ran, beside the
+    EJS solver readiness, so users see at a glance whether YouTube downloads
+    are likely to work. Overwritten on the first action.
+    """
+    if update_result is None:
+        return f"Ready \u2014 {ejs_status}", "idle"
+    # Two lines: at the window's wrap width one line breaks mid-phrase.
+    return f"{update_result.message}\n{ejs_status}", update_result.severity
+
+
 def _make_card(parent: tk.Misc) -> tuple[tk.Frame, tk.Frame]:
     """Bordered card: returns (outer_border_frame, inner_content_frame)."""
     outer = tk.Frame(parent, bg=BORDER, bd=0)
@@ -258,7 +272,7 @@ def _track_child_processes(
 # Main App
 # ---------------------------------------------------------------------------
 class App(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, update_result: UpdateResult | None = None) -> None:
         super().__init__()
         self.title("YouTube Downloader")
         self.configure(bg=BG)
@@ -283,6 +297,7 @@ class App(tk.Tk):
         self._apply_styles()
         self._build_ui()
         self._populate_from_config()
+        self._set_status(*startup_status(update_result, describe_ejs_status()))
         self._center()
 
         self.bind(
@@ -525,6 +540,22 @@ class App(tk.Tk):
             font=FONT_SMALL,
         ).pack(side="left", padx=(0, 16))
 
+        # Saved on toggle, not just on download: the launcher reads it at the
+        # next start, before this window exists.
+        self.auto_update_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            perf_row,
+            text="Update yt-dlp & dependencies at startup",
+            variable=self.auto_update_var,
+            command=self._save_current_config,
+            bg=BG_CARD,
+            fg=TXT_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TXT_PRIMARY,
+            font=FONT_SMALL,
+        ).pack(side="left")
+
         # ── Thumbnail preview (hidden initially) ──────────────────────
         self.thumb_frame = tk.Frame(self, bg=BG)
         self.thumb_label = tk.Label(self.thumb_frame, bg=BG)
@@ -570,9 +601,8 @@ class App(tk.Tk):
         self.eta_lbl.pack(side="right")
 
         # ── Status label ──────────────────────────────────────────────
-        # Show EJS solver readiness up front so users see at a glance whether
-        # YouTube downloads are likely to work. Overwritten on first action.
-        self.status_var = tk.StringVar(value=f"Ready \u2014 {describe_ejs_status()}")
+        # Filled in by __init__ via startup_status(); overwritten on first action.
+        self.status_var = tk.StringVar()
         self.status_lbl = tk.Label(
             self,
             textvariable=self.status_var,
@@ -729,6 +759,7 @@ class App(tk.Tk):
         self.sponsor_var.set(bool(cfg.get("sponsorblock", False)))
         self.playlist_var.set(bool(cfg.get("playlist", False)))
         self.prefer_direct_var.set(bool(cfg.get("prefer_direct_formats", False)))
+        self.auto_update_var.set(bool(cfg.get("auto_update", True)))
 
     def _save_current_config(self) -> None:
         ok = save_config(
@@ -739,6 +770,7 @@ class App(tk.Tk):
                 "sponsorblock": self.sponsor_var.get(),
                 "playlist": self.playlist_var.get(),
                 "prefer_direct_formats": self.prefer_direct_var.get(),
+                "auto_update": self.auto_update_var.get(),
             }
         )
         if not ok:
@@ -807,6 +839,7 @@ class App(tk.Tk):
         colors = {
             "idle": TXT_MUTED,
             "loading": TXT_WARN,
+            "warn": TXT_WARN,
             "success": TXT_SUCCESS,
             "error": TXT_ERROR,
         }
@@ -1408,65 +1441,23 @@ class App(tk.Tk):
 
 
 # ---------------------------------------------------------------------------
-_LOCK_FILE = os.path.join(DATA_DIR, ".yt_gui.lock")
-
-
-def _acquire_instance_lock() -> io.TextIOWrapper | None:
-    """Try to acquire a single-instance advisory lock. Return the file handle
-    on success, or None if another instance already holds the lock."""
-    try:
-        # Open in write mode; on Windows the file stays locked while open
-        lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lock_fh.write(str(os.getpid()))
-        lock_fh.flush()
-        return lock_fh
-    except (OSError, ImportError):
-        return None
-
-
-def main() -> None:
-    """Entry point for the ``yt-downloader-gui`` console script.
-
-    The lock handle is deliberately kept alive for the process lifetime: the
-    advisory lock is released when the file object is closed.
-    """
+def run_app(update_result: UpdateResult | None = None) -> None:
+    """Open the main window. The launcher calls this once the update is done;
+    it owns the single-instance lock for the whole run."""
     # yt-dlp still writes warnings/errors carrying the video title; if the app
     # was launched from a console with stdout redirected, an unencodable title
     # would otherwise raise inside the worker thread.
     _make_stdout_lenient()
-
-    lock = _acquire_instance_lock()
-    if lock is None:
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showinfo(
-            "Already Running",
-            "Another instance of YouTube Downloader is already running.",
-        )
-        root.destroy()
-        sys.exit(0)
-    try:
-        App().mainloop()
-    finally:
-        # Close only — deliberately do NOT unlink the lock file.
-        #
-        # flock/msvcrt locks live on the inode, not the directory entry, so
-        # unlinking would let a second instance that had already reopened the
-        # path keep a valid lock on a now-nameless inode while a third instance
-        # created a fresh file and locked that too — two apps running at once.
-        # A leftover empty lock file is harmless: the guarantee comes from the
-        # lock, not from the file's absence.
-        with contextlib.suppress(OSError):
-            lock.close()
+    App(update_result).mainloop()
 
 
-if __name__ == "__main__":
-    main()
+def main() -> int:
+    """The ``yt-downloader-gui`` entry point before it moved to ``launcher:main``.
+
+    Kept so scripts installed from older versions still start the app. yt-dlp
+    is already imported by the time this runs, so the launcher reports the
+    update as skipped instead of replacing packages in use.
+    """
+    import launcher
+
+    return launcher.main()

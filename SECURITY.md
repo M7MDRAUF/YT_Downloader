@@ -48,6 +48,44 @@ To avoid it, keep `yt-dlp[default]` installed. `describe_ejs_status()` reports
 which mode you are in, and both the CLI banner and the GUI status bar show it at
 startup.
 
+### It installs updates from PyPI every time the GUI starts
+
+Before the main window opens, `updater.py` runs pip in the same Python
+environment to upgrade yt-dlp, everything in its `[default]` dependency tree,
+and Pillow if it is installed. That is new third-party code, installed and then
+imported **without asking each time**. You are trusting:
+
+- **the package index pip is configured to use** — PyPI unless your pip
+  configuration (`PIP_INDEX_URL`, `pip.conf`/`pip.ini`) says otherwise. Proxy
+  and certificate settings come from the same place.
+- **the maintainers of every package in the tree**, whose newest releases are
+  installed without hash pinning. A compromised release would be picked up on
+  the next start.
+- **yt-dlp's nightly channel**, if that is what you installed. A pre-release
+  yt-dlp is kept on nightly builds; every other package stays on final
+  releases.
+
+What limits the blast radius:
+
+- The update checks with `pip install --dry-run` first and then installs exactly
+  the versions that check chose (`--no-deps`, `name==version`). It never uses
+  `--pre`, which would pull pre-releases of every package.
+- It only adds what the app needs: yt-dlp itself if it is missing, and whatever
+  a new yt-dlp release newly requires. Pillow and yt-dlp's optional extras
+  (`curl-cffi`, `deno`, `secretstorage`) are upgraded only when already
+  installed.
+- After installing, yt-dlp is imported in a separate process. If that fails, or
+  pip stops part-way, the previous versions are reinstalled.
+- It stays out of environments it should not touch: a packaged (frozen) build,
+  an OS-managed interpreter (PEP 668), and a yt-dlp installed from a VCS, a
+  local path, or a direct URL.
+- pip runs with `--no-input` and a closed stdin, so it cannot stop and wait for
+  credentials.
+
+To turn it off, untick **Update yt-dlp & dependencies at startup** in the GUI,
+start it with `--no-update`, or set `YT_DOWNLOADER_NO_UPDATE=1`. The last run's
+pip output is kept in `update.log` in the app's data directory.
+
 ### Thumbnail fetching is SSRF-guarded
 
 Video thumbnails are fetched over HTTP from URLs supplied by yt-dlp metadata.

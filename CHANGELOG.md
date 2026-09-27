@@ -7,8 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Dependencies update themselves when the GUI starts.** Before the main
+  window loads, `updater.py` upgrades yt-dlp and its whole `[default]`
+  dependency tree (`--upgrade-strategy eager`), plus Pillow and yt-dlp's
+  optional extras when they are installed. A splash window shows progress, and
+  the main window's status line reports the outcome — green when something was
+  updated, yellow when the check or install failed.
+  - It runs **before yt-dlp is imported**. Windows refuses to replace a loaded
+    native extension (brotli, pycryptodomex and websockets ship one), and
+    upgrading an imported package mixes old and new code in one process. That
+    is why `python gui.py` and `yt-downloader-gui` now start through a new
+    `launcher.py`.
+  - **Two phases.** A `pip install --dry-run --report` check, which Skip,
+    closing the window, or a timeout can abandon safely. Then an install of
+    exactly the versions the check chose (`--no-deps`, `name==version`), which
+    is never interrupted, because an interrupted install can leave a package
+    half-removed.
+  - **All or nothing.** pip installs in an order it picks (yt-dlp first) and
+    keeps whatever it installed before a failure. A new yt-dlp beside the old
+    version of an exact pin such as `yt-dlp-ejs` can break every download. So a
+    failed install is undone completely, as is an update after which yt-dlp no
+    longer imports (checked in a fresh process).
+  - **The yt-dlp channel is kept.** A nightly build is upgraded to the newest
+    nightly and a stable release to the newest stable one, with a pre-release
+    specifier rather than `--pre`, which would pull alphas of every package.
+  - **Offline is reported as offline.** When the index is unreachable, pip
+    falls back to the installed versions and exits 0 with an empty report, which
+    reads as "up to date". The check now treats urllib3's connection-retry
+    warning as a failure and stops pip at the first one: an offline start went
+    from 51 seconds to about 4.
+  - An **Update yt-dlp & dependencies at startup** checkbox (config key
+    `auto_update`, saved as soon as it changes), a `--no-update` flag, and a
+    `YT_DOWNLOADER_NO_UPDATE` environment variable switch it off. It never
+    touches a packaged build, an OS-managed Python (PEP 668), or a yt-dlp
+    installed from source.
+  - The last run's pip output goes to `update.log` in the app's data directory.
+- `gui_tests/`: real-window tests for the splash, the main window and the
+  launcher's hand-over — Skip, the install-phase close guard, the worker thread
+  feeding the Tk main loop — plus a CI `gui` job running them on Windows and on
+  Linux under Xvfb. `tests/` cannot cover these because its conftest stubs out
+  tkinter.
+- `FakePip` test double, which follows real pip's behaviour for the commands
+  the updater emits — including its offline exit 0 and its install order, both
+  observed in real runs rather than assumed.
+- **CLI flags**: `-o/--output-dir`, `-f/--format`, `--subtitles`,
+  `--sponsorblock`, `--playlist`, `--prefer-direct`. The CLI was previously
+  hardwired to defaults and none of these features were reachable from it.
+- `has_ffmpeg()` preflight in both front ends. The CLI previously downloaded both
+  streams in full before failing in postprocessing.
+- `CONTRIBUTING.md`, `SECURITY.md`, this changelog, a Dependabot config, and a
+  pre-commit config.
+- A CI `packaging` job that runs `pip install .` and `yt-downloader --help`.
+
+### Changed
+
+- **Every dependency updated to its latest release.** Runtime floors:
+  yt-dlp >=2026.8.19, Pillow >=12.3.0. Dev tooling floors: ruff 0.16.9, mypy
+  2.3.1, pytest 9.1.1, pytest-cov 7.1.0, bandit 1.9.4, pip-audit 2.10.1,
+  vulture 2.16. Pre-commit hooks: ruff-pre-commit v0.16.9 (now the `ruff-check`
+  hook id) and mirrors-mypy v2.3.1. CI: actions/checkout v7 and
+  actions/setup-python v7.
+- `yt-downloader-gui` now points at `launcher:main`. `gui.main()` still exists
+  for scripts installed from older versions.
+- The single-instance lock moved from `gui.py` to `launcher.py` and is taken
+  *before* the update, so two starts can never run pip against the same
+  environment at once.
+- Colours and fonts moved to `theme.py`, shared by the window and the splash.
+- The startup status line puts the update result and the EJS solver status on
+  separate lines, so it no longer wraps mid-phrase.
+- The 85% core coverage floor now includes `updater.py` (99%). Total coverage
+  went from 48.6% to 62.2%.
+- **CI now actually runs.** `.gitignore` excluded `.github/` entirely, so the
+  workflow had never been committed and had never executed once. Only
+  `.github/instructions/` (vendor boilerplate) remains ignored.
+- `.github/copilot-instructions.md` claimed the repo defined no tests, lint,
+  format or CI commands and told agents not to invent any. That was false, and it
+  is why the toolchain was invisible to automated contributors.
+- CI split into `quality` / `test` / `packaging` / `audit` jobs. The suite no
+  longer runs twice, pip is cached, `ruff format`, `bandit` and `vulture` now
+  actually run, and `pip-audit` moved to a weekly schedule so an unrelated PR
+  cannot be reddened by a fresh yt-dlp CVE.
+- Test matrix now includes Python 3.14, the version the project is developed on.
+- **Tests no longer read your browser cookie databases.** `build_ydl_opts()`
+  reaches `get_cookies_browser()`, and 25 tests called it with nothing mocking it.
+  Suite runtime dropped from 0.59s to ~0.35s as a side effect.
+- Coverage 32% to 48.6%; `download.py` 62% to 98%; `config.py` 73% to 89%. Gate
+  raised from 35 to 45, with a new 85% floor on `download.py` and `config.py` so
+  the blended number cannot let the core hide behind untestable GUI code.
+  Stated plainly: `_build_ui` and `_apply_styles` carry `# pragma: no cover`,
+  which hides ~92 statements. Unexcluded, coverage is **44.0%**, not 48.6%. The
+  exclusion is defensible — the headless tkinter stub has bodyless widget
+  classes, so `_build_ui` genuinely cannot execute under test — but the number
+  should not be read as if those 92 statements were verified.
+- Format labels, stream classification, and the extract-then-download flow are
+  now single-sourced in `download.py`. The GUI and CLI copies had already drifted
+  apart.
+- `tests/test_gui.py` tested a hand-copied duplicate of the stream-type logic
+  rather than the real function. It now tests the real one.
+- `yt-downloader-gui` is a `gui-script`, so Windows no longer opens a console
+  window behind the app. The instance lock is released on exit; the empty lock
+  file is deliberately left in place (unlinking it would let two instances
+  run at once — see `launcher.py`).
+
 ### Fixed
 
+- `types-yt-dlp` was missing from `requirements-dev.txt`. CI installs that file
+  rather than the pyproject `dev` extra, so CI type-checked `yt_dlp` as `Any`
+  while any machine with the stubs checked it for real.
 - **The app could become permanently unusable.** `_download_thread` bound the
   original `subprocess.Popen.__init__` *inside* the `try` block whose `finally`
   restored it, after `os.makedirs` had already run. Any invalid output path
@@ -51,50 +158,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CLI with `UnicodeEncodeError` whenever stdout was redirected, aborting a
   download that had already succeeded. Output streams are now reconfigured with
   `errors="replace"`. This matters more now that the CLI is scriptable.
-
-### Added
-
-- **CLI flags**: `-o/--output-dir`, `-f/--format`, `--subtitles`,
-  `--sponsorblock`, `--playlist`, `--prefer-direct`. The CLI was previously
-  hardwired to defaults and none of these features were reachable from it.
-- `has_ffmpeg()` preflight in both front ends. The CLI previously downloaded both
-  streams in full before failing in postprocessing.
-- `CONTRIBUTING.md`, `SECURITY.md`, this changelog, a Dependabot config, and a
-  pre-commit config.
-- A CI `packaging` job that runs `pip install .` and `yt-downloader --help`.
-
-### Changed
-
-- **CI now actually runs.** `.gitignore` excluded `.github/` entirely, so the
-  workflow had never been committed and had never executed once. Only
-  `.github/instructions/` (vendor boilerplate) remains ignored.
-- `.github/copilot-instructions.md` claimed the repo defined no tests, lint,
-  format or CI commands and told agents not to invent any. That was false, and it
-  is why the toolchain was invisible to automated contributors.
-- CI split into `quality` / `test` / `packaging` / `audit` jobs. The suite no
-  longer runs twice, pip is cached, `ruff format`, `bandit` and `vulture` now
-  actually run, and `pip-audit` moved to a weekly schedule so an unrelated PR
-  cannot be reddened by a fresh yt-dlp CVE.
-- Test matrix now includes Python 3.14, the version the project is developed on.
-- **Tests no longer read your browser cookie databases.** `build_ydl_opts()`
-  reaches `get_cookies_browser()`, and 25 tests called it with nothing mocking it.
-  Suite runtime dropped from 0.59s to ~0.35s as a side effect.
-- Coverage 32% to 48.6%; `download.py` 62% to 98%; `config.py` 73% to 89%. Gate
-  raised from 35 to 45, with a new 85% floor on `download.py` and `config.py` so
-  the blended number cannot let the core hide behind untestable GUI code.
-  Stated plainly: `_build_ui` and `_apply_styles` carry `# pragma: no cover`,
-  which hides ~92 statements. Unexcluded, coverage is **44.0%**, not 48.6%. The
-  exclusion is defensible — the headless tkinter stub has bodyless widget
-  classes, so `_build_ui` genuinely cannot execute under test — but the number
-  should not be read as if those 92 statements were verified.
-- Format labels, stream classification, and the extract-then-download flow are
-  now single-sourced in `download.py`. The GUI and CLI copies had already drifted
-  apart.
-- `tests/test_gui.py` tested a hand-copied duplicate of the stream-type logic
-  rather than the real function. It now tests the real one.
-- `yt-downloader-gui` is a `gui-script`, so Windows no longer opens a console
-  window behind the app. The instance lock file is released and removed on exit
-  instead of being left behind in `%APPDATA%`.
 
 ## [1.0.0]
 

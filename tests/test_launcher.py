@@ -1,0 +1,284 @@
+"""Tests for launcher.py — the startup sequence around the dependency update.
+
+The splash window itself needs a real Tk and is covered in gui_tests/; here
+it is replaced by small doubles so the ordering guarantees can be checked
+under the headless tkinter stub.
+"""
+
+# pyright: reportPrivateUsage=false
+
+import pathlib
+import threading
+import tkinter as tk  # the conftest stub
+from collections.abc import Callable, Sequence
+from typing import Any, ClassVar
+
+import pytest
+
+import gui
+import launcher
+import updater
+from updater import Outcome, UpdateResult
+
+CURRENT = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+
+
+def recording(calls: list[Any], name: str, result: Any = None) -> Callable[..., Any]:
+    """A stand-in that notes it was called, then returns *result*."""
+
+    def record(*_args: object) -> Any:
+        calls.append(name)
+        return result
+
+    return record
+
+
+@pytest.fixture
+def lock_path(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
+    path = tmp_path / ".yt_gui.lock"
+    monkeypatch.setattr(launcher, "_LOCK_FILE", str(path))
+    return path
+
+
+@pytest.fixture
+def messages(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, bool]]:
+    """Dialogs the launcher showed, instead of blocking on a real messagebox."""
+    shown: list[tuple[str, str, bool]] = []
+
+    def record(title: str, text: str, error: bool = False) -> None:
+        shown.append((title, text, error))
+
+    monkeypatch.setattr(launcher, "_show_message", record)
+    return shown
+
+
+class TestInstanceLock:
+    def test_second_holder_is_refused(self, lock_path: pathlib.Path) -> None:
+        first = launcher.acquire_instance_lock()
+        assert first is not None
+        try:
+            assert launcher.acquire_instance_lock() is None
+        finally:
+            first.close()
+
+    def test_lock_is_free_again_once_closed(self, lock_path: pathlib.Path) -> None:
+        first = launcher.acquire_instance_lock()
+        assert first is not None
+        first.close()
+        second = launcher.acquire_instance_lock()
+        assert second is not None
+        second.close()
+
+
+class TestStartupUpdate:
+    @pytest.fixture(autouse=True)
+    def _updatable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(updater, "unavailable_reason", lambda: None)
+
+    def test_switched_off_does_not_run(self) -> None:
+        ran: list[str] = []
+        result = launcher.startup_update(
+            ["--no-update"], cfg={}, environ={}, run=recording(ran, "run", CURRENT)
+        )
+        assert result is None
+        assert ran == []
+
+    def test_uses_the_saved_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(launcher, "load_config", lambda: {"auto_update": False})
+        ran: list[str] = []
+        assert launcher.startup_update([], environ={}, run=recording(ran, "run", CURRENT)) is None
+        assert ran == []
+
+    def test_unavailable_environment_is_explained_not_touched(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reason = "Auto-update unavailable: pip is not installed for this Python"
+        monkeypatch.setattr(updater, "unavailable_reason", lambda: reason)
+        ran: list[str] = []
+        result = launcher.startup_update([], cfg={}, environ={}, run=recording(ran, "run", CURRENT))
+        assert result == UpdateResult(Outcome.UNAVAILABLE, reason)
+        assert ran == []
+
+    def test_runs_the_update(self) -> None:
+        assert launcher.startup_update([], cfg={}, environ={}, run=lambda: CURRENT) is CURRENT
+
+
+def _update_returning(
+    result: UpdateResult,
+) -> Callable[[updater.Progress, threading.Event], UpdateResult]:
+    def update(_progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
+        return result
+
+    return update
+
+
+class _DrainingSplash:
+    """Consumes events like the real splash: until "done" arrives."""
+
+    seen: ClassVar[list[tuple[str, Any]]] = []
+
+    def __init__(self, cancel: threading.Event) -> None:
+        self.cancel = cancel
+
+    def run(self, events: launcher.Events) -> None:
+        while True:
+            event = events.get(timeout=10)
+            type(self).seen.append(event)
+            if event[0] == "done":
+                return
+
+
+class TestRunUpdateWithSplash:
+    def test_progress_then_result_reach_the_splash(self) -> None:
+        _DrainingSplash.seen = []
+
+        def update(progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
+            progress("Checking for updates\u2026", True)
+            return CURRENT
+
+        result = launcher.run_update_with_splash(update=update, splash_factory=_DrainingSplash)
+        assert result is CURRENT
+        assert _DrainingSplash.seen == [
+            ("progress", ("Checking for updates\u2026", True)),
+            ("done", CURRENT),
+        ]
+
+    def test_skip_reaches_the_update(self) -> None:
+        class SkippingSplash(_DrainingSplash):
+            def __init__(self, cancel: threading.Event) -> None:
+                super().__init__(cancel)
+                cancel.set()  # the user pressed Skip
+
+        seen: list[bool] = []
+
+        def update(_progress: updater.Progress, cancel: threading.Event) -> UpdateResult:
+            seen.append(cancel.is_set())
+            return UpdateResult(Outcome.SKIPPED, "Update check skipped")
+
+        launcher.run_update_with_splash(update=update, splash_factory=SkippingSplash)
+        assert seen == [True]
+
+    def test_never_returns_while_pip_may_still_be_running(self) -> None:
+        # If the window disappears early, loading the GUI then would import
+        # packages pip is still replacing.
+        window_gone = threading.Event()
+        pip_done = threading.Event()
+        finished: list[bool] = []
+
+        def slow_update(_progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
+            assert window_gone.wait(10)
+            # pip keeps going well after the window has gone.
+            threading.Timer(0.3, pip_done.set).start()
+            assert pip_done.wait(10)
+            finished.append(True)
+            return CURRENT
+
+        class VanishingSplash:
+            def __init__(self, cancel: threading.Event) -> None:
+                pass
+
+            def run(self, events: launcher.Events) -> None:
+                window_gone.set()  # returns at once, before the update finishes
+
+        result = launcher.run_update_with_splash(update=slow_update, splash_factory=VanishingSplash)
+        assert finished == [True]
+        assert result is CURRENT
+
+    def test_without_a_display_updates_headless(self) -> None:
+        def no_display(_cancel: threading.Event) -> Any:
+            raise tk.TclError("no display name and no $DISPLAY environment variable")
+
+        result = launcher.run_update_with_splash(
+            update=_update_returning(CURRENT), splash_factory=no_display
+        )
+        assert result is CURRENT
+
+    def test_crashing_update_still_releases_the_splash(self) -> None:
+        def crash(_progress: updater.Progress, _cancel: threading.Event) -> UpdateResult:
+            raise RuntimeError("boom")
+
+        result = launcher.run_update_with_splash(update=crash, splash_factory=_DrainingSplash)
+        assert result.outcome is Outcome.FAILED
+        assert "boom" in result.message
+
+
+class TestMain:
+    def test_second_instance_neither_updates_nor_starts(
+        self, monkeypatch: pytest.MonkeyPatch, messages: list[tuple[str, str, bool]]
+    ) -> None:
+        # Two launchers running pip against one environment corrupt it.
+        monkeypatch.setattr(launcher, "acquire_instance_lock", lambda: None)
+        calls: list[str] = []
+        code = launcher.main(
+            [],
+            update=recording(calls, "update"),
+            load_app=recording(calls, "load", lambda _result: None),
+        )
+        assert code == 0
+        assert calls == []
+        assert [title for title, _text, _error in messages] == ["Already Running"]
+
+    def test_updates_before_loading_the_app(self, lock_path: pathlib.Path) -> None:
+        calls: list[Any] = []
+
+        def load_app() -> Callable[[UpdateResult | None], None]:
+            calls.append("load")
+            return lambda result: calls.append(("run", result))
+
+        code = launcher.main([], update=recording(calls, "update", CURRENT), load_app=load_app)
+        assert code == 0
+        assert calls == ["update", "load", ("run", CURRENT)]
+
+    def test_passes_the_command_line_to_the_update(self, lock_path: pathlib.Path) -> None:
+        seen: list[list[str]] = []
+
+        def update(argv: Sequence[str]) -> UpdateResult | None:
+            seen.append(list(argv))
+            return None
+
+        launcher.main(["--no-update"], update=update, load_app=lambda: lambda _result: None)
+        assert seen == [["--no-update"]]
+
+    @pytest.fixture
+    def held_locks(self, monkeypatch: pytest.MonkeyPatch, lock_path: pathlib.Path) -> list[Any]:
+        """The lock handles main() took, kept referenced so that garbage
+        collection cannot close them on main()'s behalf."""
+        handles: list[Any] = []
+        real_acquire = launcher.acquire_instance_lock
+
+        def acquire() -> Any:
+            handles.append(real_acquire())
+            return handles[-1]
+
+        monkeypatch.setattr(launcher, "acquire_instance_lock", acquire)
+        return handles
+
+    def test_lock_is_released_when_the_app_exits(self, held_locks: list[Any]) -> None:
+        launcher.main([], update=lambda _argv: None, load_app=lambda: lambda _result: None)
+        assert held_locks[0].closed
+
+    def test_lock_is_released_when_the_app_crashes(self, held_locks: list[Any]) -> None:
+        def crashing_app(_result: UpdateResult | None) -> None:
+            raise RuntimeError("Tcl crashed")
+
+        with pytest.raises(RuntimeError, match="Tcl crashed"):
+            launcher.main([], update=lambda _argv: None, load_app=lambda: crashing_app)
+        assert held_locks[0].closed
+
+    def test_app_that_cannot_load_is_reported(
+        self, lock_path: pathlib.Path, messages: list[tuple[str, str, bool]]
+    ) -> None:
+        # Under pythonw there is no console: a dialog is the only way to say it.
+        def load_app() -> Callable[[UpdateResult | None], None]:
+            raise ImportError("No module named 'yt_dlp'")
+
+        code = launcher.main([], update=lambda _argv: None, load_app=load_app)
+        assert code == 1
+        assert len(messages) == 1
+        _title, text, error = messages[0]
+        assert error is True
+        assert "No module named 'yt_dlp'" in text
+        assert 'pip install -U "yt-dlp[default]"' in text
+
+    def test_real_loader_hands_over_to_the_gui(self) -> None:
+        assert launcher._load_app() is gui.run_app

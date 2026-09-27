@@ -83,6 +83,27 @@ class TestLoadConfig:
         assert cfg == config._DEFAULTS  # pyright: ignore[reportPrivateUsage]
 
 
+class TestAutoUpdateSetting:
+    """The launcher reads this before the GUI exists, so it must load on its own."""
+
+    def test_on_by_default(self) -> None:
+        with mock.patch.object(config, "CONFIG_FILE", "/tmp/_nonexistent_config.json"):
+            assert config.load_config()["auto_update"] is True
+
+    def test_stored_choice_is_kept(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "cfg.json"
+        path.write_text(json.dumps({"auto_update": False}), encoding="utf-8")
+        with mock.patch.object(config, "CONFIG_FILE", str(path)):
+            assert config.load_config()["auto_update"] is False
+
+    def test_truthy_non_bool_does_not_count(self, tmp_path: pathlib.Path) -> None:
+        # "no" is truthy; a hand-edited config must not read as a choice.
+        path = tmp_path / "cfg.json"
+        path.write_text(json.dumps({"auto_update": "no"}), encoding="utf-8")
+        with mock.patch.object(config, "CONFIG_FILE", str(path)):
+            assert config.load_config()["auto_update"] is True
+
+
 class TestSaveConfig:
     """save_config() writes config and returns success bool."""
 

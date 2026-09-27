@@ -37,14 +37,15 @@ dev = [
 yt-downloader = "download:main"
 
 # gui-scripts, not scripts: on Windows a console entry point opens a black cmd
-# window behind the Tk app.
+# window behind the Tk app. launcher, not gui: the dependency update has to
+# run before gui.py imports yt-dlp.
 [project.gui-scripts]
-yt-downloader-gui = "gui:main"
+yt-downloader-gui = "launcher:main"
 
-# Flat layout with three top-level modules — setuptools auto-discovery refuses
+# Flat layout with several top-level modules — setuptools auto-discovery refuses
 # to guess ("Multiple top-level modules discovered"), so name them explicitly.
 [tool.setuptools]
-py-modules = ["config", "download", "gui"]
+py-modules = ["config", "download", "gui", "launcher", "theme", "updater"]
 
 # ---------------------------------------------------------------------------
 # Ruff — linter + formatter
@@ -83,6 +84,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "S108", "PT011"]  # allow assert, /tmp paths, broad exceptions in tests
+"gui_tests/*" = ["S101", "S108", "PT011"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -119,7 +121,7 @@ addopts = "-v --tb=short"
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["."]
-omit = ["tests/*", ".venv/*"]
+omit = ["tests/*", "gui_tests/*", ".venv/*"]
 
 [tool.coverage.report]
 show_missing = true
@@ -142,4 +144,4 @@ skips = ["B603", "B607", "B404", "B110", "B112", "B104", "B606", "B310"]  # all 
 # ---------------------------------------------------------------------------
 [tool.vulture]
 min_confidence = 80
-paths = ["config.py", "download.py", "gui.py"]
+paths = ["config.py", "download.py", "gui.py", "launcher.py", "theme.py", "updater.py"]

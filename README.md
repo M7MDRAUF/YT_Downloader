@@ -18,6 +18,7 @@ A clean, dark-themed desktop GUI for downloading YouTube videos and playlists �
 - **Persistent settings** — Remembers your last output folder and options
 - **Progress tracking** — Real-time progress bar, speed, and ETA
 - **Cancel support** — Stop any download mid-way cleanly
+- **Always-current dependencies** — Every launch upgrades yt-dlp and everything it depends on (plus Pillow, if installed) before the app loads, so a YouTube change that breaks downloads is usually fixed by simply restarting
 
 ## Requirements
 
@@ -53,12 +54,13 @@ pip install -r requirements-dev.txt
 ```bash
 ruff check .              # Lint
 ruff format .             # Format
-mypy config.py download.py gui.py  # Type check
-pytest tests/             # Tests
+mypy config.py download.py gui.py launcher.py theme.py updater.py tests gui_tests  # Type check
+pytest tests/             # Tests (offline, headless)
 pytest tests/ --cov=.     # Tests with coverage
+pytest gui_tests          # Real-window GUI tests (needs a display; run on their own)
 bandit -r . --exclude ./.venv -c pyproject.toml  # Security scan
 pip-audit                 # Dependency vulnerabilities
-vulture config.py download.py gui.py  # Dead code
+vulture                   # Dead code
 ```
 
 ## Usage
@@ -68,6 +70,38 @@ vulture config.py download.py gui.py  # Dead code
 ```bash
 python gui.py
 ```
+
+#### Automatic updates on startup
+
+Every time the GUI opens, a small window checks PyPI and upgrades **yt-dlp and
+its entire dependency tree** (`yt-dlp-ejs`, `requests`, `urllib3`, `certifi`,
+`websockets`, `brotli`, `mutagen`, `pycryptodomex`, ...) plus **Pillow** if you
+installed it. The main window then opens and its status line says what changed,
+for example *Updated yt-dlp 2026.8.19, certifi 2026.7.22 and 2 more*.
+
+- **It runs before yt-dlp is loaded.** Windows cannot replace a loaded native
+  extension, and upgrading a package that is already imported mixes old and new
+  code in one process.
+- **Your yt-dlp channel is kept.** On a nightly build (`2026.9.16.232951.dev0`)
+  you get the newest nightly; on a stable release, the newest stable one. Only
+  yt-dlp follows the nightly channel — every other package stays on stable
+  releases.
+- **Skip** is available while the app checks for updates, and the check gives
+  up at the first connection failure, so being offline costs a few seconds and
+  is reported as such, never as "up to date". Once pip starts installing it
+  cannot be interrupted, because an interrupted install can leave a package
+  half-removed.
+- **A bad update is undone.** After installing, yt-dlp is imported in a fresh
+  process. If that fails, or pip stops part-way, the previous versions are put
+  back.
+- The last run's pip output is written to `update.log` in the app's data
+  directory (see [Configuration](#configuration)).
+
+To start without updating, untick **Update yt-dlp & dependencies at startup**
+under *Options* (saved immediately), start with `python gui.py --no-update`, or
+set `YT_DOWNLOADER_NO_UPDATE=1`. Nothing is updated in a packaged (frozen)
+build, an OS-managed Python ([PEP 668](https://peps.python.org/pep-0668/)), or
+when yt-dlp was installed from source (git or a local path).
 
 ### CLI
 
@@ -99,22 +133,30 @@ Exit codes: `0` success, `1` error, `130` cancelled with Ctrl-C.
 pip install .
 ```
 
-This provides `yt-downloader` (CLI) and `yt-downloader-gui` (GUI).
+This provides `yt-downloader` (CLI) and `yt-downloader-gui` (GUI). The GUI
+command starts through the launcher, so it updates the dependencies too.
 
 ## Project Structure
 
 ```
 YT_Downloader/
 ├── gui.py              # tkinter GUI — main application window
+├── launcher.py         # GUI start-up: instance lock, update splash, hand-over to gui.py
+├── updater.py          # Upgrades yt-dlp's dependency tree before it is imported
+├── theme.py            # Colours and fonts shared by the GUI and the splash
 ├── download.py         # yt-dlp wrapper, URL validation, CLI entry point
 ├── config.py           # Persistent JSON config (saves output dir, format, etc.)
-├── tests/              # Pytest test suite
+├── tests/              # Pytest test suite (offline, headless)
 │   ├── conftest.py     # Shared fixtures; keeps the suite offline and hermetic
+│   ├── helpers.py      # FakeYDL and FakePip test doubles
 │   ├── test_config.py
 │   ├── test_download.py
-│   └── test_gui.py
+│   ├── test_gui.py
+│   ├── test_launcher.py
+│   └── test_updater.py
+├── gui_tests/          # Real-window GUI tests (need a display; run separately)
 ├── .github/
-│   ├── workflows/ci.yml    # Lint, types, tests, coverage, packaging
+│   ├── workflows/ci.yml    # Lint, types, tests, coverage, GUI tests, packaging
 │   ├── dependabot.yml
 │   └── copilot-instructions.md
 ├── pyproject.toml      # Project metadata + tool configs (ruff, mypy, pytest, etc.)
@@ -141,18 +183,21 @@ Settings are auto-saved to `.yt_config.json` under the app's platform-specific d
 | `sponsorblock`| `false`                        | Remove sponsor segments            |
 | `playlist`    | `false`                        | Download full playlist             |
 | `prefer_direct_formats` | `false`              | Prefer direct HTTP formats when available |
+| `auto_update` | `true`                         | Upgrade yt-dlp and its dependencies when the GUI starts (saved as soon as the checkbox changes) |
 
 Download history is kept separately in `.yt_history.json` in the same directory,
 capped at the 50 most recent entries. Both files are migrated automatically from
-the older location beside the source files, if one exists.
+the older location beside the source files, if one exists. The same directory
+holds `update.log`, the pip output of the most recent startup update.
 
 ## Security notes
 
-This app reads your browser cookie stores to authenticate downloads, and — when
-the bundled `yt-dlp-ejs` solver is missing — yt-dlp will fetch and execute
-challenge-solving JavaScript from the network at download time. Neither is
-unusual for a yt-dlp front end, but both are worth understanding. See
-[SECURITY.md](SECURITY.md).
+This app reads your browser cookie stores to authenticate downloads, installs
+the newest yt-dlp and dependency releases from PyPI every time the GUI starts,
+and — when the bundled `yt-dlp-ejs` solver is missing — lets yt-dlp fetch and
+execute challenge-solving JavaScript from the network at download time. None of
+this is unusual for a yt-dlp front end, but all of it is worth understanding.
+See [SECURITY.md](SECURITY.md).
 
 ## Contributing
 

@@ -1,0 +1,317 @@
+"""Start the GUI: single-instance lock, dependency update, then the app.
+
+gui.py imports yt-dlp at module level, so it is imported only once the update
+has finished (updater.py explains why the order matters). Everything imported
+at the top of this module is standard library or equally dependency-free.
+"""
+
+import contextlib
+import io
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+from collections.abc import Callable, Mapping, Sequence
+from tkinter import messagebox, ttk
+from typing import Any, Protocol
+
+import updater
+from config import DATA_DIR, load_config
+from theme import ACCENT, BG, BG_INPUT, BORDER, FONT_SMALL, FONT_SUB, TXT_MUTED, TXT_PRIMARY
+from updater import Outcome, Progress, UpdateResult
+
+_LOCK_FILE = os.path.join(DATA_DIR, ".yt_gui.lock")
+_POLL_MS = 100
+
+Update = Callable[[Progress, threading.Event], UpdateResult]
+AppRunner = Callable[[UpdateResult | None], None]
+Events = queue.Queue[tuple[str, Any]]
+
+
+class Splash(Protocol):
+    def run(self, events: Events) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Single instance
+# ---------------------------------------------------------------------------
+
+
+def acquire_instance_lock() -> io.TextIOWrapper | None:
+    """Try to acquire a single-instance advisory lock. Return the file handle
+    on success, or None if another instance already holds the lock.
+
+    Taken before the update: two launchers running pip against one
+    environment at the same time can corrupt it.
+    """
+    try:
+        # Open in write mode; on Windows the file stays locked while open
+        lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.write(str(os.getpid()))
+        lock_fh.flush()
+        return lock_fh
+    except (OSError, ImportError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The update
+# ---------------------------------------------------------------------------
+
+
+def startup_update(
+    argv: Sequence[str],
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    run: Callable[[], UpdateResult] | None = None,
+) -> UpdateResult | None:
+    """Update the dependencies unless that is switched off (then: None)."""
+    settings = load_config() if cfg is None else cfg
+    if not updater.auto_update_enabled(settings, argv, os.environ if environ is None else environ):
+        return None
+    reason = updater.unavailable_reason()
+    if reason is not None:
+        return UpdateResult(Outcome.UNAVAILABLE, reason)
+    return (run or run_update_with_splash)()
+
+
+def run_update_with_splash(
+    *,
+    update: Update | None = None,
+    splash_factory: Callable[[threading.Event], Splash] | None = None,
+) -> UpdateResult:
+    """Run the update on a worker thread while the splash shows its progress."""
+    do_update: Update = update or (
+        lambda progress, cancel: updater.update_dependencies(progress, cancel)
+    )
+    cancel = threading.Event()
+    events: Events = queue.Queue()
+    results: list[UpdateResult] = []
+
+    def report(message: str, skippable: bool) -> None:
+        events.put(("progress", (message, skippable)))
+
+    def work() -> None:
+        outcome = UpdateResult(Outcome.FAILED, "Update failed unexpectedly")
+        try:
+            outcome = do_update(report, cancel)
+        except Exception as exc:  # update_dependencies never raises; this is the backstop
+            outcome = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
+        finally:
+            results.append(outcome)
+            events.put(("done", outcome))  # always: the splash waits for it
+
+    worker = threading.Thread(target=work, name="dependency-update", daemon=True)
+    splash: Splash | None
+    try:
+        splash = (splash_factory or UpdateSplash)(cancel)
+    except tk.TclError:
+        splash = None  # no display: update without a window
+    worker.start()
+    if splash is not None:
+        with contextlib.suppress(tk.TclError):  # the window died: carry on without it
+            splash.run(events)
+    # Never hand over to the GUI while pip may still be running, even if the
+    # window went away early.
+    worker.join()
+    return results[0]
+
+
+class UpdateSplash:
+    """The small window on screen while the dependencies update.
+
+    Skip (or closing the window) abandons the check. Once pip is installing
+    both are ignored: an interrupted install can leave a package half removed.
+    """
+
+    def __init__(self, cancel: threading.Event) -> None:
+        self._cancel = cancel
+        self._skippable = True
+        self.root = tk.Tk()
+        try:
+            self._build()
+        except BaseException:
+            self.root.destroy()
+            raise
+
+    def _build(self) -> None:
+        root = self.root
+        root.title("YouTube Downloader")
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self.skip)
+
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True, padx=24, pady=20)
+
+        header = tk.Frame(body, bg=BG)
+        header.pack(fill="x")
+        tk.Frame(header, bg=ACCENT, width=4).pack(side="left", fill="y", padx=(0, 10))
+        tk.Label(
+            header,
+            text="Updating YouTube Downloader",
+            bg=BG,
+            fg=TXT_PRIMARY,
+            font=(FONT_SUB[0], 14, "bold"),
+        ).pack(anchor="w")
+
+        self.status_var = tk.StringVar(value="Checking for updates\u2026")
+        tk.Label(
+            body,
+            textvariable=self.status_var,
+            bg=BG,
+            fg=TXT_MUTED,
+            font=FONT_SMALL,
+            wraplength=380,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(14, 8))
+
+        style = ttk.Style(root)
+        style.theme_use("default")
+        style.configure(
+            "Splash.Horizontal.TProgressbar",
+            troughcolor=BG_INPUT,
+            background=ACCENT,
+            bordercolor=BG_INPUT,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            thickness=6,
+        )
+        self.progress = ttk.Progressbar(
+            body, style="Splash.Horizontal.TProgressbar", mode="indeterminate", length=380
+        )
+        self.progress.pack(fill="x")
+        self.progress.start(12)
+
+        self.skip_btn = tk.Button(
+            body,
+            text="Skip",
+            command=self.skip,
+            bg=BG_INPUT,
+            fg=TXT_MUTED,
+            activebackground=BORDER,
+            activeforeground=TXT_PRIMARY,
+            disabledforeground=BORDER,
+            relief="flat",
+            font=FONT_SMALL,
+            cursor="hand2",
+            bd=0,
+            padx=16,
+        )
+        self.skip_btn.pack(anchor="e", pady=(14, 0), ipady=4)
+
+        root.update_idletasks()
+        x = (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2
+        y = (root.winfo_screenheight() - root.winfo_reqheight()) // 3
+        root.geometry(f"+{x}+{y}")
+
+    def run(self, events: Events) -> None:
+        """Show progress from *events* until "done" arrives, then close."""
+        self.root.after(_POLL_MS, self._poll, events)
+        self.root.mainloop()
+
+    def _poll(self, events: Events) -> None:
+        try:
+            while True:
+                kind, payload = events.get_nowait()
+                if kind == "done":
+                    self.progress.stop()
+                    self.root.destroy()
+                    return
+                self.show(*payload)
+        except queue.Empty:
+            pass
+        self.root.after(_POLL_MS, self._poll, events)
+
+    def show(self, message: str, skippable: bool) -> None:
+        self._skippable = skippable
+        self.status_var.set(message)
+        self.skip_btn.configure(state="normal" if skippable else "disabled")
+
+    def skip(self) -> None:
+        if not self._skippable:
+            return  # pip is installing; see the class docstring
+        self._skippable = False
+        self._cancel.set()
+        self.status_var.set("Skipping the update\u2026")
+        self.skip_btn.configure(state="disabled")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def _load_app() -> AppRunner:
+    """Import the GUI. Only now, after the update, may yt-dlp be loaded."""
+    import gui
+
+    return gui.run_app
+
+
+def _show_message(title: str, text: str, error: bool = False) -> None:
+    with contextlib.suppress(tk.TclError):  # no display: nowhere to show it
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            (messagebox.showerror if error else messagebox.showinfo)(title, text, parent=root)
+        finally:
+            root.destroy()
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    update: Callable[[Sequence[str]], UpdateResult | None] = startup_update,
+    load_app: Callable[[], AppRunner] = _load_app,
+) -> int:
+    """Entry point for ``yt-downloader-gui`` and ``python gui.py``.
+
+    The lock handle is deliberately kept alive for the app's lifetime: the
+    advisory lock is released when the file object is closed.
+    """
+    args = sys.argv[1:] if argv is None else list(argv)
+    lock = acquire_instance_lock()
+    if lock is None:
+        _show_message(
+            "Already Running", "Another instance of YouTube Downloader is already running."
+        )
+        return 0
+    try:
+        result = update(args)
+        try:
+            run_app = load_app()
+        except Exception as exc:
+            _show_message(
+                "YouTube Downloader could not start",
+                f"{exc}\n\n"
+                "A dependency failed to load. Reinstall the dependencies with:\n\n"
+                '    python -m pip install -U "yt-dlp[default]"\n\n'
+                f"The last update's log is at:\n{updater.LOG_FILE}",
+                error=True,
+            )
+            return 1
+        run_app(result)
+        return 0
+    finally:
+        # Close only — deliberately do NOT unlink the lock file.
+        #
+        # flock/msvcrt locks live on the inode, not the directory entry, so
+        # unlinking would let a second instance that had already reopened the
+        # path keep a valid lock on a now-nameless inode while a third instance
+        # created a fresh file and locked that too — two apps running at once.
+        # A leftover empty lock file is harmless: the guarantee comes from the
+        # lock, not from the file's absence.
+        with contextlib.suppress(OSError):
+            lock.close()

@@ -9,9 +9,12 @@ from unittest import mock
 
 import pytest
 
+import config
 import download
 import gui  # imported after conftest installs the tkinter stub
+import launcher
 from gui import history_csv_rows
+from updater import Outcome, UpdateResult
 
 
 class TestIsSafeUrl:
@@ -217,3 +220,108 @@ class TestTrackChildProcesses:
             proc = subprocess.Popen([sys.executable, "-c", "pass"])
             proc.wait()
         assert proc in sink
+
+
+class TestStartupStatus:
+    """The status line the window opens with, before any user action."""
+
+    EJS = "EJS solver: bundled (yt-dlp-ejs) | JS runtime: deno"
+
+    def test_without_an_update(self) -> None:
+        assert gui.startup_status(None, self.EJS) == (f"Ready \u2014 {self.EJS}", "idle")
+
+    def test_update_result_is_shown_with_its_severity(self) -> None:
+        result = UpdateResult(Outcome.UPDATED, "Updated yt-dlp 2026.9.16.232951.dev0")
+        assert gui.startup_status(result, self.EJS) == (
+            f"Updated yt-dlp 2026.9.16.232951.dev0\n{self.EJS}",
+            "success",
+        )
+
+    def test_failure_is_shown_as_a_warning(self) -> None:
+        result = UpdateResult(Outcome.CHECK_FAILED, "Could not check for updates: timed out")
+        assert gui.startup_status(result, self.EJS)[1] == "warn"
+
+
+class TestEntryPoints:
+    def test_run_app_opens_the_window_with_the_update_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+        opened: list[object] = []
+
+        class FakeApp:
+            def __init__(self, update_result: UpdateResult | None = None) -> None:
+                opened.append(update_result)
+
+            def mainloop(self) -> None:
+                opened.append("mainloop")
+
+        monkeypatch.setattr(gui, "App", FakeApp)
+        gui.run_app(result)
+        assert opened == [result, "mainloop"]
+
+    def test_old_gui_main_entry_point_goes_through_the_launcher(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-downloader-gui pointed at gui:main before it moved to
+        # launcher:main; scripts installed from older versions still call it.
+        monkeypatch.setattr(launcher, "main", lambda argv=None: 7)
+        assert gui.main() == 7
+
+
+class _Var:
+    """Stands in for a tk variable: the stub's are bodyless."""
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def get(self) -> object:
+        return self._value
+
+    def set(self, value: object) -> None:
+        self._value = value
+
+
+class TestAutoUpdateCheckbox:
+    """The Options checkbox that switches the startup update off and on."""
+
+    @staticmethod
+    def _app() -> gui.App:
+        # No Tk under the stub: build only the state these two methods use.
+        app = gui.App.__new__(gui.App)
+        app.dir_var = _Var("/videos")  # type: ignore[assignment]
+        app.format_var = _Var("720p")  # type: ignore[assignment]
+        app.sub_var = _Var(False)  # type: ignore[assignment]
+        app.sponsor_var = _Var(False)  # type: ignore[assignment]
+        app.playlist_var = _Var(False)  # type: ignore[assignment]
+        app.prefer_direct_var = _Var(False)  # type: ignore[assignment]
+        app.auto_update_var = _Var(True)  # type: ignore[assignment]
+        return app
+
+    def test_switching_it_off_is_saved(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / "cfg.json"))
+        app = self._app()
+        app.auto_update_var.set(False)
+        app._save_current_config()  # pyright: ignore[reportPrivateUsage]
+        assert config.load_config()["auto_update"] is False
+
+    def test_saving_other_settings_keeps_the_choice(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # save_config rewrites the whole file, so every download (which saves
+        # the current settings) would silently switch updates back on.
+        monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / "cfg.json"))
+        app = self._app()
+        app.auto_update_var.set(False)
+        app._save_current_config()  # pyright: ignore[reportPrivateUsage]
+        app.format_var.set("480p")
+        app._save_current_config()  # pyright: ignore[reportPrivateUsage]
+        assert config.load_config()["auto_update"] is False
+
+    def test_saved_choice_is_shown(self) -> None:
+        app = self._app()
+        app._cfg = {**config._DEFAULTS, "auto_update": False}  # pyright: ignore[reportPrivateUsage]
+        app._populate_from_config()  # pyright: ignore[reportPrivateUsage]
+        assert app.auto_update_var.get() is False

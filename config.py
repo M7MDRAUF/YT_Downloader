@@ -52,6 +52,8 @@ _DEFAULTS: dict[str, Any] = {
     "sponsorblock": False,
     "playlist": False,
     "prefer_direct_formats": False,
+    # Upgrade yt-dlp and its dependencies on every GUI start (see updater.py).
+    "auto_update": True,
 }
 
 
