@@ -11,6 +11,7 @@ import pytest
 
 import launcher
 import updater
+from gui_tests.helpers import find_widget
 from updater import CommandResult, Outcome, UpdateResult
 
 CURRENT = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
@@ -86,6 +87,36 @@ class TestUpdateSplash:
         assert seen == [("Installing 1 update: yt-dlp\u2026", "disabled")]
         with pytest.raises(tk.TclError):
             window.root.winfo_exists()  # destroyed
+
+
+class TestSplashForOtherWork:
+    """The same window, used by the Windows build's first-start setup."""
+
+    def test_title_message_and_no_skip(self, destroy_later: Callable[[tk.Misc], None]) -> None:
+        cancel = threading.Event()
+        window = launcher.UpdateSplash(
+            cancel,
+            title="Setting up YouTube Downloader",
+            message="Preparing the first start\u2026",
+            skippable=False,
+        )
+        destroy_later(window.root)
+        window.root.update()
+        find_widget(window.root, tk.Label, "Setting up YouTube Downloader")
+        assert window.status_var.get() == "Preparing the first start\u2026"
+        assert str(window.skip_btn["state"]) == "disabled"
+        close_window(window)
+        assert not cancel.is_set()
+        assert window.root.winfo_exists()
+
+    def test_gets_the_app_icon(
+        self, monkeypatch: pytest.MonkeyPatch, destroy_later: Callable[[tk.Misc], None]
+    ) -> None:
+        iconed: list[Any] = []
+        monkeypatch.setattr(launcher, "apply_icon", iconed.append)
+        window = launcher.UpdateSplash(threading.Event())
+        destroy_later(window.root)
+        assert iconed == [window.root]
 
 
 class TestRunUpdateWithTheRealSplash:

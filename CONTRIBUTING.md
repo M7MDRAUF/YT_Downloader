@@ -32,7 +32,7 @@ python -m ruff check . && python -m ruff format --check .
 ```
 
 ```bash
-python -m mypy config.py download.py gui.py launcher.py theme.py updater.py tests gui_tests
+python -m mypy config.py download.py gui.py launcher.py theme.py updater.py windows tests gui_tests
 ```
 
 ```bash
@@ -81,7 +81,13 @@ Module ownership is deliberate — please keep it.
 - **`updater.py`** owns the startup dependency upgrade: what to upgrade, the
   two pip phases (a skippable `--dry-run` check, then an install that is never
   interrupted), the import self-test and the rollback.
-- **`theme.py`** owns colours and fonts, shared by the window and the splash.
+- **`theme.py`** owns colours, fonts and the window icon, shared by the window
+  and the splash.
+- **`windows/`** is the Windows app: `bootstrap.py` (first start: builds the
+  app's venv, then starts the GUI from it), `launcher.c` (the `.exe`),
+  `build_exe.py` and `make_icon.py`. Run `python windows/build_exe.py` after
+  changing any of it and start the result; its unit tests cannot cover the
+  launcher or a real first start.
 
 **Nothing may import yt-dlp — or any other third-party package — before the
 update has finished.** `launcher.py`, `updater.py`, `theme.py` and `config.py`

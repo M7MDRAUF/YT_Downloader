@@ -92,6 +92,11 @@ What limits the blast radius:
   removed from its environment, and an install that still lands outside the
   running Python (a `target=` in pip.ini) is reported, not claimed as done.
 
+The Windows app does the same in its own virtual environment
+(`%LOCALAPPDATA%\YT_Downloader\venv`). Its first start installs only the
+wheels shipped in the app folder (`--no-index`), so nothing is fetched until
+the first update check.
+
 To turn it off, untick **Update yt-dlp & dependencies at startup** in the GUI,
 start it with `--no-update`, or set `YT_DOWNLOADER_NO_UPDATE=1`. The last run's
 pip output is kept in `update.log` in the app's data directory.

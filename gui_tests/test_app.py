@@ -50,6 +50,18 @@ class TestStatusLineAtStartup:
         assert str(app.status_lbl.cget("fg")) == TXT_WARN
 
 
+class TestWindowIcon:
+    def test_main_window_gets_the_app_icon(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        make_app: Callable[[UpdateResult | None], gui.App],
+    ) -> None:
+        iconed: list[object] = []
+        monkeypatch.setattr(gui, "apply_icon", iconed.append)
+        app = make_app(None)
+        assert iconed == [app]
+
+
 class TestAutoUpdateCheckbox:
     def test_on_by_default(self, make_app: Callable[[UpdateResult | None], gui.App]) -> None:
         app = make_app(None)

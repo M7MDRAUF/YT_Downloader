@@ -48,7 +48,7 @@ def messages(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, bool]]:
     def record(title: str, text: str, error: bool = False) -> None:
         shown.append((title, text, error))
 
-    monkeypatch.setattr(launcher, "_show_message", record)
+    monkeypatch.setattr(launcher, "show_message", record)
     return shown
 
 

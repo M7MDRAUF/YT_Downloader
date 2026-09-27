@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Windows app that needs no Python.** `python windows/build_exe.py`
+  builds `dist/YT Downloader/` and a zip: a 48 KB native `YT Downloader.exe`
+  (with its own icon and version resource), a trimmed copy of CPython, the
+  app, and the wheels of yt-dlp[default], its dependencies and Pillow.
+  - The first start builds a virtual environment in
+    `%LOCALAPPDATA%\YT_Downloader\venv` from those wheels, offline, behind a
+    setup window; after that the startup update keeps it current. A frozen
+    single-file executable would have pinned yt-dlp at build time.
+  - Setup takes ~6 s: `venv --without-pip`, pip unpacked from its wheel
+    (pip refuses to install itself from its own wheel on Windows), then
+    `--no-compile` (compiling ~2000 modules had made it take 46 s).
+  - The environment is rebuilt when it is missing, half-built, or belongs to
+    another runtime folder or Python version; a setup lock keeps two first
+    starts from building it at once.
+  - The app's windows now carry an icon (`assets/icon.ico`, drawn by
+    `windows/make_icon.py`).
 - **Dependencies update themselves when the GUI starts.** Before the main
   window loads, `updater.py` upgrades yt-dlp and its whole `[default]`
   dependency tree (`--upgrade-strategy eager`) in the app's virtual

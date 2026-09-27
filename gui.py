@@ -66,6 +66,7 @@ from theme import (
     TXT_PRIMARY,
     TXT_SUCCESS,
     TXT_WARN,
+    apply_icon,
 )
 from updater import UpdateResult
 
@@ -275,6 +276,7 @@ class App(tk.Tk):
     def __init__(self, update_result: UpdateResult | None = None) -> None:
         super().__init__()
         self.title("YouTube Downloader")
+        apply_icon(self)
         self.configure(bg=BG)
         self.resizable(True, True)
         self.minsize(600, 500)

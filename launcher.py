@@ -18,7 +18,17 @@ from typing import Any, Protocol
 
 import updater
 from config import DATA_DIR, load_config
-from theme import ACCENT, BG, BG_INPUT, BORDER, FONT_SMALL, FONT_SUB, TXT_MUTED, TXT_PRIMARY
+from theme import (
+    ACCENT,
+    BG,
+    BG_INPUT,
+    BORDER,
+    FONT_SMALL,
+    FONT_SUB,
+    TXT_MUTED,
+    TXT_PRIMARY,
+    apply_icon,
+)
 from updater import Outcome, Progress, UpdateResult
 
 _LOCK_FILE = os.path.join(DATA_DIR, ".yt_gui.lock")
@@ -38,16 +48,19 @@ class Splash(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def acquire_instance_lock() -> io.TextIOWrapper | None:
+def acquire_instance_lock(path: str | None = None) -> io.TextIOWrapper | None:
     """Try to acquire a single-instance advisory lock. Return the file handle
     on success, or None if another instance already holds the lock.
+
+    *path* defaults to the app's lock; the Windows build's first-start setup
+    passes its own.
 
     Taken before the update: two launchers running pip against one
     environment at the same time can corrupt it.
     """
     try:
         # Open in write mode; on Windows the file stays locked while open
-        lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
+        lock_fh = open(path or _LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
         if sys.platform == "win32":
             import msvcrt
 
@@ -137,21 +150,31 @@ class UpdateSplash:
 
     Skip (or closing the window) abandons the check. Once pip is installing
     both are ignored: an interrupted install can leave a package half removed.
+    The Windows build's first-start setup reuses it with its own title and
+    message, and with nothing to skip.
     """
 
-    def __init__(self, cancel: threading.Event) -> None:
+    def __init__(
+        self,
+        cancel: threading.Event,
+        *,
+        title: str = "Updating YouTube Downloader",
+        message: str = "Checking for updates\u2026",
+        skippable: bool = True,
+    ) -> None:
         self._cancel = cancel
-        self._skippable = True
+        self._skippable = skippable
         self.root = tk.Tk()
         try:
-            self._build()
+            self._build(title, message)
         except BaseException:
             self.root.destroy()
             raise
 
-    def _build(self) -> None:
+    def _build(self, title: str, message: str) -> None:
         root = self.root
         root.title("YouTube Downloader")
+        apply_icon(root)
         root.configure(bg=BG)
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.skip)
@@ -164,13 +187,13 @@ class UpdateSplash:
         tk.Frame(header, bg=ACCENT, width=4).pack(side="left", fill="y", padx=(0, 10))
         tk.Label(
             header,
-            text="Updating YouTube Downloader",
+            text=title,
             bg=BG,
             fg=TXT_PRIMARY,
             font=(FONT_SUB[0], 14, "bold"),
         ).pack(anchor="w")
 
-        self.status_var = tk.StringVar(value="Checking for updates\u2026")
+        self.status_var = tk.StringVar(value=message)
         tk.Label(
             body,
             textvariable=self.status_var,
@@ -215,6 +238,8 @@ class UpdateSplash:
             padx=16,
         )
         self.skip_btn.pack(anchor="e", pady=(14, 0), ipady=4)
+        if not self._skippable:
+            self.skip_btn.configure(state="disabled")
 
         root.update_idletasks()
         x = (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2
@@ -273,7 +298,7 @@ def _load_app() -> AppRunner:
     return gui.run_app
 
 
-def _show_message(title: str, text: str, error: bool = False) -> None:
+def show_message(title: str, text: str, error: bool = False) -> None:
     with contextlib.suppress(tk.TclError):  # no display: nowhere to show it
         root = tk.Tk()
         root.withdraw()
@@ -297,7 +322,7 @@ def main(
     args = sys.argv[1:] if argv is None else list(argv)
     lock = acquire_instance_lock()
     if lock is None:
-        _show_message(
+        show_message(
             "Already Running", "Another instance of YouTube Downloader is already running."
         )
         return 0
@@ -309,7 +334,7 @@ def main(
         try:
             run_app = load_app()
         except Exception as exc:
-            _show_message(
+            show_message(
                 "YouTube Downloader could not start",
                 f"{exc}\n\n"
                 "A dependency failed to load. Reinstall the dependencies with:\n\n"

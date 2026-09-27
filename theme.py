@@ -5,7 +5,10 @@ gui.py may be imported: gui.py loads yt-dlp, and the dependency update has to
 finish before anything does.
 """
 
+import contextlib
+import os
 import sys
+from typing import Any
 
 BG = "#0d1117"
 BG_CARD = "#161b22"
@@ -38,3 +41,19 @@ FONT_INPUT = (_FONT, 12)
 FONT_BTN = (_FONT, 12, "bold")
 FONT_SMALL = (_FONT, 10)
 FONT_HIST = (_FONT, 10)
+
+# Beside the modules in both the repository and the Windows build; a plain
+# `pip install .` does not ship it, and the windows simply keep Tk's default.
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+
+
+def apply_icon(window: Any) -> None:
+    """Give *window*, and every dialog it opens later, the app icon.
+
+    Decoration only: a missing file, or a Tk that cannot read .ico files (X11),
+    leaves the default icon in place.
+    """
+    if not os.path.isfile(ICON_FILE):
+        return
+    with contextlib.suppress(Exception):
+        window.iconbitmap(default=ICON_FILE)

@@ -121,7 +121,8 @@ addopts = "-v --tb=short"
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["."]
-omit = ["tests/*", "gui_tests/*", ".venv/*"]
+# make_icon.py is a one-off asset generator (needs Pillow), not shipped code.
+omit = ["tests/*", "gui_tests/*", ".venv/*", "windows/make_icon.py"]
 
 [tool.coverage.report]
 show_missing = true
@@ -136,7 +137,7 @@ exclude_lines = [
 # Bandit — security linter
 # ---------------------------------------------------------------------------
 [tool.bandit]
-exclude_dirs = ["tests", ".venv"]
+exclude_dirs = ["tests", "gui_tests", ".venv", "dist", "build"]
 skips = ["B603", "B607", "B404", "B110", "B112", "B104", "B606", "B310"]  # all flagged patterns are intentional/guarded
 
 # ---------------------------------------------------------------------------
@@ -144,4 +145,4 @@ skips = ["B603", "B607", "B404", "B110", "B112", "B104", "B606", "B310"]  # all 
 # ---------------------------------------------------------------------------
 [tool.vulture]
 min_confidence = 80
-paths = ["config.py", "download.py", "gui.py", "launcher.py", "theme.py", "updater.py"]
+paths = ["config.py", "download.py", "gui.py", "launcher.py", "theme.py", "updater.py", "windows"]
