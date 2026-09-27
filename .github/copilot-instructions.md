@@ -19,7 +19,7 @@
   - `pytest gui_tests` — real-window GUI tests; need a display and their own pytest process (`xvfb-run -a` on headless Linux).
   - `bandit -c pyproject.toml -r .`, `vulture`, `pip-audit` — security and dead code.
 - CI runs these on every push and PR to `main` (`.github/workflows/ci.yml`).
-- The Windows app is built with `python windows/build_exe.py` (MinGW-w64 gcc/windres on PATH); `windows/bootstrap.py` must stay standard-library only, like the launcher.
+- The Windows app is built with `python windows/build_exe.py` (MinGW-w64 gcc/windres on PATH); `windows/bootstrap.py` must stay standard-library only, like the launcher, and its exit codes (0, `EXIT_REPORTED`) are mirrored in `windows/launcher.c`.
 - Real downloads require `ffmpeg` on `PATH`. `Pillow` and `deno` are optional and must remain optional.
 
 ## Conventions

@@ -8,7 +8,9 @@ real process, and its tests use short-lived ``python -c`` children.
 
 # pyright: reportPrivateUsage=false
 
+import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -283,6 +285,47 @@ class TestRunCommand:
         )
         result = updater.run_command([sys.executable, "-c", code])
         assert result.stdout.split() == ["None", "None", "0"]
+
+    def test_a_python_started_with_dash_e_passes_it_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The Windows app runs with -E so PYTHONHOME/PYTHONPATH meant for
+        # another Python cannot break it; pip and the self-test are its
+        # children and must not pick them up either.
+        monkeypatch.setattr(updater, "_ignores_environment", lambda: True)
+        monkeypatch.setenv("PYTHONHOME", "C:\\Other\\Python")
+        monkeypatch.setenv("PYTHONPATH", "C:\\Other\\site-packages")
+        code = (
+            "import os; print(os.environ.get('PYTHONHOME'), os.environ.get('PYTHONPATH'),"
+            " os.environ.get('PYTHONIOENCODING'))"
+        )
+        result = updater.run_command([sys.executable, "-E", "-c", code])
+        assert result.stdout.split() == ["None", "None", "utf-8"]
+
+    @pytest.mark.parametrize(("flags", "expected"), [(["-E"], "True"), ([], "False")])
+    def test_knows_whether_python_ignores_the_environment(
+        self, tmp_path: pathlib.Path, flags: list[str], expected: str
+    ) -> None:
+        code = "import updater; print(updater._ignores_environment())"
+        result = subprocess.run(
+            [sys.executable, *flags, "-c", code],
+            cwd=pathlib.Path(updater.__file__).parent,
+            env=dict(os.environ, APPDATA=str(tmp_path)),  # config.py makes its data folder
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        assert result.stdout.strip() == expected
+
+    def test_otherwise_python_settings_are_left_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(updater, "_ignores_environment", lambda: False)
+        monkeypatch.setenv("PYTHONPATH", "somewhere")
+        code = "import os; print(os.environ.get('PYTHONPATH'))"
+        result = updater.run_command([sys.executable, "-c", code])
+        assert result.stdout.split() == ["somewhere"]
 
     def test_missing_program_is_a_result_not_an_exception(self, tmp_path: pathlib.Path) -> None:
         result = updater.run_command([str(tmp_path / "no-such-program")])
@@ -712,6 +755,20 @@ class TestBrokenUpdateIsNotRetried:
         assert run_update(pip, state_path=state).outcome is Outcome.FAILED
         pip.failing_pins.clear()
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+
+class TestStateBelongsToTheEnvironment:
+    def test_state_file_lives_in_the_environment(self) -> None:
+        # The Windows app's venv and a pip-installed copy share the data
+        # folder, but a nightly holdover or a held-back release describes
+        # one environment. (A private copy of the module: the conftest points
+        # this one's STATE_FILE at a scratch folder.)
+        spec = importlib.util.spec_from_file_location("updater_copy", updater.__file__)
+        assert spec is not None
+        assert spec.loader is not None
+        copy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(copy)
+        assert pathlib.Path(copy.STATE_FILE).parent == pathlib.Path(sys.prefix)
 
 
 class TestSeverity:

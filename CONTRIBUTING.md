@@ -87,12 +87,16 @@ Module ownership is deliberate — please keep it.
   app's venv, then starts the GUI from it), `launcher.c` (the `.exe`),
   `build_exe.py` and `make_icon.py`. Run `python windows/build_exe.py` after
   changing any of it and start the result; its unit tests cannot cover the
-  launcher or a real first start.
+  launcher or a real first start. `bootstrap.py` and `launcher.c` share one
+  contract: exit code 0 or `EXIT_REPORTED` means the user has been told
+  everything, and any other makes the launcher show the end of
+  `bootstrap.log` (a test keeps the two values in step).
 
 **Nothing may import yt-dlp — or any other third-party package — before the
 update has finished.** `launcher.py`, `updater.py`, `theme.py` and `config.py`
 import only the standard library at module level, and the launcher imports
-`gui` lazily. On Windows a loaded native extension cannot be replaced, and
+`gui` lazily. So does `windows/bootstrap.py`, which runs on the bundled
+runtime before the app's environment even exists. On Windows a loaded native extension cannot be replaced, and
 upgrading an imported package mixes old and new code in one process. For the
 same reason the block at the very top of `gui.py` hands `python gui.py` to the
 launcher before `gui.py`'s own imports run: keep it first.

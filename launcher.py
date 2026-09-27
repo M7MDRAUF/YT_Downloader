@@ -6,6 +6,7 @@ at the top of this module is standard library or equally dependency-free.
 """
 
 import contextlib
+import dataclasses
 import io
 import os
 import queue
@@ -34,6 +35,12 @@ from updater import Outcome, Progress, UpdateResult
 _LOCK_FILE = os.path.join(DATA_DIR, ".yt_gui.lock")
 _POLL_MS = 100
 
+# Set by the Windows app (windows/bootstrap.py) to the marker file that makes
+# it trust its venv. Its users have no pip to mend a broken environment with,
+# so removing the marker is the repair: the next start rebuilds the venv from
+# the wheels shipped with the app.
+REPAIR_MARKER_ENV = "YT_DOWNLOADER_VENV_MARKER"
+
 Update = Callable[[Progress, threading.Event], UpdateResult]
 AppRunner = Callable[[UpdateResult | None], None]
 Events = queue.Queue[tuple[str, Any]]
@@ -48,19 +55,17 @@ class Splash(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def acquire_instance_lock(path: str | None = None) -> io.TextIOWrapper | None:
+def acquire_instance_lock() -> io.TextIOWrapper | None:
     """Try to acquire a single-instance advisory lock. Return the file handle
     on success, or None if another instance already holds the lock.
 
-    *path* defaults to the app's lock; the Windows build's first-start setup
-    passes its own.
-
     Taken before the update: two launchers running pip against one
-    environment at the same time can corrupt it.
+    environment at the same time can corrupt it. The Windows app's first
+    start takes it too, before it replaces the environment the app runs from.
     """
     try:
         # Open in write mode; on Windows the file stays locked while open
-        lock_fh = open(path or _LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
+        lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
         if sys.platform == "win32":
             import msvcrt
 
@@ -298,6 +303,36 @@ def _load_app() -> AppRunner:
     return gui.run_app
 
 
+def _schedule_repair() -> bool:
+    """Have the Windows app rebuild its environment on its next start.
+
+    False when this is not the Windows app or the marker cannot be removed.
+    """
+    marker = os.environ.get(REPAIR_MARKER_ENV)
+    if not marker:
+        return False
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        pass  # already scheduled
+    except OSError:
+        return False
+    return True
+
+
+def _load_failure_advice() -> str:
+    if _schedule_repair():
+        return (
+            "A dependency failed to load. Start YouTube Downloader again: it "
+            "will set up its Python environment afresh from the files it came "
+            "with. If this keeps happening, extract a fresh copy of the app."
+        )
+    return (
+        "A dependency failed to load. Reinstall the dependencies with:\n\n"
+        '    python -m pip install -U "yt-dlp[default]"'
+    )
+
+
 def show_message(title: str, text: str, error: bool = False) -> None:
     with contextlib.suppress(tk.TclError):  # no display: nowhere to show it
         root = tk.Tk()
@@ -331,14 +366,18 @@ def main(
             result = update(args)
         except Exception as exc:  # a bug here must cost the update, not the app
             result = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
+        if result is not None and result.outcome is Outcome.BROKEN and _schedule_repair():
+            result = dataclasses.replace(
+                result,
+                message="The update broke yt-dlp and could not be undone. "
+                "Start YouTube Downloader again to repair it.",
+            )
         try:
             run_app = load_app()
         except Exception as exc:
             show_message(
                 "YouTube Downloader could not start",
-                f"{exc}\n\n"
-                "A dependency failed to load. Reinstall the dependencies with:\n\n"
-                '    python -m pip install -U "yt-dlp[default]"\n\n'
+                f"{exc}\n\n{_load_failure_advice()}\n\n"
                 f"The last update's log is at:\n{updater.LOG_FILE}",
                 error=True,
             )

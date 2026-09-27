@@ -10,9 +10,10 @@ a half-built environment is never mistaken for a ready one.
 import json
 import os
 import pathlib
+import sys
 import threading
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -27,7 +28,7 @@ EXPECTED = {"runtime": "c:\\apps\\yt downloader\\runtime", "python": "3.14.7"}
 @pytest.fixture(autouse=True)
 def _no_real_setup_files(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
     monkeypatch.setattr(bootstrap, "SETUP_LOG", str(tmp_path / "setup.log"))
-    monkeypatch.setattr(bootstrap, "SETUP_LOCK", str(tmp_path / ".yt_setup.lock"))
+    monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
 
 
 def make_venv(root: pathlib.Path, marker: object | None = EXPECTED) -> pathlib.Path:
@@ -56,12 +57,17 @@ class FakeRuntime:
     """Plays the bundled Python and the new venv's pip.
 
     ``venv`` creates the Scripts folder like the real module does; the pip
-    step fails when ``pip_fails`` is set.
+    step fails when ``pip_fails`` is set, with *pip_error* if given.
     """
 
-    def __init__(self, venv_fails: bool = False, pip_fails: bool = False) -> None:
+    def __init__(
+        self, venv_fails: bool = False, pip_fails: bool = False, pip_error: str | None = None
+    ) -> None:
         self.venv_fails = venv_fails
-        self.pip_fails = pip_fails
+        self.pip_fails = pip_fails or pip_error is not None
+        self.pip_error = pip_error or (
+            "ERROR: Could not find a version that satisfies the requirement Pillow\n"
+        )
         self.commands: list[list[str]] = []
 
     def __call__(
@@ -82,9 +88,7 @@ class FakeRuntime:
             (scripts / "python.exe").write_bytes(b"MZ")
             return CommandResult(0, "", "")
         if self.pip_fails:
-            return CommandResult(
-                1, "", "ERROR: Could not find a version that satisfies the requirement Pillow\n"
-            )
+            return CommandResult(1, "", self.pip_error)
         return CommandResult(0, "Successfully installed yt-dlp Pillow\n", "")
 
 
@@ -120,7 +124,7 @@ class TestVenvReady:
 class TestSetup:
     @staticmethod
     def run(
-        tmp_path: pathlib.Path, runtime: FakeRuntime, **kwargs: Any
+        tmp_path: pathlib.Path, runtime: bootstrap.Runner, **kwargs: Any
     ) -> tuple[pathlib.Path, pathlib.Path, Any]:
         venv = tmp_path / "venv"
         wheels = kwargs.pop("wheels", None) or make_wheels(tmp_path)
@@ -149,9 +153,57 @@ class TestSetup:
         assert "--no-index" in install
         assert install[install.index("--find-links") + 1] == str(wheels)
         assert "--only-binary=:all:" in install
-        # Compiling ~2000 modules up front tripled the setup time; Python
-        # compiles the few it imports, on first use, instead.
+        # Compiling ~2000 modules up front took 14-17 s of a 23 s setup;
+        # Python compiles the few it imports, on first use, instead.
         assert "--no-compile" in install
+
+    def test_seed_install_ignores_pip_configuration(self, tmp_path: pathlib.Path) -> None:
+        # A pip.ini meant for the user's own projects (target=, user=,
+        # require-virtualenv=...) has no say over the app's bundled install.
+        runtime = FakeRuntime()
+        self.run(tmp_path, runtime)
+        _create, install = runtime.commands
+        assert "--isolated" in install
+
+    def test_app_folder_with_brackets_in_its_name(self, tmp_path: pathlib.Path) -> None:
+        # "YT Downloader [portable]" is a fine folder name, but to glob,
+        # [...] is a pattern.
+        wheels = make_wheels(tmp_path / "YT Downloader [portable]")
+        _venv, _wheels, result = self.run(tmp_path, FakeRuntime(), wheels=wheels)
+        assert result.outcome is Outcome.UPDATED
+
+    def test_a_failed_rebuild_never_leaves_a_trusted_marker(self, tmp_path: pathlib.Path) -> None:
+        # `venv --clear` can stop part-way (a file in use): whatever it left
+        # must not pass for a finished environment.
+        venv = make_venv(tmp_path)
+        _venv, _wheels, result = self.run(tmp_path, FakeRuntime(venv_fails=True))
+        assert result.outcome is Outcome.FAILED
+        assert not (venv / bootstrap.MARKER).exists()
+
+    def test_never_raises(self, tmp_path: pathlib.Path) -> None:
+        def crashing(
+            _cmd: Sequence[str],
+            _timeout: float | None,
+            _cancel: threading.Event | None,
+            _stop_when: Callable[[str], bool] | None = None,
+            /,
+        ) -> CommandResult:
+            raise RuntimeError("disk on fire")
+
+        log = tmp_path / "setup.log"
+        _venv, _wheels, result = self.run(tmp_path, crashing, log_path=str(log))
+        assert result.outcome is Outcome.FAILED
+        assert "disk on fire" in result.message
+        assert "Traceback" in log.read_text(encoding="utf-8")
+
+    def test_a_long_error_is_shortened_for_the_message(self, tmp_path: pathlib.Path) -> None:
+        # The reason is shown in a message box; the log keeps all of it.
+        error = "ERROR: " + "x" * 5000
+        log = tmp_path / "setup.log"
+        _venv, _wheels, result = self.run(tmp_path, FakeRuntime(pip_error=error), log_path=str(log))
+        assert result.outcome is Outcome.FAILED
+        assert len(result.message) < 400
+        assert "x" * 5000 in log.read_text(encoding="utf-8")
 
     def test_pip_is_unpacked_into_the_venv(self, tmp_path: pathlib.Path) -> None:
         # ensurepip compiles everything (seconds), and pip refuses to install
@@ -255,20 +307,31 @@ class TestMain:
     @pytest.fixture
     def env(self, tmp_path: pathlib.Path) -> dict[str, Any]:
         launched: list[list[str]] = []
+        contexts: list[tuple[str, dict[str, str]]] = []
         messages: list[tuple[str, str, bool]] = []
+        lock_closed_when_shown: list[bool] = []
         lock = _Lock()
+
+        def launch(cmd: list[str], cwd: str, environment: Mapping[str, str]) -> None:
+            launched.append(cmd)
+            contexts.append((cwd, dict(environment)))
+
+        def show_message(title: str, text: str, error: bool = False) -> None:
+            messages.append((title, text, error))
+            lock_closed_when_shown.append(lock.closed)
+
         return {
             "venv": str(tmp_path / "venv"),
             "launched": launched,
+            "contexts": contexts,
             "messages": messages,
+            "lock_closed_when_shown": lock_closed_when_shown,
             "lock": lock,
             "kwargs": {
                 "venv": str(tmp_path / "venv"),
                 "marker": EXPECTED,
-                "launch": launched.append,
-                "show_message": lambda title, text, error=False: messages.append(
-                    (title, text, error)
-                ),
+                "launch": launch,
+                "show_message": show_message,
                 "splash_factory": _DrainingSplash,
                 "acquire_lock": lambda: lock,
                 "app_dir": "A",
@@ -294,12 +357,39 @@ class TestMain:
 
     def test_failed_setup_explains_and_does_not_start(self, env: dict[str, Any]) -> None:
         code = bootstrap.main([], runner=FakeRuntime(pip_fails=True), **env["kwargs"])
-        assert code == 1
+        # YT Downloader.exe adds no message of its own for this exit code.
+        assert code == bootstrap.EXIT_REPORTED
         assert env["launched"] == []
         [(_title, text, error)] = env["messages"]
         assert error is True
         assert "Pillow" in text
-        assert env["lock"].closed
+        # Freed before the message: a start made meanwhile simply tries again.
+        assert env["lock_closed_when_shown"] == [True]
+
+    def test_the_app_is_told_where_the_marker_is(self, env: dict[str, Any]) -> None:
+        # launcher.py removes it when the app cannot load, so that the next
+        # start rebuilds the venv.
+        assert bootstrap.main([], runner=FakeRuntime(), **env["kwargs"]) == 0
+        [(cwd, environment)] = env["contexts"]
+        assert cwd == "A"
+        assert environment[launcher.REPAIR_MARKER_ENV] == os.path.join(
+            env["venv"], bootstrap.MARKER
+        )
+
+    def test_does_not_rebuild_the_venv_of_a_running_app(self, env: dict[str, Any]) -> None:
+        # The folder moved while the app was running: rebuilding would
+        # delete files the running app has loaded. Its lock says it runs.
+        kwargs = {key: value for key, value in env["kwargs"].items() if key != "acquire_lock"}
+        running = launcher.acquire_instance_lock()
+        assert running is not None
+        try:
+            runtime = FakeRuntime()
+            assert bootstrap.main([], runner=runtime, **kwargs) == 0
+            assert runtime.commands == []
+            assert env["launched"] == []
+            assert len(env["messages"]) == 1
+        finally:
+            running.close()
 
     def test_second_start_during_setup_waits_its_turn(self, env: dict[str, Any]) -> None:
         # Two first starts building one venv at once would break it.
@@ -327,10 +417,40 @@ class TestMain:
 
 
 class TestExpectedMarker:
-    def test_identifies_the_runtime_folder_and_python(self, tmp_path: pathlib.Path) -> None:
+    def test_identifies_the_runtime_folder(self, tmp_path: pathlib.Path) -> None:
         marker = bootstrap.expected_marker(str(tmp_path / "Runtime"))
-        assert marker["runtime"] == os.path.normcase(str(tmp_path / "Runtime"))
-        assert marker["python"].count(".") == 2
+        assert marker["runtime"] == os.path.normcase(os.path.realpath(tmp_path / "Runtime"))
+
+    def test_a_python_bug_fix_release_keeps_the_venv(self) -> None:
+        # 3.14.7 -> 3.14.8 keeps the ABI the venv's compiled packages were
+        # built for; only a new minor version needs a new environment.
+        marker = bootstrap.expected_marker("rt")
+        assert marker["python"] == f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    def test_a_folder_reached_through_a_junction_is_the_same_runtime(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Otherwise every start made through the junction (or a subst drive)
+        # would look like a moved folder and rebuild the venv.
+        if sys.platform != "win32":
+            pytest.skip("NTFS junctions")
+        import _winapi
+
+        real = tmp_path / "real"
+        (real / "runtime").mkdir(parents=True)
+        _winapi.CreateJunction(str(real), str(tmp_path / "link"))
+        assert bootstrap.expected_marker(
+            str(tmp_path / "link" / "runtime")
+        ) == bootstrap.expected_marker(str(real / "runtime"))
+
+
+class TestExitCodes:
+    def test_the_launcher_knows_which_exit_needs_no_message(self) -> None:
+        # YT Downloader.exe explains any other exit code itself.
+        source = (pathlib.Path(bootstrap.__file__).parent / "launcher.c").read_text(
+            encoding="utf-8"
+        )
+        assert f"#define EXIT_REPORTED {bootstrap.EXIT_REPORTED}\n" in source
 
 
 class TestDefaultVenvDir:

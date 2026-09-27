@@ -48,8 +48,10 @@ DISABLE_FLAG = "--no-update"
 DISABLE_ENV = "YT_DOWNLOADER_NO_UPDATE"
 LOG_FILE = os.path.join(DATA_DIR, "update.log")
 # What the next start needs to know: the nightly channel (see
-# _follows_nightly) and an update that failed its self-test.
-STATE_FILE = os.path.join(DATA_DIR, "update_state.json")
+# _follows_nightly) and an update that failed its self-test. Both describe
+# one environment, so the file lives in it: the Windows app's venv and a
+# pip-installed copy share DATA_DIR but not their packages.
+STATE_FILE = os.path.join(sys.prefix, "yt-downloader-update-state.json")
 
 # The check only reads the index, so it can be given up on; pip's own
 # --timeout/--retries below bound each network call inside it.
@@ -363,6 +365,10 @@ def parse_report(text: str) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+def _ignores_environment() -> bool:
+    return bool(sys.flags.ignore_environment)
+
+
 def run_command(
     cmd: Sequence[str],
     timeout: float | None = None,
@@ -371,7 +377,12 @@ def run_command(
 ) -> CommandResult:
     """Run *cmd*, killing it on *timeout*, when *cancel* is set, or as soon as
     a line of its stderr satisfies *stop_when*. Never raises."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PIP_NO_INPUT="1")
+    env = dict(os.environ)
+    if _ignores_environment():
+        # Started with -E (the Windows app): PYTHONHOME or PYTHONPATH set for
+        # another Python must not reach pip or the self-test either.
+        env = {key: value for key, value in env.items() if not key.upper().startswith("PYTHON")}
+    env.update(PYTHONIOENCODING="utf-8", PIP_NO_INPUT="1")
     # Settings that would install somewhere this interpreter never imports
     # from. (The same keys in pip.ini are caught after the install.)
     for key in ("PIP_TARGET", "PIP_PREFIX", "PIP_ROOT"):

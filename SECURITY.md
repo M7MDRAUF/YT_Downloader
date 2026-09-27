@@ -94,12 +94,22 @@ What limits the blast radius:
 
 The Windows app does the same in its own virtual environment
 (`%LOCALAPPDATA%\YT_Downloader\venv`). Its first start installs only the
-wheels shipped in the app folder (`--no-index`), so nothing is fetched until
-the first update check.
+wheels shipped in the app folder (`--no-index --isolated`), so nothing is
+downloaded before the update check that follows it.
 
 To turn it off, untick **Update yt-dlp & dependencies at startup** in the GUI,
 start it with `--no-update`, or set `YT_DOWNLOADER_NO_UPDATE=1`. The last run's
 pip output is kept in `update.log` in the app's data directory.
+
+### The Windows app
+
+- **Keep its folder where only you can write,** such as your user folder.
+  Whoever can change the files in it (the launcher, the Python runtime, the
+  wheels) runs code as you the next time you start the app, and a folder
+  created at the root of `C:\` is writable by every account on the PC.
+- **`YT Downloader.exe` is not code-signed.** SmartScreen may warn before the
+  first start, and Windows 11 with Smart App Control on blocks it outright.
+  Check where a copy came from before running it.
 
 ### Thumbnail fetching is SSRF-guarded
 

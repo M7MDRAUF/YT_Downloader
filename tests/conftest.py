@@ -119,6 +119,14 @@ def _no_real_update_files(
     monkeypatch.setattr(updater, "STATE_FILE", str(scratch / "update_state.json"))
 
 
+@pytest.fixture(autouse=True)
+def _not_the_windows_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed start of the Windows app deletes the file this variable names."""
+    import launcher
+
+    monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
+
+
 @pytest.fixture
 def real_cookie_probe(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Restore the genuine ``get_cookies_browser`` for tests that target it.

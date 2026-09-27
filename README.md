@@ -151,27 +151,39 @@ command starts through the launcher, so it updates the dependencies too.
 
 ### Windows app (no Python needed)
 
-A portable Windows build: extract the zip anywhere and double-click
+A portable Windows build: extract the zip into a folder of your own (see
+[SECURITY.md](SECURITY.md#the-windows-app)) and double-click
 **`YT Downloader.exe`**. The folder carries its own Python, so nothing else
 needs installing — except [ffmpeg](https://ffmpeg.org/download.html), as for
 every install (`winget install Gyan.FFmpeg`).
 
-- **First start** (about 10 seconds, offline): a small window sets up the app's
-  own Python environment in `%LOCALAPPDATA%\YT_Downloader\venv` from the wheels
-  shipped in the folder.
-- **Every start after that** checks for updates exactly like the Python version
-  (see [Automatic updates on startup](#automatic-updates-on-startup)), so the
-  app keeps working when YouTube changes. `YT Downloader.exe --no-update` and the
+- **First start:** a small window sets up the app's own Python environment in
+  `%LOCALAPPDATA%\YT_Downloader\venv` from the wheels shipped in the folder
+  (about 10 seconds, nothing downloaded). The app then opens and checks for
+  updates, as on every start.
+- **Every start** checks for updates exactly like the Python version (see
+  [Automatic updates on startup](#automatic-updates-on-startup)), so the app
+  keeps working when YouTube changes. `YT Downloader.exe --no-update` and the
   Options checkbox work here too.
-- **Moved the folder?** The next start notices and sets the environment up again.
+- **Moved the folder, or unpacked a build with a newer Python?** The next start
+  notices and sets the environment up again.
+- **Something broke?** If the app says a dependency failed to load, or that an
+  update broke yt-dlp, start it again: it rebuilds its environment from the
+  wheels in its folder. Deleting `%LOCALAPPDATA%\YT_Downloader\venv` does the
+  same by hand. The logs are in `%APPDATA%\YT_Downloader`: `setup.log` (the
+  first start), `bootstrap.log` (what the app's Python printed while starting)
+  and `update.log`.
+- **Pin `YT Downloader.exe`** (or a shortcut to it) to the taskbar, not the
+  running window: that window belongs to the app's `pythonw.exe`, so pinning it
+  would pin Python.
 - **Uninstall:** delete the folder and `%LOCALAPPDATA%\YT_Downloader`; settings
   and history live in `%APPDATA%\YT_Downloader`.
-- A copy downloaded from the internet is unsigned, so Windows SmartScreen may ask
-  first (**More info → Run anyway**).
+- The executable is not code-signed: SmartScreen may ask first (**More info →
+  Run anyway**), and Windows 11 with Smart App Control on blocks it outright.
 
 Why not a single frozen `.exe` (PyInstaller and the like)? Those embed yt-dlp
 inside the executable, where nothing can update it — and YouTube breaks old
-yt-dlp versions within weeks. Here the executable is a 48 KB native launcher;
+yt-dlp versions within weeks. Here the executable is a ~50 KB native launcher;
 everything that goes stale lives in an environment the updater can refresh.
 
 To build it (Windows, run from the project's venv):
@@ -180,8 +192,9 @@ To build it (Windows, run from the project's venv):
 python windows/build_exe.py
 ```
 
-That writes `dist/YT Downloader/` and `dist/YT-Downloader-<version>-windows-x64.zip`.
-It copies the CPython the command runs on (trimmed to what the app uses),
+That writes `dist/YT Downloader/` and `dist/YT-Downloader-<version>-windows-x64.zip`
+(`-arm64` when built with an ARM64 Python). It copies the CPython the command
+runs on (trimmed to what the app uses, then started once to check the copy),
 downloads the wheels, and compiles the launcher, which needs MinGW-w64 `gcc`
 and `windres` on PATH (`winget install BrechtSanders.WinLibs.POSIX.UCRT`).
 `--channel stable|nightly` picks the yt-dlp channel to ship; the default
@@ -245,9 +258,10 @@ Settings are auto-saved to `.yt_config.json` under the app's platform-specific d
 Download history is kept separately in `.yt_history.json` in the same directory,
 capped at the 50 most recent entries. Both files are migrated automatically from
 the older location beside the source files, if one exists. The same directory
-holds `update.log`, the pip output of the most recent startup update, and
-`update_state.json`, which remembers the nightly channel and any update held
-back after failing its self-test.
+holds `update.log`, the pip output of the most recent startup update. What the
+updater has to remember — the nightly channel, and any update held back after
+failing its self-test — describes one environment's packages, so it lives in
+that virtual environment: `yt-downloader-update-state.json`.
 
 ## Security notes
 

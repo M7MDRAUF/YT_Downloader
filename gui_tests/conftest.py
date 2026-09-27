@@ -55,6 +55,8 @@ def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path)
     monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
     monkeypatch.setattr(updater, "LOG_FILE", str(tmp_path / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(tmp_path / "update_state.json"))
+    # A failed start of the Windows app deletes the file this variable names.
+    monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
 
 
 @pytest.fixture

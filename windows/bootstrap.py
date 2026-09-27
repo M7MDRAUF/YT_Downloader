@@ -1,8 +1,10 @@
 """First start of the Windows build: a private virtual environment, then the app.
 
 ``YT Downloader.exe`` runs this with the bundled interpreter
-(``runtime/pythonw.exe -E -s app/bootstrap.py``). The app itself then runs from
-a virtual environment in ``%LOCALAPPDATA%\\YT_Downloader\\venv``:
+(``runtime/pythonw.exe -E -s -X utf8 app/bootstrap.py``) and waits for it:
+unless it exits with 0 or EXIT_REPORTED, the launcher shows what it wrote to
+stderr. The app itself then runs from a virtual environment in
+``%LOCALAPPDATA%\\YT_Downloader\\venv``:
 
 - the startup update (updater.py) only ever changes an environment the app
   owns, and a venv is that. A frozen executable would pin yt-dlp to whatever
@@ -11,27 +13,29 @@ a virtual environment in ``%LOCALAPPDATA%\\YT_Downloader\\venv``:
   including somewhere read-only.
 
 The venv is (re)built from the wheels bundled beside the runtime, offline,
-whenever it is missing, half-built, or belongs to another runtime folder or
-Python version (the app folder moved, or a new build shipped a new Python).
+whenever it is missing, half-built, belongs to another runtime folder or
+Python version (the app folder moved, or a new build shipped a new Python),
+or the app asked for it to be (``launcher.REPAIR_MARKER_ENV``).
 
 Standard library only, like everything that runs before the update.
 """
 
 import contextlib
+import ctypes
 import datetime
 import glob
 import json
 import os
-import platform
 import subprocess
 import sys
+import traceback
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import launcher
 import updater
-from config import DATA_DIR
+from config import DATA_DIR, atomic_write_json
 from updater import CommandResult, Outcome, Progress, UpdateResult
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -41,14 +45,19 @@ WHEELS = os.path.join(ROOT, "wheels")
 
 MARKER = "yt-downloader-venv.json"
 SETUP_LOG = os.path.join(DATA_DIR, "setup.log")
-SETUP_LOCK = os.path.join(DATA_DIR, ".yt_setup.lock")
 # Local wheels only, so seconds rather than minutes; generous for slow disks
 # and antivirus scanning every new file.
 SETUP_TIMEOUT = 600.0
+# How much of pip's error fits in the message box; the setup log keeps it all.
+REASON_CHARS = 300
 
 # Installed by name from the bundled wheels. ">=0.dev0" names a pre-release,
 # so a nightly yt-dlp wheel is accepted (pip refuses pre-releases otherwise).
 SEED_REQUIREMENTS = ("yt-dlp[default]>=0.dev0", "Pillow")
+
+# Failed, and said why in a message box. YT Downloader.exe (launcher.c) shows
+# an error of its own for any exit code but this and 0.
+EXIT_REPORTED = 64
 
 Runner = updater.Runner
 
@@ -61,10 +70,15 @@ def default_venv_dir() -> str:
 
 
 def expected_marker(runtime: str = RUNTIME) -> dict[str, str]:
-    """What a venv built by this copy of the app records about itself."""
+    """What a venv built by this copy of the app records about itself.
+
+    The runtime folder as the file system resolves it (reaching it through a
+    junction or a subst drive is not a move), and Python's minor version: a
+    bug-fix release keeps the ABI the venv's compiled packages were built for.
+    """
     return {
-        "runtime": os.path.normcase(os.path.abspath(runtime)),
-        "python": platform.python_version(),
+        "runtime": os.path.normcase(os.path.realpath(runtime)),
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
     }
 
 
@@ -90,21 +104,29 @@ def setup(
     marker: Mapping[str, str] | None = None,
     log_path: str | None = None,
 ) -> UpdateResult:
-    """Build *venv* from the bundled interpreter and wheels.
+    """Build *venv* from the bundled interpreter and wheels. Never raises.
 
     Three steps, each measured on a real first start: ``venv`` without pip
     (ensurepip installs and compiles pip: seconds), pip unpacked from its wheel
     (pip will not install itself from its own wheel on Windows: "To modify
     pip, please run ..."), then everything else with ``--no-compile``
-    (compiling ~2000 modules tripled the time; Python compiles the few it
-    imports on first use). The marker that makes the venv "ready" is written
-    last, so a setup that dies part-way is simply redone on the next start.
+    (compiling ~2000 modules up front took 14-17 s of a 23 s setup; Python
+    compiles the few it imports on first use).
     """
     log = [f"YT Downloader first-start setup, {datetime.datetime.now():%Y-%m-%d %H:%M:%S}"]
-    result = _build(venv, progress, runner, python, wheels, log)
-    if result.outcome is Outcome.UPDATED:
-        with open(os.path.join(venv, MARKER), "w", encoding="utf-8") as f:
-            json.dump(dict(marker if marker is not None else expected_marker()), f)
+    try:
+        result = _build(
+            venv,
+            progress,
+            runner,
+            python,
+            wheels,
+            marker if marker is not None else expected_marker(),
+            log,
+        )
+    except Exception as exc:  # a message and a log beat a start that silently dies
+        log.extend(["", traceback.format_exc().rstrip()])
+        result = _failed(str(exc) or type(exc).__name__)
     if log_path:
         with contextlib.suppress(OSError), open(log_path, "w", encoding="utf-8") as f:
             f.write("\n".join([*log, "", f"Result: {result.message}", ""]))
@@ -112,9 +134,20 @@ def setup(
 
 
 def _build(
-    venv: str, progress: Progress, runner: Runner, python: str, wheels: str, log: list[str]
+    venv: str,
+    progress: Progress,
+    runner: Runner,
+    python: str,
+    wheels: str,
+    marker: Mapping[str, str],
+    log: list[str],
 ) -> UpdateResult:
-    pip_wheels = sorted(glob.glob(os.path.join(wheels, "pip-*.whl")))
+    # The marker goes first and comes back last: whatever a setup that stops
+    # part-way leaves behind never passes for a finished environment.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(venv, MARKER))
+
+    pip_wheels = sorted(glob.glob(os.path.join(glob.escape(wheels), "pip-*.whl")))
     if not pip_wheels:
         return _failed(f"no pip wheel in {wheels}")
 
@@ -143,6 +176,7 @@ def _build(
             "-m",
             "pip",
             "install",
+            "--isolated",  # a pip.ini meant for the user's own projects has no say here
             "--no-index",
             "--find-links",
             wheels,
@@ -155,6 +189,7 @@ def _build(
     )
     if not installed.ok:
         return _failed(_reason(installed))
+    atomic_write_json(os.path.join(venv, MARKER), dict(marker))
     return UpdateResult(Outcome.UPDATED, "The app's Python environment is ready")
 
 
@@ -168,7 +203,8 @@ def _reason(result: CommandResult) -> str:
     lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
     errors = [line for line in lines if line.startswith("ERROR:")]
     text = errors[0] if errors else lines[-1] if lines else f"exit code {result.returncode}"
-    return text.removeprefix("ERROR:").strip()
+    text = text.removeprefix("ERROR:").strip()
+    return text if len(text) <= REASON_CHARS else text[: REASON_CHARS - 1] + "\u2026"
 
 
 def app_command(venv: str, argv: Sequence[str], app_dir: str = APP_DIR) -> list[str]:
@@ -181,14 +217,24 @@ def app_command(venv: str, argv: Sequence[str], app_dir: str = APP_DIR) -> list[
     ]
 
 
-def _launch(cmd: Sequence[str]) -> None:
+def _launch(cmd: Sequence[str], cwd: str, environment: Mapping[str, str]) -> None:
     subprocess.Popen(
         list(cmd),
-        cwd=os.path.dirname(cmd[2]),
+        cwd=cwd,
+        env=dict(environment),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+def _message_box(title: str, text: str, error: bool = False) -> None:
+    """A native message box: it needs no Tk, which may be the broken part."""
+    if sys.platform == "win32":
+        icon = 0x10 if error else 0x40  # MB_ICONERROR, MB_ICONINFORMATION
+        ctypes.windll.user32.MessageBoxW(None, text, title, icon | 0x10000)  # MB_SETFOREGROUND
+    else:
+        launcher.show_message(title, text, error)
 
 
 def _setup_splash(cancel: Any) -> launcher.Splash:
@@ -206,10 +252,10 @@ def main(
     venv: str | None = None,
     marker: Mapping[str, str] | None = None,
     runner: Runner = updater.run_command,
-    launch: Callable[[list[str]], Any] = _launch,
-    show_message: Callable[..., None] = launcher.show_message,
+    launch: Callable[[list[str], str, Mapping[str, str]], Any] = _launch,
+    show_message: Callable[..., None] = _message_box,
     splash_factory: Callable[[Any], launcher.Splash] = _setup_splash,
-    acquire_lock: Callable[[], Any] = lambda: launcher.acquire_instance_lock(SETUP_LOCK),
+    acquire_lock: Callable[[], Any] = launcher.acquire_instance_lock,
     app_dir: str = APP_DIR,
     wheels: str = WHEELS,
 ) -> int:
@@ -219,16 +265,19 @@ def main(
     expected = expected_marker() if marker is None else marker
 
     if not venv_ready(venv, expected):
+        # The app's own lock: setup replaces the venv a running copy of the app
+        # has loaded files from, and two setups at once would break it.
         lock = acquire_lock()
         if lock is None:
-            # Another start is building the venv; it opens the app when done.
             show_message(
                 "YouTube Downloader",
-                "YouTube Downloader is being set up and will open in a moment.",
+                "YouTube Downloader is already open, or still getting ready. If no "
+                "window appears, close any YouTube Downloader windows and start it again.",
             )
             return 0
+        result: UpdateResult | None = None
         try:
-            # It may have become ready while this start waited for the lock.
+            # Another start may have finished it since the check above.
             if not venv_ready(venv, expected):
                 result = launcher.run_update_with_splash(
                     update=lambda progress, _cancel: setup(
@@ -241,18 +290,22 @@ def main(
                     ),
                     splash_factory=splash_factory,
                 )
-                if result.outcome is not Outcome.UPDATED:
-                    show_message(
-                        "YouTube Downloader could not start",
-                        f"{result.message}\n\nThe setup log is at:\n{SETUP_LOG}",
-                        error=True,
-                    )
-                    return 1
         finally:
             with contextlib.suppress(OSError):
                 lock.close()
+        if result is not None and result.outcome is not Outcome.UPDATED:
+            show_message(
+                "YouTube Downloader could not start",
+                f"{result.message}\n\nThe setup log is at:\n{SETUP_LOG}",
+                error=True,
+            )
+            return EXIT_REPORTED
 
-    launch(app_command(venv, args, app_dir=app_dir))
+    launch(
+        app_command(venv, args, app_dir=app_dir),
+        app_dir,
+        {**os.environ, launcher.REPAIR_MARKER_ENV: os.path.join(venv, MARKER)},
+    )
     return 0
 
 

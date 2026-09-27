@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A Windows app that needs no Python.** `python windows/build_exe.py`
-  builds `dist/YT Downloader/` and a zip: a 48 KB native `YT Downloader.exe`
+  builds `dist/YT Downloader/` and a zip: a ~50 KB native `YT Downloader.exe`
   (with its own icon and version resource), a trimmed copy of CPython, the
   app, and the wheels of yt-dlp[default], its dependencies and Pillow.
   - The first start builds a virtual environment in
@@ -19,10 +19,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     single-file executable would have pinned yt-dlp at build time.
   - Setup takes ~6 s: `venv --without-pip`, pip unpacked from its wheel
     (pip refuses to install itself from its own wheel on Windows), then
-    `--no-compile` (compiling ~2000 modules had made it take 46 s).
+    `--no-compile` (compiling ~2000 modules up front took 14-17 s of a
+    23 s setup). The seed install is `pip --isolated`: a `pip.ini` meant for
+    the user's own projects has no say over it.
   - The environment is rebuilt when it is missing, half-built, or belongs to
-    another runtime folder or Python version; a setup lock keeps two first
-    starts from building it at once.
+    another runtime folder or Python minor version. Setup takes the app's
+    own single-instance lock, so it never replaces an environment a running
+    copy of the app has loaded files from, and two first starts cannot build
+    it at once.
+  - **It repairs itself.** When the app cannot load its dependencies, or an
+    update broke yt-dlp and could not be undone, it removes the environment's
+    marker and says to start it again; the next start rebuilds the
+    environment from the shipped wheels.
+  - **No silent failures.** `YT Downloader.exe` waits for the start-up
+    script (`app/bootstrap.py`). If the bundled Python cannot start or the
+    script crashes, it shows the end of `bootstrap.log`, where the script's
+    output goes; failures the script explains itself get its own message.
+  - The app runs with `python -E`, and pip and the import self-test no
+    longer inherit `PYTHONHOME`/`PYTHONPATH` set for another Python either.
   - The app's windows now carry an icon (`assets/icon.ico`, drawn by
     `windows/make_icon.py`).
 - **Dependencies update themselves when the GUI starts.** Before the main
@@ -52,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     specifier rather than `--pre`, which would pull alphas of every package.
     pip takes the highest version allowed, so a stable release made after
     the last nightly replaces it; that release is remembered (in
-    `update_state.json`) so the next nightly is still picked up.
+    `yt-downloader-update-state.json`, inside the environment it describes)
+    so the next nightly is still picked up.
   - **Wheels only** (`--only-binary=:all:`) in the check and the install.
     Resolving a source-only release runs its build code, and building one
     usually fails on Windows anyway; without a wheel, the installed version

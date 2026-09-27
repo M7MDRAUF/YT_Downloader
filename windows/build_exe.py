@@ -6,7 +6,8 @@ The result::
 
     YT Downloader/
       YT Downloader.exe   native launcher: runs app/bootstrap.py on runtime/pythonw.exe
-      runtime/            the CPython this build runs on, trimmed (no tests, no site-packages)
+      runtime/            the CPython this build runs on, trimmed (no tests, no site-packages,
+                          no ensurepip: the first start unpacks pip from wheels/)
       app/                the app's modules, bootstrap.py and assets/icon.ico
       wheels/             yt-dlp[default], its dependencies and Pillow: an offline first start
       README.md, LICENSE
@@ -22,9 +23,11 @@ PATH for the launcher (for example ``winget install BrechtSanders.WinLibs.POSIX.
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 from collections.abc import Iterator
@@ -47,12 +50,20 @@ _SKIP_DIRS = {
     "scripts",
     "tools",
     "lib/site-packages",  # the build machine's own packages
+    "lib/ensurepip",  # a second pip: the first start unpacks the one in wheels/
     "lib/test",
     "lib/idlelib",
     "lib/turtledemo",
 }
 _SKIP_FILES = {"news.txt"}
 _SKIP_DLL_PREFIXES = ("_test", "_ctypes_test", "xxlimited", "xxsubtype")
+
+# What the app needs from the trimmed runtime: tkinter with its Tcl library
+# (the splash and the window), venv (the first start), and the extension
+# modules yt-dlp relies on.
+_RUNTIME_CHECK = "import ctypes, sqlite3, ssl, tkinter, venv, zipfile; tkinter.Tcl()"
+
+_ARCHITECTURES = {"win-amd64": "x64", "win-arm64": "arm64", "win32": "x86"}
 
 
 def runtime_files(home: str) -> Iterator[tuple[str, str]]:
@@ -86,6 +97,48 @@ def seed_requirement(channel: str, installed: str | None) -> str:
     )
     # Naming a pre-release lets pip consider yt-dlp's nightlies (only).
     return "yt-dlp[default]>=0.dev0" if nightly else "yt-dlp[default]"
+
+
+def file_version(version: str) -> str:
+    """*version* as the resource compiler takes it: four numbers."""
+    release = re.match(r"\d+(?:\.\d+)*", version)
+    numbers = release.group().split(".") if release else []
+    return ",".join([*numbers, "0", "0", "0", "0"][:4])
+
+
+def archive_name(version: str, platform: str) -> str:
+    """The zip's name, for the architecture of *platform* (``sysconfig.get_platform()``)."""
+    return f"YT-Downloader-{version}-windows-{_ARCHITECTURES.get(platform, platform)}"
+
+
+def fresh_folder(root: str) -> None:
+    """Empty *root* for a new build, or say why it cannot be."""
+    try:
+        if os.path.exists(root):
+            shutil.rmtree(root)
+        os.makedirs(root)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot replace {root}: {exc}\n"
+            "Close YouTube Downloader if it is running from there, then build again."
+        ) from exc
+
+
+def check_runtime(runtime: str) -> None:
+    """Fail the build, rather than a user's first start, if the trimmed
+    runtime cannot run the app."""
+    try:
+        subprocess.run(
+            [os.path.join(runtime, "python.exe"), "-E", "-s", "-B", "-c", _RUNTIME_CHECK],
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or exc
+        raise SystemExit(f"The runtime in {runtime} is not usable:\n{detail}") from exc
 
 
 def _version() -> str:
@@ -141,10 +194,11 @@ def _download_wheels(dest: str, channel: str) -> list[str]:
 
 
 def _resources(build: str, version: str) -> str:
-    """launcher.rc: the icon, a version resource and an asInvoker manifest."""
-    icon = os.path.join(REPO, "assets", "icon.ico").replace("\\", "/")
-    manifest = os.path.join(build, "launcher.manifest")
-    with open(manifest, "w", encoding="utf-8") as f:
+    """launcher.rc in *build*: the icon, a version resource and an asInvoker
+    manifest, all named relative to *build*: windres reads file names in the
+    ANSI code page, which a checkout's path need not fit."""
+    shutil.copy2(os.path.join(REPO, "assets", "icon.ico"), os.path.join(build, "icon.ico"))
+    with open(os.path.join(build, "launcher.manifest"), "w", encoding="utf-8") as f:
         f.write(
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
@@ -157,12 +211,12 @@ def _resources(build: str, version: str) -> str:
             "  </windowsSettings></application>\n"
             "</assembly>\n"
         )
-    numbers = ",".join([*version.split("."), "0", "0", "0"][:4])
+    numbers = file_version(version)
     rc = os.path.join(build, "launcher.rc")
     with open(rc, "w", encoding="utf-8") as f:
         f.write(
-            f'1 ICON "{icon}"\n'
-            f'1 24 "{manifest.replace(chr(92), "/")}"\n'
+            '1 ICON "icon.ico"\n'
+            '1 24 "launcher.manifest"\n'
             "1 VERSIONINFO\n"
             f"FILEVERSION {numbers}\n"
             f"PRODUCTVERSION {numbers}\n"
@@ -197,8 +251,10 @@ def _compile_launcher(exe: str, version: str) -> None:
             "  winget install BrechtSanders.WinLibs.POSIX.UCRT"
         )
     with tempfile.TemporaryDirectory(prefix="yt-launcher-") as build:
-        res = os.path.join(build, "launcher.res")
-        _run([windres, _resources(build, version), "-O", "coff", "-o", res])
+        # Relative names inside *build* only, as in _resources.
+        shutil.copy2(os.path.join(REPO, "windows", "launcher.c"), build)
+        _resources(build, version)
+        _run([windres, "launcher.rc", "-O", "coff", "-o", "launcher.res"], cwd=build)
         _run(
             [
                 gcc,
@@ -208,13 +264,14 @@ def _compile_launcher(exe: str, version: str) -> None:
                 "-s",
                 "-static",
                 "-Wall",
-                "-Werror",
-                os.path.join(REPO, "windows", "launcher.c"),
-                res,
+                "launcher.c",
+                "launcher.res",
                 "-o",
-                exe,
-            ]
+                "launcher.exe",
+            ],
+            cwd=build,
         )
+        shutil.move(os.path.join(build, "launcher.exe"), exe)
 
 
 def build(out: str, channel: str, make_zip: bool) -> str:
@@ -223,13 +280,12 @@ def build(out: str, channel: str, make_zip: bool) -> str:
         raise SystemExit("The Windows build has to run on Windows.")
     version = _version()
     root = os.path.join(out, NAME)
-    shutil.rmtree(root, ignore_errors=True)
-    os.makedirs(root)
+    fresh_folder(root)
 
     print(f"Building {NAME} {version} into {root}")
-    print(
-        "- runtime:", _copy_runtime(os.path.join(root, "runtime")), f"files from {sys.base_prefix}"
-    )
+    runtime = os.path.join(root, "runtime")
+    print("- runtime:", _copy_runtime(runtime), f"files from {sys.base_prefix}")
+    check_runtime(runtime)
     _copy_app(os.path.join(root, "app"))
     print("- app: modules, bootstrap.py, icon")
     for name in ("README.md", "LICENSE"):
@@ -243,7 +299,7 @@ def build(out: str, channel: str, make_zip: bool) -> str:
 
     if make_zip:
         archive = shutil.make_archive(
-            os.path.join(out, f"YT-Downloader-{version}-windows-x64"),
+            os.path.join(out, archive_name(version, sysconfig.get_platform())),
             "zip",
             root_dir=out,
             base_dir=NAME,
