@@ -1,7 +1,8 @@
 /*
  * YT Downloader.exe -- starts the app with the Python runtime shipped beside it.
  *
- * Runs   <folder>\runtime\pythonw.exe -E -s -X utf8 "<folder>\app\bootstrap.py" <arguments>
+ * Runs   <folder>\runtime\pythonw.exe -E -s -X utf8 -X faulthandler
+ *            "<folder>\app\bootstrap.py" <arguments>
  * and waits for it. bootstrap.py prepares the app's own virtual environment,
  * starts the GUI from it and exits (see that file for why the app is not a
  * frozen executable).
@@ -9,7 +10,8 @@
  * pythonw has no console, so what it prints goes to
  * %APPDATA%\YT_Downloader\bootstrap.log. If it exits with anything but 0 or
  * EXIT_REPORTED -- Python itself could not start, or bootstrap.py crashed --
- * this shows the end of that log: a start must never fail silently.
+ * this shows the end of that log: a start must never fail silently. (The
+ * app's own errors, once bootstrap.py has handed over, are launcher.py's.)
  *
  * A native stub rather than another Python program: it starts instantly and
  * contains nothing that could go stale. windows/build_exe.py compiles it:
@@ -174,14 +176,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR arguments, int
     if (!exists(script))
         return fail(L"The program files are missing:", script, 0);
 
-    size_t size = wcslen(python) + wcslen(script) + wcslen(arguments) + 48;
+    size_t size = wcslen(python) + wcslen(script) + wcslen(arguments) + 64;
     wchar_t *command = HeapAlloc(GetProcessHeap(), 0, size * sizeof(wchar_t));
     if (command == NULL)
         return fail(L"Out of memory.", L"", 0);
     /* -E: ignore PYTHON* variables meant for some other Python on this machine.
        -s: nor add the user's site-packages to the bundled runtime.
-       -X utf8: write the log in UTF-8, whatever the system's code page. */
-    _snwprintf(command, size - 1, L"\"%ls\" -E -s -X utf8 \"%ls\" %ls", python, script, arguments);
+       -X utf8: write the log in UTF-8, whatever the system's code page.
+       -X faulthandler: a native crash still leaves a Python traceback there. */
+    _snwprintf(command, size - 1, L"\"%ls\" -E -s -X utf8 -X faulthandler \"%ls\" %ls",
+               python, script, arguments);
     command[size - 1] = L'\0';
 
     wchar_t log[PATH_CHARS];

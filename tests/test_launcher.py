@@ -7,7 +7,9 @@ under the headless tkinter stub.
 
 # pyright: reportPrivateUsage=false
 
+import os
 import pathlib
+import sys
 import threading
 import tkinter as tk  # the conftest stub
 from collections.abc import Callable, Sequence
@@ -50,6 +52,22 @@ def messages(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, bool]]:
 
     monkeypatch.setattr(launcher, "show_message", record)
     return shown
+
+
+def failing_load() -> Callable[[UpdateResult | None], None]:
+    raise ImportError("DLL load failed while importing _brotli")
+
+
+@pytest.fixture
+def windows_app(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathlib.Path:
+    """Run main() like the Windows app: from a venv whose marker bootstrap names."""
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    marker = venv / "yt-downloader-venv.json"
+    marker.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(launcher, "_environment_dir", lambda: str(venv))
+    monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
+    return marker
 
 
 class TestInstanceLock:
@@ -282,12 +300,13 @@ class TestMain:
         launcher.main([], update=lambda _argv: None, load_app=lambda: lambda _result: None)
         assert held_locks[0].closed
 
-    def test_lock_is_released_when_the_app_crashes(self, held_locks: list[Any]) -> None:
+    def test_lock_is_released_when_the_app_crashes(
+        self, held_locks: list[Any], messages: list[tuple[str, str, bool]]
+    ) -> None:
         def crashing_app(_result: UpdateResult | None) -> None:
             raise RuntimeError("Tcl crashed")
 
-        with pytest.raises(RuntimeError, match="Tcl crashed"):
-            launcher.main([], update=lambda _argv: None, load_app=lambda: crashing_app)
+        assert launcher.main([], update=lambda _argv: None, load_app=lambda: crashing_app) == 1
         assert held_locks[0].closed
 
     def test_update_that_raises_still_opens_the_app(self, lock_path: pathlib.Path) -> None:
@@ -320,37 +339,25 @@ class TestMain:
 
     def test_windows_app_that_cannot_load_repairs_itself_next_start(
         self,
-        monkeypatch: pytest.MonkeyPatch,
+        windows_app: pathlib.Path,
         lock_path: pathlib.Path,
-        tmp_path: pathlib.Path,
         messages: list[tuple[str, str, bool]],
     ) -> None:
         # Its users have no pip to run: removing the venv's marker makes the
         # next start rebuild the environment from the bundled wheels.
-        marker = tmp_path / "venv" / "yt-downloader-venv.json"
-        marker.parent.mkdir()
-        marker.write_text("{}", encoding="utf-8")
-        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
-
-        def load_app() -> Callable[[UpdateResult | None], None]:
-            raise ImportError("DLL load failed while importing _brotli")
-
-        assert launcher.main([], update=lambda _argv: None, load_app=load_app) == 1
-        assert not marker.exists()
+        assert launcher.main([], update=lambda _argv: None, load_app=failing_load) == 1
+        assert not windows_app.exists()
         [(_title, text, _error)] = messages
         assert "again" in text
         assert "pip install" not in text
 
     def test_windows_app_broken_by_an_update_repairs_itself_next_start(
-        self, monkeypatch: pytest.MonkeyPatch, lock_path: pathlib.Path, tmp_path: pathlib.Path
+        self, windows_app: pathlib.Path, lock_path: pathlib.Path
     ) -> None:
-        marker = tmp_path / "yt-downloader-venv.json"
-        marker.write_text("{}", encoding="utf-8")
-        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
         broken = UpdateResult(Outcome.BROKEN, 'Run: python -m pip install -U "yt-dlp[default]"')
         shown: list[UpdateResult | None] = []
         launcher.main([], update=lambda _argv: broken, load_app=lambda: shown.append)
-        assert not marker.exists()
+        assert not windows_app.exists()
         assert shown[0] is not None
         assert shown[0].outcome is Outcome.BROKEN
         assert "pip install" not in shown[0].message
@@ -358,43 +365,100 @@ class TestMain:
 
     def test_broken_update_then_load_failure_still_says_start_again(
         self,
-        monkeypatch: pytest.MonkeyPatch,
+        windows_app: pathlib.Path,
         lock_path: pathlib.Path,
-        tmp_path: pathlib.Path,
         messages: list[tuple[str, str, bool]],
     ) -> None:
         # The broken update already removed the marker: the repair is still on.
-        marker = tmp_path / "yt-downloader-venv.json"
-        marker.write_text("{}", encoding="utf-8")
-        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
         broken = UpdateResult(Outcome.BROKEN, "broken")
-
-        def load_app() -> Callable[[UpdateResult | None], None]:
-            raise ImportError("DLL load failed while importing _brotli")
-
-        assert launcher.main([], update=lambda _argv: broken, load_app=load_app) == 1
+        assert launcher.main([], update=lambda _argv: broken, load_app=failing_load) == 1
         [(_title, text, _error)] = messages
         assert "again" in text
         assert "pip install" not in text
 
-    def test_a_marker_that_cannot_be_removed_falls_back_to_pip_advice(
+    def test_a_marker_that_cannot_be_removed_asks_for_a_manual_reset(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        windows_app: pathlib.Path,
+        lock_path: pathlib.Path,
+        messages: list[tuple[str, str, bool]],
+    ) -> None:
+        # "Start again" would not help, as the next start would find the
+        # marker; pip is no help to the Windows app's users either.
+        stuck = windows_app.parent / "stuck"
+        stuck.mkdir()
+        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(stuck))
+        assert launcher.main([], update=lambda _argv: None, load_app=failing_load) == 1
+        [(_title, text, _error)] = messages
+        assert str(windows_app.parent) in text
+        assert "pip install" not in text
+
+    def test_a_marker_outside_this_environment_is_left_alone(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        windows_app: pathlib.Path,
         lock_path: pathlib.Path,
         tmp_path: pathlib.Path,
         messages: list[tuple[str, str, bool]],
     ) -> None:
-        # "Start again" would not help: the next start would find the marker.
-        stuck = tmp_path / "a folder"
-        stuck.mkdir()
-        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(stuck))
-
-        def load_app() -> Callable[[UpdateResult | None], None]:
-            raise ImportError("DLL load failed while importing _brotli")
-
-        assert launcher.main([], update=lambda _argv: None, load_app=load_app) == 1
+        # Inherited by something the Windows app started, say: a copy of the
+        # app installed elsewhere must not delete the Windows app's marker.
+        elsewhere = tmp_path / "other-venv" / "yt-downloader-venv.json"
+        elsewhere.parent.mkdir()
+        elsewhere.write_text("{}", encoding="utf-8")
+        monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(elsewhere))
+        assert launcher.main([], update=lambda _argv: None, load_app=failing_load) == 1
+        assert elsewhere.exists()
         [(_title, text, _error)] = messages
         assert "pip install" in text
+
+    def test_the_windows_app_s_environment_is_this_python_s(self) -> None:
+        # Only the venv this process runs from may be marked for a rebuild.
+        assert launcher._environment_dir() == sys.prefix
+
+    def test_the_marker_is_not_passed_on(
+        self, windows_app: pathlib.Path, lock_path: pathlib.Path
+    ) -> None:
+        # pip, the self-test and ffmpeg are started from here.
+        seen: list[str | None] = []
+
+        def update(_argv: Sequence[str]) -> UpdateResult | None:
+            seen.append(os.environ.get(launcher.REPAIR_MARKER_ENV))
+            return None
+
+        launcher.main([], update=update, load_app=lambda: lambda _result: None)
+        assert seen == [None]
+
+    def test_an_app_that_fails_while_opening_says_so(
+        self,
+        lock_path: pathlib.Path,
+        messages: list[tuple[str, str, bool]],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Started without a console (pythonw), the traceback alone would be
+        # seen by nobody.
+        def run_app(_result: UpdateResult | None) -> None:
+            raise RuntimeError("couldn't connect to display")
+
+        assert launcher.main([], update=lambda _argv: None, load_app=lambda: run_app) == 1
+        [(_title, text, error)] = messages
+        assert error is True
+        assert "couldn't connect to display" in text
+        assert "Traceback" in capsys.readouterr().err
+
+    def test_the_windows_app_says_where_the_details_are(
+        self,
+        windows_app: pathlib.Path,
+        lock_path: pathlib.Path,
+        messages: list[tuple[str, str, bool]],
+    ) -> None:
+        def run_app(_result: UpdateResult | None) -> None:
+            raise RuntimeError("couldn't connect to display")
+
+        assert launcher.main([], update=lambda _argv: None, load_app=lambda: run_app) == 1
+        [(_title, text, _error)] = messages
+        assert launcher.GUI_LOG in text
+        assert windows_app.exists()  # nothing to repair: the environment loaded
 
     def test_real_loader_hands_over_to_the_gui(self) -> None:
         assert launcher._load_app() is gui.run_app

@@ -171,8 +171,8 @@ every install (`winget install Gyan.FFmpeg`).
   update broke yt-dlp, start it again: it rebuilds its environment from the
   wheels in its folder. Deleting `%LOCALAPPDATA%\YT_Downloader\venv` does the
   same by hand. The logs are in `%APPDATA%\YT_Downloader`: `setup.log` (the
-  first start), `bootstrap.log` (what the app's Python printed while starting)
-  and `update.log`.
+  first start), `bootstrap.log` (what the app's Python printed while starting),
+  `update.log` and `gui.log` (what the app printed while it ran).
 - **Pin `YT Downloader.exe`** (or a shortcut to it) to the taskbar, not the
   running window: that window belongs to the app's `pythonw.exe`, so pinning it
   would pin Python.

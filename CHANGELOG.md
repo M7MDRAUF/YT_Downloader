@@ -22,19 +22,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `--no-compile` (compiling ~2000 modules up front took 14-17 s of a
     23 s setup). The seed install is `pip --isolated`: a `pip.ini` meant for
     the user's own projects has no say over it.
-  - The environment is rebuilt when it is missing, half-built, or belongs to
-    another runtime folder or Python minor version. Setup takes the app's
-    own single-instance lock, so it never replaces an environment a running
-    copy of the app has loaded files from, and two first starts cannot build
-    it at once.
+  - The environment is rebuilt when it is missing, half-built, belongs to
+    another runtime folder or Python minor version, or names an interpreter
+    path that has gone (a junction or subst drive it was built through). It
+    is built from the interpreter's real path. Setup takes the app's own
+    single-instance lock, so it does not replace the environment while a
+    copy of the app holds that lock, and two first starts cannot build it at
+    once.
   - **It repairs itself.** When the app cannot load its dependencies, or an
-    update broke yt-dlp and could not be undone, it removes the environment's
-    marker and says to start it again; the next start rebuilds the
-    environment from the shipped wheels.
-  - **No silent failures.** `YT Downloader.exe` waits for the start-up
-    script (`app/bootstrap.py`). If the bundled Python cannot start or the
-    script crashes, it shows the end of `bootstrap.log`, where the script's
-    output goes; failures the script explains itself get its own message.
+    update broke yt-dlp and could not be undone, it removes the marker of the
+    environment it runs from and says to start it again; the next start
+    rebuilds the environment from the shipped wheels. (If the marker cannot
+    be removed, it names the folder to delete instead.)
+  - **Failed starts are not silent.** `YT Downloader.exe` waits for the
+    start-up script (`app/bootstrap.py`). If the bundled Python cannot start
+    or the script crashes, it shows the end of `bootstrap.log`, where the
+    script's output goes; failures the script explains itself get its own
+    message. The app's output goes to `gui.log`, and an error that stops the
+    app while it opens is shown in a message (for every install).
   - The app runs with `python -E`, and pip and the import self-test no
     longer inherit `PYTHONHOME`/`PYTHONPATH` set for another Python either.
   - The app's windows now carry an icon (`assets/icon.ico`, drawn by

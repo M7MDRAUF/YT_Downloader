@@ -1,9 +1,10 @@
 """First start of the Windows build: a private virtual environment, then the app.
 
 ``YT Downloader.exe`` runs this with the bundled interpreter
-(``runtime/pythonw.exe -E -s -X utf8 app/bootstrap.py``) and waits for it:
-unless it exits with 0 or EXIT_REPORTED, the launcher shows what it wrote to
-stderr. The app itself then runs from a virtual environment in
+(``runtime/pythonw.exe -E -s -X utf8 -X faulthandler app/bootstrap.py``) and
+waits for it: unless it exits with 0 or EXIT_REPORTED, the launcher shows
+what it wrote to stderr. The app itself then runs, its output going to
+``launcher.GUI_LOG``, from a virtual environment in
 ``%LOCALAPPDATA%\\YT_Downloader\\venv``:
 
 - the startup update (updater.py) only ever changes an environment the app
@@ -83,7 +84,13 @@ def expected_marker(runtime: str = RUNTIME) -> dict[str, str]:
 
 
 def venv_ready(venv: str, expected: Mapping[str, str]) -> bool:
-    """True if *venv* was fully built for this runtime folder and Python."""
+    """True if *venv* was fully built for this runtime folder and Python, and
+    the interpreter its pyvenv.cfg names is still there.
+
+    The venv's launcher looks for Python at exactly that path: had the venv
+    been built through a junction, subst or mapped drive that has since gone,
+    every start would fail although the marker, made of real paths, matches.
+    """
     if not os.path.isfile(os.path.join(venv, "Scripts", "pythonw.exe")):
         return False
     try:
@@ -91,7 +98,25 @@ def venv_ready(venv: str, expected: Mapping[str, str]) -> bool:
             marker: object = json.load(f)
     except (OSError, ValueError):
         return False
-    return marker == dict(expected)
+    home = _venv_home(venv)
+    return (
+        marker == dict(expected)
+        and home is not None
+        and os.path.normcase(os.path.realpath(home)) == expected.get("runtime")
+    )
+
+
+def _venv_home(venv: str) -> str | None:
+    """The interpreter folder *venv*'s pyvenv.cfg points at."""
+    try:
+        with open(os.path.join(venv, "pyvenv.cfg"), encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.partition("=")
+                if sep and key.strip().lower() == "home":
+                    return value.strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
 
 
 def setup(
@@ -158,7 +183,10 @@ def _build(
         return outcome
 
     progress("Creating the app's Python environment\u2026", False)
-    created = run([python, "-m", "venv", "--clear", "--without-pip", venv])
+    # From the interpreter's real path, which pyvenv.cfg then records (see
+    # venv_ready), and isolated from this machine's PYTHON* settings and user
+    # site-packages.
+    created = run([os.path.realpath(python), "-I", "-m", "venv", "--clear", "--without-pip", venv])
     if not created.ok:
         return _failed(_reason(created))
 
@@ -208,24 +236,38 @@ def _reason(result: CommandResult) -> str:
 
 
 def app_command(venv: str, argv: Sequence[str], app_dir: str = APP_DIR) -> list[str]:
-    """The app, run by the venv's interpreter (-E: no stray PYTHON* settings)."""
+    """The app, run by the venv's interpreter: -E, no stray PYTHON* settings;
+    faulthandler, a native crash still leaves a Python traceback in the log."""
     return [
         os.path.join(venv, "Scripts", "pythonw.exe"),
         "-E",
+        "-X",
+        "faulthandler",
         os.path.join(app_dir, "gui.py"),
         *argv,
     ]
 
 
-def _launch(cmd: Sequence[str], cwd: str, environment: Mapping[str, str]) -> None:
-    subprocess.Popen(
-        list(cmd),
-        cwd=cwd,
-        env=dict(environment),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def _launch(
+    cmd: Sequence[str], cwd: str, environment: Mapping[str, str]
+) -> "subprocess.Popen[bytes]":
+    """Start the app, its output going to launcher.GUI_LOG (a fresh one per start)."""
+    try:
+        output: Any = open(launcher.GUI_LOG, "wb")  # noqa: SIM115 - the child writes to it
+    except OSError:
+        output = subprocess.DEVNULL
+    try:
+        return subprocess.Popen(
+            list(cmd),
+            cwd=cwd,
+            env=dict(environment),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=output,
+        )
+    finally:
+        if output is not subprocess.DEVNULL:
+            output.close()
 
 
 def _message_box(title: str, text: str, error: bool = False) -> None:

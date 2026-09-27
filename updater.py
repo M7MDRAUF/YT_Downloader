@@ -50,7 +50,8 @@ LOG_FILE = os.path.join(DATA_DIR, "update.log")
 # What the next start needs to know: the nightly channel (see
 # _follows_nightly) and an update that failed its self-test. Both describe
 # one environment, so the file lives in it: the Windows app's venv and a
-# pip-installed copy share DATA_DIR but not their packages.
+# pip-installed copy share DATA_DIR but not their packages. (An environment
+# built afresh starts without it, and tries a held-back release once more.)
 STATE_FILE = os.path.join(sys.prefix, "yt-downloader-update-state.json")
 
 # The check only reads the index, so it can be given up on; pip's own
@@ -66,7 +67,7 @@ SELF_TEST_TIMEOUT = 120.0
 _POLL_SECONDS = 0.1
 
 # Resolved when called, not when defined, so tests can redirect LOG_FILE and
-# STATE_FILE away from the real data directory.
+# STATE_FILE away from the real data directory and environment.
 _DEFAULT_PATH: Any = object()
 
 # yt-dlp extras whose packages are optional: kept current *through the extra*

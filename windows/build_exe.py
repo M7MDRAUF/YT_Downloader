@@ -100,9 +100,10 @@ def seed_requirement(channel: str, installed: str | None) -> str:
 
 
 def file_version(version: str) -> str:
-    """*version* as the resource compiler takes it: four numbers."""
+    """*version* as the resource compiler takes it: four 16-bit numbers,
+    written without leading zeros (windres reads 010 as octal)."""
     release = re.match(r"\d+(?:\.\d+)*", version)
-    numbers = release.group().split(".") if release else []
+    numbers = [str(min(int(n), 0xFFFF)) for n in release.group().split(".")] if release else []
     return ",".join([*numbers, "0", "0", "0", "0"][:4])
 
 

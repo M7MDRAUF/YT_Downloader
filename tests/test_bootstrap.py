@@ -22,19 +22,39 @@ import launcher
 from updater import CommandResult, Outcome
 from windows import bootstrap
 
-EXPECTED = {"runtime": "c:\\apps\\yt downloader\\runtime", "python": "3.14.7"}
+# What setup() is told to record. venv_ready() tests build a real runtime
+# folder instead (make_runtime): it looks at the file system.
+EXPECTED = {"runtime": "c:\\apps\\yt downloader\\runtime", "python": "3.14"}
 
 
 @pytest.fixture(autouse=True)
 def _no_real_setup_files(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
     monkeypatch.setattr(bootstrap, "SETUP_LOG", str(tmp_path / "setup.log"))
     monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
+    monkeypatch.setattr(launcher, "GUI_LOG", str(tmp_path / "gui.log"))
 
 
-def make_venv(root: pathlib.Path, marker: object | None = EXPECTED) -> pathlib.Path:
+def make_runtime(root: pathlib.Path) -> dict[str, str]:
+    """The bundled runtime folder; returns the marker a venv built from it records."""
+    runtime = root / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "pythonw.exe").write_bytes(b"MZ")
+    return bootstrap.expected_marker(str(runtime))
+
+
+def make_venv(
+    root: pathlib.Path, marker: object | None, home: pathlib.Path | None = None
+) -> pathlib.Path:
+    """A venv whose pyvenv.cfg names *home* (default: root/runtime), with
+    *marker* written unless it is None (a half-built venv)."""
     venv = root / "venv"
     (venv / "Scripts").mkdir(parents=True)
     (venv / "Scripts" / "pythonw.exe").write_bytes(b"MZ")
+    home = root / "runtime" if home is None else home
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {home}\ninclude-system-site-packages = false\nversion = 3.14.7\n",
+        encoding="utf-8",
+    )
     if marker is not None:
         (venv / bootstrap.MARKER).write_text(json.dumps(marker), encoding="utf-8")
     return venv
@@ -93,32 +113,81 @@ class FakeRuntime:
 
 
 class TestVenvReady:
-    def test_ready_venv(self, tmp_path: pathlib.Path) -> None:
-        assert bootstrap.venv_ready(str(make_venv(tmp_path)), EXPECTED) is True
+    @pytest.fixture
+    def expected(self, tmp_path: pathlib.Path) -> dict[str, str]:
+        return make_runtime(tmp_path)
 
-    def test_missing_interpreter(self, tmp_path: pathlib.Path) -> None:
-        venv = make_venv(tmp_path)
+    def test_ready_venv(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
+        assert bootstrap.venv_ready(str(make_venv(tmp_path, expected)), expected) is True
+
+    def test_missing_interpreter(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
+        venv = make_venv(tmp_path, expected)
         (venv / "Scripts" / "pythonw.exe").unlink()
-        assert bootstrap.venv_ready(str(venv), EXPECTED) is False
+        assert bootstrap.venv_ready(str(venv), expected) is False
 
-    def test_half_built_venv_has_no_marker(self, tmp_path: pathlib.Path) -> None:
+    def test_half_built_venv_has_no_marker(
+        self, tmp_path: pathlib.Path, expected: dict[str, str]
+    ) -> None:
         # Setup died after `venv` but before pip finished: not ready.
-        assert bootstrap.venv_ready(str(make_venv(tmp_path, marker=None)), EXPECTED) is False
+        assert bootstrap.venv_ready(str(make_venv(tmp_path, None)), expected) is False
 
-    def test_app_folder_moved(self, tmp_path: pathlib.Path) -> None:
+    def test_app_folder_moved(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
         # pyvenv.cfg points at the old runtime folder, which may be gone.
-        moved = {**EXPECTED, "runtime": "d:\\portable\\yt downloader\\runtime"}
-        assert bootstrap.venv_ready(str(make_venv(tmp_path)), moved) is False
+        moved = {**expected, "runtime": "d:\\portable\\yt downloader\\runtime"}
+        assert bootstrap.venv_ready(str(make_venv(tmp_path, expected)), moved) is False
 
-    def test_bundled_python_changed(self, tmp_path: pathlib.Path) -> None:
+    def test_bundled_python_changed(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
         # Compiled extensions in the venv belong to the old interpreter.
-        newer = {**EXPECTED, "python": "3.15.0"}
-        assert bootstrap.venv_ready(str(make_venv(tmp_path)), newer) is False
+        newer = {**expected, "python": "3.15"}
+        assert bootstrap.venv_ready(str(make_venv(tmp_path, expected)), newer) is False
 
-    def test_corrupt_marker(self, tmp_path: pathlib.Path) -> None:
-        venv = make_venv(tmp_path)
+    def test_corrupt_marker(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
+        venv = make_venv(tmp_path, expected)
         (venv / bootstrap.MARKER).write_text("{half", encoding="utf-8")
-        assert bootstrap.venv_ready(str(venv), EXPECTED) is False
+        assert bootstrap.venv_ready(str(venv), expected) is False
+
+    def test_the_interpreter_the_venv_names_is_gone(
+        self, tmp_path: pathlib.Path, expected: dict[str, str]
+    ) -> None:
+        # Built through a junction, subst or mapped drive that has since gone:
+        # the marker (real paths) still matches, but the venv's launcher looks
+        # for Python where pyvenv.cfg says, and every start would fail.
+        venv = make_venv(tmp_path, expected, home=tmp_path / "gone")
+        assert bootstrap.venv_ready(str(venv), expected) is False
+
+    def test_a_venv_that_names_its_runtime_through_a_junction(
+        self, tmp_path: pathlib.Path, expected: dict[str, str]
+    ) -> None:
+        # Built through a junction that is still there (by an older version,
+        # say): the same runtime, so no rebuild on every start.
+        if sys.platform != "win32":
+            pytest.skip("NTFS junctions")
+        import _winapi
+
+        _winapi.CreateJunction(str(tmp_path / "runtime"), str(tmp_path / "runtime-link"))
+        venv = make_venv(tmp_path, expected, home=tmp_path / "runtime-link")
+        assert bootstrap.venv_ready(str(venv), expected) is True
+
+    def test_a_venv_of_another_interpreter(
+        self, tmp_path: pathlib.Path, expected: dict[str, str]
+    ) -> None:
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "pythonw.exe").write_bytes(b"MZ")
+        venv = make_venv(tmp_path, expected, home=other)
+        assert bootstrap.venv_ready(str(venv), expected) is False
+
+    def test_pyvenv_cfg_without_home(
+        self, tmp_path: pathlib.Path, expected: dict[str, str]
+    ) -> None:
+        venv = make_venv(tmp_path, expected)
+        (venv / "pyvenv.cfg").write_text("version = 3.14.7\n", encoding="utf-8")
+        assert bootstrap.venv_ready(str(venv), expected) is False
+
+    def test_no_pyvenv_cfg(self, tmp_path: pathlib.Path, expected: dict[str, str]) -> None:
+        venv = make_venv(tmp_path, expected)
+        (venv / "pyvenv.cfg").unlink()
+        assert bootstrap.venv_ready(str(venv), expected) is False
 
 
 class TestSetup:
@@ -145,7 +214,9 @@ class TestSetup:
         venv, wheels, result = self.run(tmp_path, runtime, python="rt\\pythonw.exe")
         assert result.outcome is Outcome.UPDATED
         create, install = runtime.commands
-        assert create[:1] == ["rt\\pythonw.exe"]
+        assert create[:1] == [os.path.realpath("rt\\pythonw.exe")]
+        # Isolated: no PYTHON* settings or user site-packages of this machine.
+        assert create[1] == "-I"
         assert create[-4:] == ["venv", "--clear", "--without-pip", str(venv)]
         assert install[0] == str(venv / "Scripts" / "python.exe")
         assert install[1:4] == ["-m", "pip", "install"]
@@ -175,7 +246,7 @@ class TestSetup:
     def test_a_failed_rebuild_never_leaves_a_trusted_marker(self, tmp_path: pathlib.Path) -> None:
         # `venv --clear` can stop part-way (a file in use): whatever it left
         # must not pass for a finished environment.
-        venv = make_venv(tmp_path)
+        venv = make_venv(tmp_path, EXPECTED)
         _venv, _wheels, result = self.run(tmp_path, FakeRuntime(venv_fails=True))
         assert result.outcome is Outcome.FAILED
         assert not (venv / bootstrap.MARKER).exists()
@@ -204,6 +275,23 @@ class TestSetup:
         assert result.outcome is Outcome.FAILED
         assert len(result.message) < 400
         assert "x" * 5000 in log.read_text(encoding="utf-8")
+
+    def test_builds_from_the_interpreter_s_real_path(self, tmp_path: pathlib.Path) -> None:
+        # pyvenv.cfg records the path venv ran with: started through a
+        # junction or subst drive that later goes, the venv would be dead.
+        if sys.platform != "win32":
+            pytest.skip("NTFS junctions")
+        import _winapi
+
+        real = tmp_path / "real"
+        real.mkdir()
+        (real / "pythonw.exe").write_bytes(b"MZ")
+        _winapi.CreateJunction(str(real), str(tmp_path / "link"))
+        runtime = FakeRuntime()
+        self.run(tmp_path, runtime, python=str(tmp_path / "link" / "pythonw.exe"))
+        assert os.path.normcase(runtime.commands[0][0]) == os.path.normcase(
+            os.path.realpath(real / "pythonw.exe")
+        )
 
     def test_pip_is_unpacked_into_the_venv(self, tmp_path: pathlib.Path) -> None:
         # ensurepip compiles everything (seconds), and pip refuses to install
@@ -281,9 +369,49 @@ class TestAppCommand:
         assert cmd == [
             os.path.join("V", "Scripts", "pythonw.exe"),
             "-E",
+            # A native crash leaves a Python traceback in the log.
+            "-X",
+            "faulthandler",
             os.path.join("A", "gui.py"),
             "--no-update",
         ]
+
+
+class TestLaunch:
+    def test_the_app_s_output_goes_to_a_log(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # pythonw has no console: without the log, an error after the app
+        # opened would leave no trace.
+        log = tmp_path / "gui.log"
+        monkeypatch.setattr(launcher, "GUI_LOG", str(log))
+        code = "import sys; print('to stdout'); print('to stderr', file=sys.stderr)"
+        process = bootstrap._launch([sys.executable, "-c", code], str(tmp_path), os.environ)
+        assert process.wait(timeout=60) == 0
+        text = log.read_text(encoding="utf-8", errors="replace")
+        assert "to stdout" in text
+        assert "to stderr" in text
+
+    def test_a_log_that_cannot_be_written_does_not_stop_the_app(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        monkeypatch.setattr(launcher, "GUI_LOG", str(tmp_path / "missing folder" / "gui.log"))
+        process = bootstrap._launch([sys.executable, "-c", "print(1)"], str(tmp_path), os.environ)
+        assert process.wait(timeout=60) == 0
+
+    def test_runs_in_the_given_folder_with_the_given_environment(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        log = tmp_path / "gui.log"
+        monkeypatch.setattr(launcher, "GUI_LOG", str(log))
+        code = "import os; print(os.getcwd()); print(os.environ['YT_TEST_VALUE'])"
+        process = bootstrap._launch(
+            [sys.executable, "-c", code], str(tmp_path), {**os.environ, "YT_TEST_VALUE": "here"}
+        )
+        assert process.wait(timeout=60) == 0
+        cwd, value = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        assert os.path.normcase(cwd) == os.path.normcase(str(tmp_path))
+        assert value == "here"
 
 
 class _DrainingSplash:
@@ -306,6 +434,7 @@ class _Lock:
 class TestMain:
     @pytest.fixture
     def env(self, tmp_path: pathlib.Path) -> dict[str, Any]:
+        expected = make_runtime(tmp_path)
         launched: list[list[str]] = []
         contexts: list[tuple[str, dict[str, str]]] = []
         messages: list[tuple[str, str, bool]] = []
@@ -322,6 +451,7 @@ class TestMain:
 
         return {
             "venv": str(tmp_path / "venv"),
+            "expected": expected,
             "launched": launched,
             "contexts": contexts,
             "messages": messages,
@@ -329,7 +459,7 @@ class TestMain:
             "lock": lock,
             "kwargs": {
                 "venv": str(tmp_path / "venv"),
-                "marker": EXPECTED,
+                "marker": expected,
                 "launch": launch,
                 "show_message": show_message,
                 "splash_factory": _DrainingSplash,
@@ -342,7 +472,7 @@ class TestMain:
     def test_ready_venv_starts_the_app_straight_away(
         self, env: dict[str, Any], tmp_path: pathlib.Path
     ) -> None:
-        make_venv(tmp_path)
+        make_venv(tmp_path, env["expected"])
         runtime = FakeRuntime()
         assert bootstrap.main(["--no-update"], runner=runtime, **env["kwargs"]) == 0
         assert runtime.commands == []
@@ -405,7 +535,7 @@ class TestMain:
     ) -> None:
         # The venv became ready while this start waited for the lock.
         def lock_then_ready() -> _Lock:
-            make_venv(tmp_path)
+            make_venv(tmp_path, env["expected"])
             lock: _Lock = env["lock"]
             return lock
 

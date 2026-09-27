@@ -126,6 +126,9 @@ class TestFileVersion:
             ("1.2.3rc1", "1,2,3,0"),
             ("1.0.0.dev0", "1,0,0,0"),
             ("1.2.3.4.5", "1,2,3,4"),
+            # windres reads 010 as octal, and each number is 16 bits.
+            ("1.010.0", "1,10,0,0"),
+            ("70000.1", "65535,1,0,0"),
         ],
     )
     def test_four_numbers(self, version: str, expected: str) -> None:

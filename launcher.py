@@ -13,6 +13,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from tkinter import messagebox, ttk
 from typing import Any, Protocol
@@ -40,6 +41,8 @@ _POLL_MS = 100
 # so removing the marker is the repair: the next start rebuilds the venv from
 # the wheels shipped with the app.
 REPAIR_MARKER_ENV = "YT_DOWNLOADER_VENV_MARKER"
+# Where the Windows app sends the GUI's output: pythonw has no console.
+GUI_LOG = os.path.join(DATA_DIR, "gui.log")
 
 Update = Callable[[Progress, threading.Event], UpdateResult]
 AppRunner = Callable[[UpdateResult | None], None]
@@ -303,29 +306,52 @@ def _load_app() -> AppRunner:
     return gui.run_app
 
 
-def _schedule_repair() -> bool:
-    """Have the Windows app rebuild its environment on its next start.
+def _environment_dir() -> str:
+    return sys.prefix
 
-    False when this is not the Windows app or the marker cannot be removed.
+
+def _repair_marker() -> str | None:
+    """The Windows app's venv marker, if this process runs from that venv.
+
+    Read once and taken out of the environment: pip, the self-test and ffmpeg
+    are started from here, and a copy of the app installed elsewhere must not
+    delete the Windows app's marker.
     """
-    marker = os.environ.get(REPAIR_MARKER_ENV)
+    marker = os.environ.pop(REPAIR_MARKER_ENV, None)
     if not marker:
-        return False
+        return None
+    here = os.path.normcase(os.path.realpath(_environment_dir()))
+    if os.path.normcase(os.path.realpath(os.path.dirname(marker))) != here:
+        return None
+    return marker
+
+
+def _repair(marker: str | None) -> str | None:
+    """Have the Windows app rebuild its environment on its next start, and say
+    what the user should do; None when this is not the Windows app."""
+    if marker is None:
+        return None
     try:
         os.remove(marker)
     except FileNotFoundError:
         pass  # already scheduled
     except OSError:
-        return False
-    return True
-
-
-def _load_failure_advice() -> str:
-    if _schedule_repair():
         return (
-            "A dependency failed to load. Start YouTube Downloader again: it "
-            "will set up its Python environment afresh from the files it came "
-            "with. If this keeps happening, extract a fresh copy of the app."
+            f"Delete the folder {os.path.dirname(marker)} and start YouTube "
+            "Downloader again: it will set up its Python environment afresh."
+        )
+    return (
+        "Start YouTube Downloader again: it will set up its Python environment "
+        "afresh from the files it came with."
+    )
+
+
+def _load_failure_advice(marker: str | None) -> str:
+    advice = _repair(marker)
+    if advice:
+        return (
+            f"A dependency failed to load. {advice} If this keeps happening, "
+            "extract a fresh copy of the app."
         )
     return (
         "A dependency failed to load. Reinstall the dependencies with:\n\n"
@@ -355,6 +381,7 @@ def main(
     advisory lock is released when the file object is closed.
     """
     args = sys.argv[1:] if argv is None else list(argv)
+    repair_marker = _repair_marker()
     lock = acquire_instance_lock()
     if lock is None:
         show_message(
@@ -366,23 +393,33 @@ def main(
             result = update(args)
         except Exception as exc:  # a bug here must cost the update, not the app
             result = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
-        if result is not None and result.outcome is Outcome.BROKEN and _schedule_repair():
-            result = dataclasses.replace(
-                result,
-                message="The update broke yt-dlp and could not be undone. "
-                "Start YouTube Downloader again to repair it.",
-            )
+        if result is not None and result.outcome is Outcome.BROKEN:
+            advice = _repair(repair_marker)
+            if advice:
+                result = dataclasses.replace(
+                    result, message=f"The update broke yt-dlp and could not be undone. {advice}"
+                )
         try:
             run_app = load_app()
         except Exception as exc:
             show_message(
                 "YouTube Downloader could not start",
-                f"{exc}\n\n{_load_failure_advice()}\n\n"
+                f"{exc}\n\n{_load_failure_advice(repair_marker)}\n\n"
                 f"The last update's log is at:\n{updater.LOG_FILE}",
                 error=True,
             )
             return 1
-        run_app(result)
+        try:
+            run_app(result)
+        except Exception as exc:  # without a console (pythonw), nobody sees a traceback
+            traceback.print_exc()
+            where = f"\n\nThe details are in:\n{GUI_LOG}" if repair_marker else ""
+            show_message(
+                "YouTube Downloader stopped",
+                f"An unexpected error stopped the app:\n\n{exc}{where}",
+                error=True,
+            )
+            return 1
         return 0
     finally:
         # Close only — deliberately do NOT unlink the lock file.

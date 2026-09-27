@@ -111,7 +111,7 @@ def _no_browser_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_real_update_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Keep the updater's log and state out of the real data directory."""
+    """Keep the updater's log and state out of the real data directory and venv."""
     import updater
 
     scratch = tmp_path_factory.mktemp("update-files")
