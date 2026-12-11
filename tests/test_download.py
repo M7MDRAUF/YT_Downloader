@@ -194,6 +194,15 @@ class TestBuildYdlOpts:
         opts = download.build_ydl_opts()
         assert "ignore_no_formats_error" not in opts
 
+    @pytest.mark.parametrize("preset", sorted(download.FORMAT_PRESETS))
+    def test_no_youtube_player_js_variant_pin(self, preset: str) -> None:
+        """Pinning player_js_variant=["main"] broke every YouTube download
+        (KeyError('main')) once yt-dlp stopped accepting that variant for
+        current players; yt-dlp must be left to pick the variant itself."""
+        opts = download.build_ydl_opts(format_preset=preset)
+        youtube_args = opts.get("extractor_args", {}).get("youtube", {})
+        assert "player_js_variant" not in youtube_args
+
     def test_remote_components_absent_when_ejs_bundled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

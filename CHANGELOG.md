@@ -116,6 +116,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Failed downloads show an actionable hint.** `_friendly_error` in `gui.py`
+  maps known yt-dlp failures to a short hint plus the cleaned reason:
+  extractor errors, "page needs to be reloaded" and n-challenge failures say
+  to restart so the app can update; a sign-in or bot check, a private,
+  unavailable or members-only video, and HTTP 429 each get their own hint.
+  yt-dlp's "please report this issue" boilerplate is stripped. Cancellation
+  messages are unchanged.
+- **Dev environment.** The project `.venv` moved from yt-dlp 2026.9.16 dev
+  and yt-dlp-ejs 0.8.0, which fails YouTube's current player JS with
+  `a.addOnDisposeCallback is not a function`, to yt-dlp 2026.12.10.232943 dev
+  and yt-dlp-ejs 0.9.0 (certifi 2026.11.20). The yt-dlp floor in
+  `requirements.txt` and `pyproject.toml` is raised from 2026.8.19 to
+  2026.12.6, the first stable release whose `[default]` extra pins
+  yt-dlp-ejs 0.9.0, so a fresh install cannot get yt-dlp-ejs 0.8.0. The
+  portable build in `dist/` was rebuilt with these wheels.
 - **Every dependency updated to its latest release.** Runtime floors:
   yt-dlp >=2026.8.19, Pillow >=12.3.0. Dev tooling floors: ruff 0.16.9, mypy
   2.3.1, pytest 9.1.1, pytest-cov 7.1.0, bandit 1.9.4, pip-audit 2.10.1,
@@ -166,6 +181,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Every YouTube download failed with `KeyError('main')`.** `build_ydl_opts`
+  in `download.py` pinned `extractor_args` `player_js_variant=["main"]`.
+  Current yt-dlp (2026.12.10 nightly) forces the requested variant through
+  its per-player variant map, and for players with an 8-digit signature
+  timestamp (e.g. `6a2b8527-tcl`) that map has no `main`, so extraction
+  raised `KeyError('main')`. The pin is gone and yt-dlp picks the variant
+  itself. A regression test, `test_no_youtube_player_js_variant_pin`, covers
+  every format preset. Verified live: 480p MP4 and MP3 downloads succeed.
+- **The startup update reported success while downloads were broken.** The
+  post-update self-test only imported yt-dlp. It now builds the app's real
+  options with `download.build_ydl_opts` (offline, no browser cookie
+  probing), validates `extractor_args`, and constructs the YouTube extractor
+  with them. A failure goes through the existing rollback / held-back path.
+- `mypy .` aborted on the portable build. `pyproject.toml` now excludes
+  `dist/`, `build/` and `.venv/` from mypy.
 - `types-yt-dlp` was missing from `requirements-dev.txt`. CI installs that file
   rather than the pyproject `dev` extra, so CI type-checked `yt_dlp` as `Any`
   while any machine with the stubs checked it for real.

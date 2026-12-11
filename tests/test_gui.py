@@ -68,6 +68,97 @@ class TestFormatSpeedLabel:
         assert gui._format_speed_label(raw) == expected  # pyright: ignore[reportPrivateUsage]
 
 
+_BROKEN_HINT = "YouTube changed something and yt-dlp can't handle it yet."
+_BOT_HINT = "Sign in to YouTube in Firefox or Chrome, then retry."
+_ACCESS_HINT = "This video isn't accessible"
+_RATE_HINT = "YouTube is rate-limiting requests."
+_REPORT_TAIL = (
+    "; please report this issue on https://github.com/yt-dlp/yt-dlp/issues?q= , "
+    "filling out the appropriate issue template. Confirm you are on the latest "
+    "version using  yt-dlp -U"
+)
+
+
+class TestFriendlyError:
+    """_friendly_error() adds actionable hints to known yt-dlp failures."""
+
+    @pytest.mark.parametrize(
+        ("raw", "hint", "reason"),
+        [
+            (
+                "ERROR: jNQXAC9IVRw: An extractor error has occurred. "
+                f"(caused by KeyError('main')){_REPORT_TAIL}",
+                _BROKEN_HINT,
+                "jNQXAC9IVRw: An extractor error has occurred. (caused by KeyError('main'))",
+            ),
+            (
+                "ERROR: [youtube] abc: The page needs to be reloaded.",
+                _BROKEN_HINT,
+                "[youtube] abc: The page needs to be reloaded.",
+            ),
+            ("ERROR: n challenge solving failed", _BROKEN_HINT, "n challenge solving failed"),
+            (
+                "ERROR: [youtube] abc: No video formats found!",
+                _BROKEN_HINT,
+                "[youtube] abc: No video formats found!",
+            ),
+            (
+                "ERROR: [youtube] abc: Sign in to confirm you're not a bot",
+                _BOT_HINT,
+                "[youtube] abc: Sign in to confirm you're not a bot",
+            ),
+            ("ERROR: [youtube] abc: Private video", _ACCESS_HINT, "[youtube] abc: Private video"),
+            (
+                "ERROR: [youtube] abc: Video unavailable",
+                _ACCESS_HINT,
+                "[youtube] abc: Video unavailable",
+            ),
+            (
+                "ERROR: [youtube] abc: Join this channel to get access to members-only content",
+                _ACCESS_HINT,
+                "[youtube] abc: Join this channel to get access to members-only content",
+            ),
+            (
+                "ERROR: HTTP Error 429: Too Many Requests",
+                _RATE_HINT,
+                "HTTP Error 429: Too Many Requests",
+            ),
+            ("error: too many requests", _RATE_HINT, "too many requests"),
+        ],
+    )
+    def test_maps_known_classes(self, raw: str, hint: str, reason: str) -> None:
+        result = gui._friendly_error(raw)  # pyright: ignore[reportPrivateUsage]
+        assert hint in result
+        assert result.endswith(f"(Reason: {reason})")
+
+    def test_strips_report_boilerplate(self) -> None:
+        result = gui._friendly_error(  # pyright: ignore[reportPrivateUsage]
+            f"ERROR: abc: An extractor error has occurred.{_REPORT_TAIL}"
+        )
+        assert "please report" not in result.lower()
+        assert "github.com" not in result
+        assert "yt-dlp -U" not in result
+
+    def test_strips_truncated_boilerplate(self) -> None:
+        raw = f"ERROR: abc: An extractor error has occurred.{_REPORT_TAIL}"[:90]
+        result = gui._friendly_error(raw)  # pyright: ignore[reportPrivateUsage]
+        assert "please report" not in result.lower()
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["ERROR: Unable to download webpage: timed out", "Postprocessing: ffmpeg not found", ""],
+    )
+    def test_passthrough_unknown(self, raw: str) -> None:
+        assert gui._friendly_error(raw) == raw  # pyright: ignore[reportPrivateUsage]
+
+    def test_long_reason_fits_history_cap(self) -> None:
+        raw = "ERROR: An extractor error has occurred. " + "x" * 1000
+        result = gui._friendly_error(raw)  # pyright: ignore[reportPrivateUsage]
+        assert result.startswith(_BROKEN_HINT)
+        assert len(result) <= 300
+        assert result.endswith("...)")
+
+
 class TestLoadHistory:
     """load_history() loads valid entries and survives corruption."""
 

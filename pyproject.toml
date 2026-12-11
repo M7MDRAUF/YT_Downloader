@@ -16,7 +16,7 @@ authors = [{ name = "M7MDRAUF" }]
 # yt-dlp[default] pulls in yt-dlp-ejs (EJS challenge solver scripts) which is
 # required for YouTube downloads on modern yt-dlp releases. See README.md.
 # A floor only: the GUI upgrades this whole tree on every start (updater.py).
-dependencies = ["yt-dlp[default]>=2026.8.19"]
+dependencies = ["yt-dlp[default]>=2026.12.6"]
 
 [project.optional-dependencies]
 thumbnails = ["Pillow>=12.3.0"]
@@ -104,6 +104,13 @@ no_implicit_optional = true
 warn_redundant_casts = true
 warn_unused_ignores = false  # Pylance uses different error codes than mypy
 show_error_codes = true
+# dist/ holds the portable build, which bundles a whole Python runtime (its
+# Lib/types.py alone makes mypy abort). Regexes match "/" on Windows too.
+exclude = [
+    '^dist/',
+    '^build/',
+    '^\.venv/',
+]
 # Third-party libraries without stubs
 [[tool.mypy.overrides]]
 module = ["yt_dlp", "yt_dlp.*", "PIL", "PIL.*"]

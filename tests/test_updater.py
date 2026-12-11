@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 import pytest
 
 import updater
-from tests.helpers import FakePip, canonical, pip_report
+from tests.helpers import FakePip, PipCall, canonical, pip_report
 from updater import CommandResult, Outcome, PackageChange, UpdateResult
 
 
@@ -755,6 +755,103 @@ class TestBrokenUpdateIsNotRetried:
         assert run_update(pip, state_path=state).outcome is Outcome.FAILED
         pip.failing_pins.clear()
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+
+_BROKEN_APP_OPTIONS = {
+    "unknown extractor": "{'extractor_args': {'no-such-extractor': {'x': ['1']}}}",
+    "malformed extractor args": "{'extractor_args': {'youtube': {'player_js_variant': 'main'}}}",
+    "options cannot be built": "__import__('yt_dlp').no_such_name",
+}
+
+
+def _fake_app(root: pathlib.Path, options: str) -> str:
+    """An app directory whose download.py builds *options*."""
+    (root / "download.py").write_text(
+        f"def get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
+        f"def build_ydl_opts(quiet=False):\n"
+        f"    assert get_cookies_browser() is None\n"
+        f"    return {options}\n",
+        encoding="utf-8",
+    )
+    return str(root)
+
+
+class TestSelfTest:
+    """Importing yt-dlp proved nothing when an option the app passes stopped
+    working (a pinned player_js_variant broke every download); the self-test
+    builds the app's real options and the YouTube extractor, offline."""
+
+    def test_runs_the_script_in_a_fresh_interpreter(self) -> None:
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        run_update(pip)
+        tests = [call.cmd for call in pip.calls if call.kind == "self-test"]
+        assert tests == [[sys.executable, "-c", updater._SELF_TEST]]
+
+    def test_script_uses_the_apps_own_options(self) -> None:
+        assert (pathlib.Path(updater._APP_DIR) / "download.py").is_file()
+        assert repr(updater._APP_DIR) in updater._SELF_TEST
+        assert "download.build_ydl_opts(quiet=True)" in updater._SELF_TEST
+        assert "get_info_extractor('Youtube')" in updater._SELF_TEST
+
+    def test_passes_with_the_installed_yt_dlp(self) -> None:
+        result = updater.run_command(
+            [sys.executable, "-c", updater._SELF_TEST], timeout=updater.SELF_TEST_TIMEOUT
+        )
+        assert result.ok, result.stderr
+        assert result.stdout.strip()  # the yt-dlp version
+
+    def test_passes_with_valid_extractor_args(self, tmp_path: pathlib.Path) -> None:
+        app = _fake_app(tmp_path, "{'extractor_args': {'youtube': {'lang': ['en']}}}")
+        result = updater.run_command(
+            [sys.executable, "-c", updater._self_test_script(app)],
+            timeout=updater.SELF_TEST_TIMEOUT,
+        )
+        assert result.ok, result.stderr
+
+    @pytest.mark.parametrize("options", _BROKEN_APP_OPTIONS.values(), ids=_BROKEN_APP_OPTIONS)
+    def test_fails_on_options_yt_dlp_cannot_use(self, tmp_path: pathlib.Path, options: str) -> None:
+        app = _fake_app(tmp_path, options)
+        result = updater.run_command(
+            [sys.executable, "-c", updater._self_test_script(app)],
+            timeout=updater.SELF_TEST_TIMEOUT,
+        )
+        assert not result.ok
+
+    def test_failing_app_options_roll_the_update_back(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The real script, run against options the new yt-dlp rejects, flows
+        # through the same rollback and held-back path as a failed import.
+        app = _fake_app(tmp_path, _BROKEN_APP_OPTIONS["unknown extractor"])
+        monkeypatch.setattr(updater, "_SELF_TEST", updater._self_test_script(app))
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        real: list[CommandResult] = []
+
+        def runner(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            if list(cmd[1:2]) == ["-c"] and pip.installed["yt-dlp"] == "2026.8.19":
+                pip.calls.append(PipCall("self-test", list(cmd), timeout, cancel, stop_when))
+                real.append(updater.run_command(cmd, timeout))
+                return real[-1]
+            return pip(cmd, timeout, cancel, stop_when)
+
+        state = str(tmp_path / "state.json")
+        result = updater.update_dependencies(
+            runner=runner, version_of=pip.version_of, log_path=None, state_path=state
+        )
+        assert [r.ok for r in real] == [False]
+        assert "unknown extractor" in real[0].stderr
+        assert result.outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+        assert pip.kinds() == ["check", "install", "self-test", "install", "self-test"]
+        held = updater.update_dependencies(
+            runner=runner, version_of=pip.version_of, log_path=None, state_path=state
+        )
+        assert held.outcome is Outcome.HELD_BACK
 
 
 class TestStateBelongsToTheEnvironment:

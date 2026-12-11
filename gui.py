@@ -120,6 +120,60 @@ def _format_speed_label(raw_speed: str) -> str:
     return f"{speed} ({megabits_per_second:.1f} Mb/s)"
 
 
+# yt-dlp appends "please report this issue on https://github.com/yt-dlp/..."
+# plus template/update advice; it is noise for GUI users, so drop it.
+_REPORT_BOILERPLATE_RE = re.compile(
+    r"[;,.]?\s*please report this issue\b.*", re.IGNORECASE | re.DOTALL
+)
+_ERROR_PREFIX_RE = re.compile(r"^\s*ERROR:\s*", re.IGNORECASE)
+_MAX_REASON_LEN = 140
+
+# (hint, pattern) pairs checked in order; specific causes before the generic
+# "yt-dlp is broken" class, since that class also matches report boilerplate.
+_FRIENDLY_ERRORS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "YouTube wants you to sign in to confirm you're not a bot. "
+        "Sign in to YouTube in Firefox or Chrome, then retry.",
+        re.compile(r"sign in to confirm|not a bot", re.IGNORECASE),
+    ),
+    (
+        "This video isn't accessible (private, unavailable, or members-only).",
+        re.compile(
+            r"private video|video is private|video unavailable|members[- ]only", re.IGNORECASE
+        ),
+    ),
+    (
+        "YouTube is rate-limiting requests. Wait a few minutes, then retry.",
+        re.compile(r"HTTP Error 429|Too Many Requests", re.IGNORECASE),
+    ),
+    (
+        "YouTube changed something and yt-dlp can't handle it yet. Restart the app "
+        "to fetch the latest yt-dlp update; if it persists, try again later.",
+        re.compile(
+            r"an extractor error has occurred|please report this issue"
+            r"|the page needs to be reloaded|n challenge solving failed|no video formats found",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _friendly_error(msg: str) -> str:
+    """Prefix known yt-dlp failure classes with an actionable hint.
+
+    Unknown messages are returned unchanged. For known classes the result is
+    ``"<hint> (Reason: <raw reason>)"`` with yt-dlp's bug-report boilerplate
+    and leading ``ERROR:`` removed from the reason.
+    """
+    hint = next((h for h, pattern in _FRIENDLY_ERRORS if pattern.search(msg)), None)
+    if hint is None:
+        return msg
+    reason = _ERROR_PREFIX_RE.sub("", _REPORT_BOILERPLATE_RE.sub("", msg)).strip()
+    if len(reason) > _MAX_REASON_LEN:
+        reason = reason[: _MAX_REASON_LEN - 3].rstrip() + "..."
+    return f"{hint} (Reason: {reason})" if reason else hint
+
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -1319,7 +1373,7 @@ class App(tk.Tk):
                             self._safe_after(0, self._on_error, "Cancelled by user")
                             return
                         error_count += 1
-                        err_msg = _ANSI_RE.sub("", str(e))[:300]
+                        err_msg = _friendly_error(_ANSI_RE.sub("", str(e)))[:300]
                         self._safe_after(
                             0, self._add_history, f"Failed: {err_msg}", output_dir, "error"
                         )
@@ -1328,7 +1382,7 @@ class App(tk.Tk):
                             self._safe_after(0, self._on_error, "Cancelled by user")
                             return
                         error_count += 1
-                        err_msg = _ANSI_RE.sub("", str(e))[:300]
+                        err_msg = _friendly_error(_ANSI_RE.sub("", str(e)))[:300]
                         self._safe_after(
                             0, self._add_history, f"Failed: {err_msg}", output_dir, "error"
                         )
@@ -1357,7 +1411,9 @@ class App(tk.Tk):
                 else:
                     self._safe_after(0, self._on_error, f"All {error_count} download(s) failed")
         except Exception as exc:
-            err_detail = _ANSI_RE.sub("", str(exc))[:300] or "Unexpected error occurred"
+            err_detail = (
+                _friendly_error(_ANSI_RE.sub("", str(exc)))[:300] or "Unexpected error occurred"
+            )
             self._safe_after(0, self._on_error, err_detail)
         finally:
             # Re-enable the UI FIRST. Anything that runs before this is one

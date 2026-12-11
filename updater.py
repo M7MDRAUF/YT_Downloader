@@ -104,12 +104,48 @@ _PIP_ARGS = (
 # the index.
 _NETWORK_TROUBLE = "after connection broken by"
 
-_SELF_TEST = (
-    "import yt_dlp\n"
-    "with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}):\n"
-    "    pass\n"
-    "print(yt_dlp.version.__version__)\n"
-)
+# The directory holding the app's modules: download.py sits next to this file
+# in a source checkout, a pip install (py-modules) and the Windows build's app\.
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _self_test_script(app_dir: str) -> str:
+    """The self-test run in a fresh interpreter after an install.
+
+    Importing yt-dlp is not enough: an option the app passes can stop being
+    accepted while yt-dlp itself still imports (a pinned player_js_variant
+    once broke every download that way). So it also builds the app's real
+    options and the YouTube extractor with them. Offline: no browser cookie
+    probing, no network request.
+    """
+    return (
+        "import sys\n"
+        f"sys.path.insert(0, {app_dir!r})\n"
+        "import yt_dlp\n"
+        "with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}):\n"
+        "    pass\n"
+        "import download\n"
+        "download.get_cookies_browser = lambda: None  # no browser probing\n"
+        "opts = download.build_ydl_opts(quiet=True)\n"
+        "from yt_dlp.extractor import gen_extractor_classes\n"
+        "known = {ie.ie_key().lower() for ie in gen_extractor_classes()}\n"
+        "for key, args in opts.get('extractor_args', {}).items():\n"
+        "    if key.lower() not in known:\n"
+        "        sys.exit(f'extractor_args names an unknown extractor: {key!r}')\n"
+        "    if not isinstance(args, dict) or not all(\n"
+        "        isinstance(v, list) and all(isinstance(x, str) for x in v)\n"
+        "        for v in args.values()\n"
+        "    ):\n"
+        "        sys.exit(f'extractor_args[{key!r}] is not a dict of string lists')\n"
+        "with yt_dlp.YoutubeDL(opts) as ydl:\n"
+        "    ie = ydl.get_info_extractor('Youtube')\n"
+        "    if not ie.suitable('https://www.youtube.com/watch?v=jNQXAC9IVRw'):\n"
+        "        sys.exit('the YouTube extractor does not accept a watch URL')\n"
+        "print(yt_dlp.version.__version__)\n"
+    )
+
+
+_SELF_TEST = _self_test_script(_APP_DIR)
 
 # Windows: stop each pip run from flashing a console window when the GUI was
 # started with pythonw.
@@ -646,7 +682,8 @@ def _restore(
 
 
 def _self_test(runner: Runner, log: "_UpdateLog") -> bool:
-    """Import yt-dlp and build a YoutubeDL in a fresh interpreter."""
+    """Import yt-dlp and build a YoutubeDL with the app's own options and its
+    YouTube extractor in a fresh interpreter (see _self_test_script)."""
     cmd = [sys.executable, "-c", _SELF_TEST]
     result = runner(cmd, SELF_TEST_TIMEOUT, None)
     log.add("self-test", cmd, result)

@@ -270,11 +270,12 @@ def build_ydl_opts(
         ),
         "progress_hooks": progress_hooks if progress_hooks is not None else [_cli_progress_hook],
         "postprocessor_hooks": postprocessor_hooks or [],
-        # Keep yt-dlp on the default "main" player JS variant, but do not
-        # force YouTube into the segmented "dashy" transport. Forcing dashy
-        # makes even plain HTTPS formats download via http_dash_segments,
-        # which can throttle much harder than direct HTTPS on some CDNs.
-        "extractor_args": {"youtube": {"player_js_variant": ["main"]}},
+        # No "extractor_args": yt-dlp picks the YouTube player JS variant and
+        # transport itself. Pinning player_js_variant to "main" broke every
+        # download once yt-dlp stopped accepting it for current players
+        # (KeyError('main')), and forcing the segmented "dashy" transport makes
+        # even plain HTTPS formats download via http_dash_segments, which can
+        # throttle much harder than direct HTTPS on some CDNs.
         # Note: previously we passed ignore_no_formats_error=True here, which
         # silently swallowed the exact failure caused by a missing EJS solver
         # ("No video formats found"). The remote_components fallback below
