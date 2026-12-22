@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 
-from tests.helpers import FakeYDL
 from tests.media import Tube, local_tube
 
 
@@ -146,16 +145,3 @@ def tube() -> Iterator[Tube]:
     """A local YouTube for the real yt-dlp to download from: see tests/media.py."""
     with local_tube() as running:
         yield running
-
-
-@pytest.fixture
-def fake_ydl() -> Iterator[type[FakeYDL]]:
-    """Return the fake yt-dlp driver, with its recorded instances reset.
-
-    Clears on teardown as well as setup: `instances` is module-level state, so
-    a stale entry would otherwise be visible to any later test that touches
-    FakeYDL without requesting this fixture.
-    """
-    FakeYDL.instances = []
-    yield FakeYDL
-    FakeYDL.instances = []

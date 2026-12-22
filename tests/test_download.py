@@ -1,19 +1,19 @@
-"""Tests for download.py — URL validation, format presets, option building."""
+"""Tests for download.py — links, format presets, option building, the command."""
 
 # pyright: reportPrivateUsage=false
 # Tests intentionally exercise module-private helpers (e.g. _has_bundled_ejs,
-# _default_remote_components, _DEFAULT_PLAYLIST_LIMIT) to lock in behaviour.
+# _default_remote_components) to lock in behaviour.
 
 import io
-import pathlib
+import threading
 from typing import Any
 
 import pytest
 import yt_dlp
 
 import download
-from download import DownloadError
-from tests.helpers import FakeYDL
+import engine
+from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport
 
 
 class TestIsValidUrl:
@@ -56,6 +56,64 @@ class TestIsValidUrl:
     )
     def test_rejects_non_youtube_urls(self, url: str) -> None:
         assert download.is_valid_url(url) is False
+
+
+class TestIsPlaylistUrl:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.youtube.com/playlist?list=PLabc",
+            "https://www.youtube.com/watch?list=PLabc",
+            "https://music.youtube.com/playlist?list=OLAK5uy_abc",
+            "https://www.youtube.com/embed/videoseries?list=PLabc",
+            "https://www.youtube.com/@handle",
+            "https://www.youtube.com/@handle/",
+            "https://www.youtube.com/@handle/shorts",
+            "https://www.youtube.com/@handle/videos?view=0",
+            "https://www.youtube.com/channel/UCabc",
+            "https://www.youtube.com/c/name/streams",
+            "https://www.youtube.com/user/name",
+        ],
+    )
+    def test_playlists_and_channels(self, url: str) -> None:
+        assert download.is_playlist_url(url) is True
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.youtube.com/watch?v=abc",
+            # Opened from a playlist, but it names one video.
+            "https://www.youtube.com/watch?v=abc&list=PLabc&index=3",
+            "https://www.youtube.com/watch?v=abc&list=RDabc",
+            "https://youtu.be/abc?list=PLabc",
+            "https://www.youtube.com/shorts/abc",
+            "https://www.youtube.com/live/abc",
+            "https://www.youtube.com/embed/abc",
+            "https://www.youtube.com/clip/abc",
+            # These lead to the one video that is live.
+            "https://www.youtube.com/@handle/live",
+            "https://www.youtube.com/channel/UCabc/live/",
+            "https://www.youtube.com/playlist",
+        ],
+    )
+    def test_single_videos(self, url: str) -> None:
+        assert download.is_playlist_url(url) is False
+
+
+class TestIsMixUrl:
+    @pytest.mark.parametrize(
+        ("url", "mix"),
+        [
+            ("https://www.youtube.com/watch?v=abc&list=RDabc", True),
+            ("https://www.youtube.com/watch?v=abc&list=RDMM&start_radio=1", True),
+            ("https://www.youtube.com/playlist?list=RDCLAK5uy_abc", True),
+            ("https://www.youtube.com/playlist?list=PLRDabc", False),
+            ("https://www.youtube.com/watch?v=RDabc", False),
+            ("https://www.youtube.com/@RDhandle", False),
+        ],
+    )
+    def test_by_the_list_id(self, url: str, mix: bool) -> None:
+        assert download.is_mix_url(url) is mix
 
 
 class TestFormatPresets:
@@ -113,33 +171,19 @@ class TestBuildYdlOpts:
         opts = download.build_ydl_opts(playlist=True)
         assert opts["noplaylist"] is False
 
-    def test_playlist_safeguards_when_enabled(self) -> None:
+    def test_a_playlist_is_read_to_its_end(self) -> None:
         opts = download.build_ydl_opts(playlist=True)
-        assert opts["playlistend"] == download._DEFAULT_PLAYLIST_LIMIT
+        assert "playlistend" not in opts
         assert opts["lazy_playlist"] is True
 
-    def test_playlist_safeguards_absent_when_disabled(self) -> None:
+    def test_a_playlist_can_be_limited(self) -> None:
+        opts = download.build_ydl_opts(playlist=True, playlist_limit=200)
+        assert opts["playlistend"] == 200
+
+    def test_nothing_open_ended_runs_with_playlists_off(self) -> None:
         opts = download.build_ydl_opts(playlist=False)
-        assert "playlistend" not in opts
-        assert "lazy_playlist" not in opts
-
-    def test_playlist_flat_opts_for_metadata(self) -> None:
-        """The extract_flat probe gui.py uses for fast playlist metadata.
-
-        Previously this test built the flat dict itself and asserted the values
-        it had just written, so it passed no matter what the code did.  It now
-        calls the real playlist_metadata_opts().
-        """
-        opts = download.build_ydl_opts(playlist=True, quiet=True)
-        flat = download.playlist_metadata_opts(opts)
-        assert flat["extract_flat"] == "in_playlist"
-        assert flat["playlistend"] == 1
-        # Base settings survive the copy.
-        assert flat["format"] == opts["format"]
-        assert flat["outtmpl"] == opts["outtmpl"]
-        # The caller still needs the originals for the download phase.
-        assert opts["playlistend"] == download._DEFAULT_PLAYLIST_LIMIT
-        assert "extract_flat" not in opts
+        assert opts["extract_flat"] == "in_playlist"
+        assert opts["playlistend"] == 1
 
     def test_no_playlist_by_default(self) -> None:
         opts = download.build_ydl_opts()
@@ -159,12 +203,16 @@ class TestBuildYdlOpts:
         assert opts["fragment_retries"] == 10
         assert opts["socket_timeout"] == 30
 
+    def test_a_missing_segment_is_not_skipped(self) -> None:
+        assert download.build_ydl_opts()["skip_unavailable_fragments"] is False
+
     def test_speed_tuning_options_present(self) -> None:
         opts = download.build_ydl_opts()
         assert opts["buffersize"] == 256 * 1024
         assert opts["http_chunk_size"] == 10 * 1024 * 1024
         assert opts["concurrent_fragment_downloads"] == 8
-        assert opts["throttledratelimit"] == 100_000
+        # A slow connection is no reason to start over.
+        assert "throttledratelimit" not in opts
         # format_sort is off by default (prefer_direct_formats=False)
         assert "format_sort" not in opts
 
@@ -400,36 +448,6 @@ class TestHasFfmpeg:
         download.has_ffmpeg.cache_clear()
 
 
-class TestExtractAndDownload:
-    """Playlists and single videos take different yt-dlp paths."""
-
-    class _Ydl:
-        def __init__(self) -> None:
-            self.downloaded: list[list[str]] = []
-            self.processed: list[dict[str, object]] = []
-
-        def download(self, urls: list[str]) -> None:
-            self.downloaded.append(urls)
-
-        def process_info(self, info: dict[str, object]) -> None:
-            self.processed.append(info)
-
-    @pytest.mark.parametrize("kind", ["playlist", "multi_video"])
-    def test_playlist_uses_download(self, kind: str) -> None:
-        ydl = self._Ydl()
-        download.extract_and_download(ydl, "u", {"_type": kind})
-        assert ydl.downloaded == [["u"]]
-        assert ydl.processed == []
-
-    def test_single_video_reuses_info(self) -> None:
-        ydl = self._Ydl()
-        info = {"title": "T"}
-        download.extract_and_download(ydl, "u", info)
-        # process_info avoids a second page fetch
-        assert ydl.processed == [info]
-        assert ydl.downloaded == []
-
-
 class TestGetCookiesBrowser:
     def test_returns_first_successful_browser(
         self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
@@ -472,9 +490,9 @@ class TestGetCookiesBrowser:
         assert download.get_cookies_browser() == "firefox"
 
 
-class TestCliProgressHook:
+class TestTerminalEvents:
     def test_downloading_line(self, capsys: pytest.CaptureFixture[str]) -> None:
-        download._cli_progress_hook(
+        download._TerminalEvents().progress(
             {
                 "status": "downloading",
                 "_percent_str": " 42%",
@@ -488,12 +506,20 @@ class TestCliProgressHook:
         assert "00:10" in out
 
     def test_finished_line(self, capsys: pytest.CaptureFixture[str]) -> None:
-        download._cli_progress_hook({"status": "finished"})
+        download._TerminalEvents().progress({"status": "finished"})
         assert "processing" in capsys.readouterr().out
 
     def test_other_status_prints_nothing(self, capsys: pytest.CaptureFixture[str]) -> None:
-        download._cli_progress_hook({"status": "error"})
+        download._TerminalEvents().progress({"status": "error"})
         assert capsys.readouterr().out == ""
+
+    def test_title_and_steps(self, capsys: pytest.CaptureFixture[str]) -> None:
+        events = download._TerminalEvents()
+        events.video("Intro", "https://i.ytimg.com/x.jpg")
+        events.postprocessing("Merger")
+        out = capsys.readouterr().out
+        assert "Intro" in out
+        assert "Merger" in out
 
 
 class TestBuildArgParser:
@@ -560,71 +586,28 @@ class TestPrompt:
         assert download._prompt("q: ", "fallback") == "typed"
 
 
+class FakeEngine:
+    """Stands in for engine.download_url: reports what it is told to."""
+
+    def __init__(self) -> None:
+        self.url = ""
+        self.options = DownloadOptions("")
+        self.items: tuple[ItemResult, ...] = (ItemResult(ItemStatus.SAVED, "Intro", "u"),)
+        self.cancelled = False
+
+    def __call__(
+        self, url: str, options: DownloadOptions, _events: object, _cancel: threading.Event
+    ) -> UrlReport:
+        self.url, self.options = url, options
+        return UrlReport(url, "Course", self.items, self.cancelled)
+
+
 @pytest.fixture
-def _ffmpeg_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    download.has_ffmpeg.cache_clear()
+def fake_engine(monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
+    fake = FakeEngine()
+    monkeypatch.setattr(engine, "download_url", fake)
     monkeypatch.setattr(download, "has_ffmpeg", lambda: True)
-
-
-class TestDownloadVideo:
-    def test_playlist_uses_download(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, fake_ydl: type[FakeYDL]
-    ) -> None:
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", fake_ydl)
-        fake_ydl.instances.clear()
-        ydl_holder: list[object] = []
-
-        class _Playlist(fake_ydl):  # type: ignore[valid-type,misc]
-            def __init__(self, opts: dict[str, object] | None = None) -> None:
-                super().__init__(opts)
-                self.info = {"title": "PL", "duration": 0, "_type": "playlist"}
-                ydl_holder.append(self)
-
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _Playlist)
-        download.download_video("https://youtu.be/x", str(tmp_path))
-        assert ydl_holder[0].download_calls == [["https://youtu.be/x"]]  # type: ignore[attr-defined]
-
-    def test_single_video_uses_process_info(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, fake_ydl: type[FakeYDL]
-    ) -> None:
-        fake_ydl.instances.clear()
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", fake_ydl)
-        download.download_video("https://youtu.be/x", str(tmp_path))
-        ydl = fake_ydl.instances[0]
-        assert ydl.process_calls
-        assert not ydl.download_calls
-        assert ydl.extract_calls == [("https://youtu.be/x", False)]
-
-    def test_raises_when_info_is_empty(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, fake_ydl: type[FakeYDL]
-    ) -> None:
-        class _NoInfo(fake_ydl):  # type: ignore[valid-type,misc]
-            def extract_info(self, url: str, download: bool = True) -> None:
-                return None
-
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _NoInfo)
-        with pytest.raises(DownloadError, match="Could not extract"):
-            download.download_video("https://youtu.be/x", str(tmp_path))
-
-    def test_creates_output_dir(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, fake_ydl: type[FakeYDL]
-    ) -> None:
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", fake_ydl)
-        target = tmp_path / "nested" / "dir"
-        download.download_video("https://youtu.be/x", str(target))
-        assert target.is_dir()
-
-    def test_passes_options_through(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, fake_ydl: type[FakeYDL]
-    ) -> None:
-        fake_ydl.instances.clear()
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", fake_ydl)
-        download.download_video(
-            "https://youtu.be/x", str(tmp_path), format_preset="audio", subtitles=True
-        )
-        opts = fake_ydl.instances[0].opts
-        assert opts["format"] == download.FORMAT_PRESETS["audio"]
-        assert opts["writesubtitles"] is True
+    return fake
 
 
 class TestMain:
@@ -655,70 +638,86 @@ class TestMain:
         assert exc.value.code == 1
         assert "ffmpeg was not found" in capsys.readouterr().out
 
-    @pytest.mark.usefixtures("_ffmpeg_present")
-    def test_happy_path_forwards_every_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        seen: dict[str, object] = {}
-
-        def _fake_dl(url: str, output_dir: str, **kwargs: object) -> None:
-            seen.update({"url": url, "output_dir": output_dir, **kwargs})
-
-        monkeypatch.setattr(download, "download_video", _fake_dl)
+    def test_happy_path_forwards_every_flag(self, fake_engine: FakeEngine) -> None:
         download.main(
-            ["https://youtu.be/abc", "-o", "out", "-f", "720p", "--subtitles", "--playlist"]
+            [
+                *("https://youtu.be/abc", "-o", "out", "-f", "720p"),
+                *("--subtitles", "--sponsorblock", "--playlist", "--prefer-direct"),
+            ]
         )
-        assert seen["url"] == "https://youtu.be/abc"
-        assert seen["output_dir"] == "out"
-        assert seen["format_preset"] == "720p"
-        assert seen["subtitles"] is True
-        assert seen["playlist"] is True
+        assert fake_engine.url == "https://youtu.be/abc"
+        assert fake_engine.options == DownloadOptions("out", "720p", True, True, True, True)
 
-    @pytest.mark.usefixtures("_ffmpeg_present")
-    def test_does_not_prompt_when_piped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_does_not_prompt_when_piped(
+        self, monkeypatch: pytest.MonkeyPatch, fake_engine: FakeEngine
+    ) -> None:
         """Regression: main() used to call input() even with a URL in argv,
         so piped invocation died with an uncaught EOFError."""
         monkeypatch.setattr(download.sys, "stdin", io.StringIO(""))
         monkeypatch.setattr("builtins.input", lambda _p: pytest.fail("input() called"))
-        captured: dict[str, object] = {}
-        monkeypatch.setattr(download, "download_video", lambda u, o, **k: captured.update(dir=o))
         download.main(["https://youtu.be/abc"])
-        assert captured["dir"] == "downloads"
+        assert fake_engine.options.output_dir == "downloads"
 
-    @pytest.mark.usefixtures("_ffmpeg_present")
-    def test_exits_1_on_download_error(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize(
+        ("statuses", "cancelled", "exit_code"),
+        [
+            ([ItemStatus.SAVED], False, 0),
+            ([ItemStatus.PRESENT], False, 0),
+            ([ItemStatus.FAILED], False, 1),
+            ([ItemStatus.SAVED, ItemStatus.FAILED], False, 1),
+            # A deleted video is nobody's mistake, and the rest was saved.
+            ([ItemStatus.SAVED, ItemStatus.UNAVAILABLE], False, 0),
+            ([ItemStatus.SAVED], True, 130),
+            ([ItemStatus.FAILED], True, 130),
+        ],
+    )
+    def test_exit_code(
+        self,
+        fake_engine: FakeEngine,
+        statuses: list[ItemStatus],
+        cancelled: bool,
+        exit_code: int,
     ) -> None:
-        def _boom(*_a: object, **_k: object) -> None:
-            raise DownloadError("nope")
-
-        monkeypatch.setattr(download, "download_video", _boom)
+        fake_engine.items = tuple(ItemResult(status, "Intro", "u") for status in statuses)
+        fake_engine.cancelled = cancelled
+        if exit_code == 0:
+            download.main(["https://youtu.be/abc", "-o", "d"])  # must not raise
+            return
         with pytest.raises(SystemExit) as exc:
             download.main(["https://youtu.be/abc", "-o", "d"])
-        assert exc.value.code == 1
-        assert "Download error: nope" in capsys.readouterr().out
+        assert exc.value.code == exit_code
 
-    @pytest.mark.usefixtures("_ffmpeg_present")
-    def test_exits_1_on_oserror(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    def test_prints_the_reason(
+        self, fake_engine: FakeEngine, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        def _boom(*_a: object, **_k: object) -> None:
-            raise PermissionError("read-only")
-
-        monkeypatch.setattr(download, "download_video", _boom)
-        with pytest.raises(SystemExit) as exc:
+        fake_engine.items = (ItemResult(ItemStatus.FAILED, "Intro", "u", reason="Connection lost"),)
+        with pytest.raises(SystemExit):
             download.main(["https://youtu.be/abc", "-o", "d"])
-        assert exc.value.code == 1
-        assert "System error: read-only" in capsys.readouterr().out
+        assert capsys.readouterr().out.count("Connection lost") == 1
 
-    @pytest.mark.usefixtures("_ffmpeg_present")
-    def test_exits_130_on_keyboard_interrupt(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Was exit 0 — an aborted download reported success to scripts."""
+    def test_names_every_video_that_is_missing(
+        self, fake_engine: FakeEngine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        fake_engine.items = (
+            ItemResult(ItemStatus.SAVED, "One", "u"),
+            ItemResult(ItemStatus.UNAVAILABLE, "Two", "u", reason="Private video"),
+            ItemResult(ItemStatus.FAILED, "Three", "u", reason="Connection lost"),
+        )
+        with pytest.raises(SystemExit):
+            download.main(["https://youtu.be/abc", "-o", "d"])
+        out = capsys.readouterr().out
+        assert "unavailable: Two: Private video" in out
+        assert "failed: Three: Connection lost" in out
 
-        def _boom(*_a: object, **_k: object) -> None:
+    def test_ctrl_c_before_the_download_exits_with_130(
+        self, monkeypatch: pytest.MonkeyPatch, fake_engine: FakeEngine
+    ) -> None:
+        def interrupted(*_args: str) -> str:
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(download, "download_video", _boom)
+        monkeypatch.setattr(download, "_prompt", interrupted)
         with pytest.raises(SystemExit) as exc:
-            download.main(["https://youtu.be/abc", "-o", "d"])
+            download.main(["https://youtu.be/abc"])
         assert exc.value.code == 130
 
 
@@ -761,47 +760,15 @@ class TestPromptRobustness:
         monkeypatch.setattr(download.sys, "stdin", _Hostile())
         assert download._prompt("q: ", "fallback") == "fallback"
 
-    def test_main_survives_closed_stdin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_main_survives_closed_stdin(
+        self, monkeypatch: pytest.MonkeyPatch, fake_engine: FakeEngine
+    ) -> None:
         """Regression: an embedding host that closed stdin got a traceback."""
-        monkeypatch.setattr(download, "has_ffmpeg", lambda: True)
         stream = io.StringIO()
         stream.close()
         monkeypatch.setattr(download.sys, "stdin", stream)
-        seen: dict[str, object] = {}
-        monkeypatch.setattr(download, "download_video", lambda u, o, **k: seen.update(out=o))
         download.main(["https://youtu.be/abc"])  # must not raise
-        assert seen["out"] == "downloads"
-
-
-class TestErrorAttribution:
-    """A network failure must not be reported as a disk failure."""
-
-    def test_makedirs_failure_is_a_download_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def _boom(*_a: object, **_k: object) -> None:
-            raise PermissionError("read-only")
-
-        monkeypatch.setattr(download.os, "makedirs", _boom)
-        with pytest.raises(DownloadError, match="Cannot create folder"):
-            download.download_video("https://youtu.be/x", "/nope")
-
-    def test_network_oserror_is_not_blamed_on_the_folder(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        from urllib.error import URLError
-
-        monkeypatch.setattr(download, "has_ffmpeg", lambda: True)
-
-        def _boom(*_a: object, **_k: object) -> None:
-            raise URLError("Connection reset by peer")
-
-        monkeypatch.setattr(download, "download_video", _boom)
-        with pytest.raises(SystemExit) as exc:
-            download.main(["https://youtu.be/abc", "-o", "downloads"])
-        assert exc.value.code == 1
-        out = capsys.readouterr().out
-        # URLError is an OSError subclass; the message must not point at the dir.
-        assert "Cannot write to" not in out
-        assert "Connection reset" in out
+        assert fake_engine.options.output_dir == "downloads"
 
 
 class TestCookiesBranch:

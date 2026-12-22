@@ -45,7 +45,7 @@ yt-downloader-gui = "launcher:main"
 # Flat layout with several top-level modules — setuptools auto-discovery refuses
 # to guess ("Multiple top-level modules discovered"), so name them explicitly.
 [tool.setuptools]
-py-modules = ["config", "download", "gui", "launcher", "theme", "updater", "version"]
+py-modules = ["config", "download", "engine", "gui", "launcher", "theme", "updater", "version"]
 
 [tool.setuptools.dynamic]
 version = { attr = "version.__version__" }
@@ -155,4 +155,4 @@ skips = ["B603", "B607", "B404", "B110", "B112", "B104", "B606", "B310"]  # all 
 # ---------------------------------------------------------------------------
 [tool.vulture]
 min_confidence = 80
-paths = ["config.py", "download.py", "gui.py", "launcher.py", "theme.py", "updater.py", "version.py", "windows"]
+paths = ["config.py", "download.py", "engine.py", "gui.py", "launcher.py", "theme.py", "updater.py", "version.py", "windows"]

@@ -42,7 +42,7 @@ jobs:
         run: python -m ruff format --check .
 
       - name: Type check (mypy)
-        run: python -m mypy config.py download.py gui.py launcher.py theme.py updater.py version.py windows tests gui_tests
+        run: python -m mypy config.py download.py engine.py gui.py launcher.py theme.py updater.py version.py windows tests gui_tests
 
       - name: Security (bandit)
         run: python -m bandit -c pyproject.toml -r .
@@ -86,7 +86,7 @@ jobs:
       # The blended number lets a well-covered core hide behind untestable GUI
       # code, so hold the library modules to a much higher bar separately.
       - name: Core module coverage floor
-        run: python -m coverage report --include="download.py,config.py,updater.py" --fail-under=85
+        run: python -m coverage report --include="download.py,engine.py,config.py,updater.py" --fail-under=85
 
   # Real windows, real Tk: the splash, the main window and the launcher's
   # hand-over between them. tests/ cannot cover these because its conftest

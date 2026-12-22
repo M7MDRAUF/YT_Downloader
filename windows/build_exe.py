@@ -51,6 +51,7 @@ NAME = "YT Downloader"
 APP_MODULES = (
     "config.py",
     "download.py",
+    "engine.py",
     "gui.py",
     "launcher.py",
     "theme.py",

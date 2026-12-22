@@ -2,8 +2,9 @@
 
 ``local_tube()`` serves media from 127.0.0.1 and replaces yt-dlp's two YouTube
 extractors in every ``YoutubeDL`` built while it is open, wherever that is and
-whatever subclass it is. Format selection, downloading, fragments, playlists
-and post-processing are all yt-dlp's own code. The ``tube`` fixture wraps it::
+whatever subclass it is. It answers for SponsorBlock too. Format selection,
+downloading, fragments, playlists and post-processing are all yt-dlp's own
+code. The ``tube`` fixture wraps it::
 
     intro = tube.video("Intro", progressive("first", height=1080))
     gone = tube.video("Gone", unavailable=REMOVED)
@@ -22,18 +23,22 @@ Faults and timing are set on a ``Route``, one per thing a video serves::
 
 Anything that means the test itself is wrong (a connection to anywhere but
 this machine, a request for something never registered, a hold that raises) is
-a ``HarnessError`` once the test ends. It is deliberately not an
-``AssertionError``: the known-defect tests are expected to fail with one of
-those, and a broken test must not pass for a reproduced defect.
+a ``HarnessError`` once the test ends, which is not an ``AssertionError``: a
+broken test must not look like a defect in the app.
 """
 
 import contextlib
+import hashlib
 import itertools
+import json
 import os
+import pathlib
 import random
 import re
+import shutil
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -44,8 +49,10 @@ from typing import Any, cast
 from unittest import mock
 from urllib.parse import urlsplit
 
+import pytest
 import yt_dlp
 from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.postprocessor.sponsorblock import SponsorBlockPP
 from yt_dlp.utils import ExtractorError, parse_qs
 
 # What YouTube answers for videos nobody can download, as yt-dlp reports it.
@@ -240,6 +247,28 @@ def hls(name: str, *, segments: int, segment_size: int = _DEFAULT_SIZE) -> Strea
     return Stream(name, parts, "ts", {**_picture(360), **_SOUND}, segmented=True)
 
 
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+
+
+def real_sound(folder: pathlib.Path, pitch: int, seconds: int = 1) -> bytes:
+    """Sound that ffmpeg can convert, different for each *pitch*."""
+    return _made_by_ffmpeg(
+        folder / f"{pitch}.m4a", f"sine=frequency={pitch}:sample_rate=8000:duration={seconds}"
+    )
+
+
+def real_picture(folder: pathlib.Path, seconds: int = 1) -> bytes:
+    return _made_by_ffmpeg(
+        folder / "picture.mp4", f"color=size=64x36:rate=5:duration={seconds}", "-g", "5"
+    )
+
+
+def _made_by_ffmpeg(target: pathlib.Path, source: str, *args: str) -> bytes:
+    command = ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, *args]
+    subprocess.run([*command, str(target)], check=True, timeout=30)
+    return target.read_bytes()
+
+
 @dataclass
 class Video:
     id: str
@@ -340,8 +369,28 @@ class Tube:
         list_id = f"RD{made[0].id}"
         return self._list(Listing(list_id, title, f"{made[0].url}&list={list_id}", endless))
 
+    def sponsors(self, video: Video, *segments: tuple[float, float]) -> Route:
+        """What SponsorBlock knows about *video*: the seconds to cut out."""
+        digest = hashlib.sha256(video.id.encode()).hexdigest()
+        found = [
+            {
+                "segment": list(segment),
+                "category": "sponsor",
+                "actionType": "skip",
+                "videoDuration": 0,
+                "description": "",
+            }
+            for segment in segments
+        ]
+        answer = json.dumps([{"videoID": video.id, "segments": found}]).encode()
+        return self._serve(f"/api/skipSegments/{digest[:4]}", answer, "application/json")
+
+    @property
+    def base(self) -> str:
+        return f"http://{_HOST}:{self._server.server_port}"
+
     def address(self, route: Route) -> str:
-        return f"http://{_HOST}:{self._server.server_port}{route.path}"
+        return self.base + route.path
 
     def _list(self, listing: Listing) -> Listing:
         self.listings[listing.id] = listing
@@ -470,7 +519,11 @@ def _extractors_replaced(tube: Tube) -> Iterator[None]:
             extractor.tube = tube
             self.add_info_extractor(extractor)
 
-    with mock.patch.object(yt_dlp.YoutubeDL, "__init__", init):
+    with (
+        mock.patch.object(yt_dlp.YoutubeDL, "__init__", init),
+        # (categories, address of the service)
+        mock.patch.object(SponsorBlockPP.__init__, "__defaults__", (None, tube.base)),
+    ):
         yield
 
 

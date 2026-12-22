@@ -4,22 +4,18 @@ yt-dlp here is the real one; only YouTube is not (``tests/media.py``). The
 tests say what a user would see and never how the app does it
 (``tests/journeys.py``), so they hold across a refactor.
 
-``known_defect`` marks behaviour that is wrong today, by the ID the plan gives
-it. The test starts passing when the defect is fixed, and strict xfail turns
-that into a failure until the mark is removed. Each defect has a control
-beside it: the same journey without the trigger, which works today.
+Each test of something that once went wrong has a control beside it: the same
+journey without the trigger.
 """
 
 import pathlib
-import shutil
 import socket
-import subprocess
 from collections.abc import Iterator
 
 import pytest
 
 import download
-from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, Run, run_cli, run_gui
+from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, run_cli, run_gui
 from tests.media import (
     PRIVATE,
     REMOVED,
@@ -28,25 +24,12 @@ from tests.media import (
     audio_only,
     hls,
     local_tube,
+    needs_ffmpeg,
     progressive,
+    real_picture,
+    real_sound,
     video_only,
 )
-
-needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
-
-
-def known_defect(defect: str, today: str) -> pytest.MarkDecorator:
-    # raises: any other exception is a broken test, not the defect.
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"{defect}: {today}")
-
-
-def require_success(run: Run) -> None:
-    """For a step a known-defect test only passes through on its way there.
-
-    An assert would count as the defect, and hide that the test is broken.
-    """
-    if not run.ok:
-        raise HarnessError(f"this step has to work: {run.text}")
 
 
 @pytest.fixture
@@ -58,21 +41,6 @@ def out(tmp_path: pathlib.Path) -> pathlib.Path:
 def get(request: pytest.FixtureRequest) -> FrontEnd:
     """The window and the command, for what both must do alike."""
     return FRONT_ENDS[request.param]
-
-
-def _real_audio(folder: pathlib.Path, pitch: int) -> bytes:
-    """A second of sound that ffmpeg can convert, different for each *pitch*."""
-    return _ffmpeg(folder / f"{pitch}.m4a", "-i", f"sine=frequency={pitch}:duration=1")
-
-
-def _real_picture(folder: pathlib.Path) -> bytes:
-    return _ffmpeg(folder / "picture.mp4", "-i", "color=size=64x36:rate=5:duration=1")
-
-
-def _ffmpeg(target: pathlib.Path, *args: str) -> bytes:
-    command = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", *args, str(target)]
-    subprocess.run(command, check=True, timeout=30)
-    return target.read_bytes()
 
 
 # ---------------------------------------------------------------------------
@@ -98,8 +66,8 @@ class TestTheHarness:
     ) -> None:
         video = tube.video(
             "Intro",
-            video_only("picture", _real_picture(tmp_path)),
-            audio_only("sound", _real_audio(tmp_path, 440)),
+            video_only("picture", real_picture(tmp_path)),
+            audio_only("sound", real_sound(tmp_path, 440)),
         )
         run = run_gui(video.url, out)
         assert run.ok, run.text
@@ -126,22 +94,20 @@ class TestTheHarness:
 
 
 class TestTwoVideosWithOneTitle:
-    @known_defect("C1", "the second video is never saved, yet reported as complete")
     def test_both_are_saved_as_mp4(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
         for name in ("first", "second"):
             run = get(tube.video("Intro", progressive(name)).url, out)
-            require_success(run)
+            assert run.ok, run.text
         assert tube.names(run.files) == ["first", "second"]
 
     @needs_ffmpeg
-    @known_defect("C1", "the second video overwrites the first one's MP3")
     def test_both_are_saved_as_mp3(
         self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path, get: FrontEnd
     ) -> None:
         for pitch in (440, 880):
-            video = tube.video("Intro", audio_only(str(pitch), _real_audio(tmp_path, pitch)))
+            video = tube.video("Intro", audio_only(str(pitch), real_sound(tmp_path, pitch)))
             run = get(video.url, out, format_preset="audio")
-            require_success(run)
+            assert run.ok, run.text
         assert [pathlib.Path(name).suffix for name in run.files] == [".mp3", ".mp3"]
         assert len(set(run.files.values())) == 2
 
@@ -161,12 +127,11 @@ class TestOneVideoInTwoQualities:
         streams = progressive("large", height=1080), progressive("small", height=720)
         return tube.video("Intro", *streams).url
 
-    @known_defect("C1", "the second quality is never saved, yet reported as complete")
     def test_both_are_saved(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
         url = self._url(tube)
         for preset in ("1080p", "720p"):
             run = get(url, out, format_preset=preset)
-            require_success(run)
+            assert run.ok, run.text
         assert tube.names(run.files) == ["large", "small"]
 
     def test_control_one_quality_twice_is_one_file(
@@ -182,7 +147,6 @@ class TestOneVideoInTwoQualities:
 class TestSegmentedStream:
     """HLS, where yt-dlp skips a segment it cannot get and carries on."""
 
-    @known_defect("C2", "a video with a hole in it is saved and reported as complete")
     def test_a_refused_segment_is_a_failure(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -192,7 +156,6 @@ class TestSegmentedStream:
         assert tube.names(run.finished) == []
         assert not run.ok
 
-    @known_defect("C2", "the cancelled download leaves a short file that the retry accepts")
     def test_retrying_after_a_cancel_completes_the_file(
         self, tube: Tube, out: pathlib.Path
     ) -> None:
@@ -232,7 +195,6 @@ class TestSlowConnection:
         video.media[0].bytes_per_second = bytes_per_second
         return run_gui(video.url, out)
 
-    @known_defect("H1", "a connection below 100 KB/s fails after three seconds")
     def test_a_slow_download_completes(self, tube: Tube, out: pathlib.Path) -> None:
         run = self._download(tube, out, 50_000)
         assert run.ok, run.text
@@ -250,7 +212,6 @@ class TestSlowConnection:
 
 
 class TestPlaylist:
-    @known_defect("H2", "one deleted video stops the whole playlist")
     def test_a_deleted_video_does_not_stop_the_rest(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -278,7 +239,6 @@ class TestChannelLink:
         videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(4)]
         return tube.channel("Studio", videos).url
 
-    @known_defect("H4", "every video of the channel is looked up, however many there are")
     def test_it_is_not_searched_unless_asked_to(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -306,7 +266,6 @@ def mix_run(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GuiRun]:
 
 
 class TestLongList:
-    @known_defect("H5", "a playlist ends at 200 videos and is reported as complete")
     def test_a_playlist_of_205_is_downloaded_in_full(self, tube: Tube, out: pathlib.Path) -> None:
         videos = [tube.video(f"Lesson {n}", progressive(f"{n}", size=64)) for n in range(205)]
         run = run_gui(tube.playlist("Course", videos).url, out, playlist=True)
@@ -318,7 +277,6 @@ class TestLongList:
         assert mix_run.ok, mix_run.text
         assert len(mix_run.files) == 200
 
-    @known_defect("H5", "nothing says that the Mix was cut at 200")
     def test_the_user_is_told_that_a_mix_was_cut(self, mix_run: GuiRun) -> None:
         assert "first 200" in mix_run.text
 
@@ -329,7 +287,6 @@ class TestLongList:
 
 
 class TestSubtitles:
-    @known_defect("H3", "subtitles that cannot be fetched lose the video as well")
     def test_the_video_is_saved_without_them(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -351,7 +308,6 @@ class TestSubtitles:
 
 
 class TestStatusLine:
-    @known_defect("H7", "the status line counts the failure without giving the reason")
     def test_it_gives_the_reason_for_a_failure(self, tube: Tube, out: pathlib.Path) -> None:
         run = run_gui(tube.video("Secret", unavailable=PRIVATE).url, out)
         assert run.state == "error"
@@ -378,7 +334,6 @@ class TestCancel:
         assert run.files == {}
         assert video.media[0].path not in tube.requests
 
-    @known_defect("H6", "looking the video up carries on after Cancel")
     def test_no_request_is_made_after_it(self, tube: Tube, out: pathlib.Path) -> None:
         video, cancel = tube.video("Intro", progressive("first")), Cancel()
         video.page.hold(cancel)

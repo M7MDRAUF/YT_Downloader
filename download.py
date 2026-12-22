@@ -1,3 +1,8 @@
+"""Links, options and tools for yt-dlp, and the ``yt-downloader`` command.
+
+What happens to a download once it has started is engine.py's business.
+"""
+
 import argparse
 import contextlib
 import functools
@@ -7,11 +12,12 @@ import re
 import shutil
 import sys
 import sysconfig
+import threading
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import yt_dlp
-from yt_dlp.utils import DownloadError
 
 # ---------------------------------------------------------------------------
 # Constants — single source of truth for ydl options
@@ -41,8 +47,9 @@ _YT_URL_RE = re.compile(
 _DEFAULT_BUFFER_SIZE = 256 * 1024
 _DEFAULT_HTTP_CHUNK_SIZE = 10 * 1024 * 1024
 _DEFAULT_CONCURRENT_FRAGMENT_DOWNLOADS = 8
-_THROTTLED_RATE_LIMIT = 100_000
-_DEFAULT_PLAYLIST_LIMIT = 200
+
+# A YouTube Mix never ends, so somebody has to stop.
+MIX_LIMIT = 200
 
 
 def _tool_in(folder: str | None, name: str) -> str | None:
@@ -129,6 +136,27 @@ def describe_ejs_status() -> str:
 def is_valid_url(url: str) -> bool:
     """Return True if *url* looks like a YouTube video link."""
     return bool(_YT_URL_RE.match(url))
+
+
+def is_playlist_url(url: str) -> bool:
+    """Return True if *url* leads to a playlist or channel, not to one video.
+
+    False for a link to a video that also names the playlist it was opened
+    from: unless playlists were asked for, yt-dlp takes only the video.
+    """
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if path in ("/watch", "/playlist", "/embed/videoseries"):
+        query = parse_qs(parts.query)
+        return "list" in query and "v" not in query
+    # A channel's /live page leads to the one video that is live there.
+    return path.startswith(("/@", "/channel/", "/c/", "/user/")) and not path.endswith("/live")
+
+
+def is_mix_url(url: str) -> bool:
+    """Return True if *url* names a YouTube Mix, a list made up as it is read."""
+    lists = parse_qs(urlsplit(url).query).get("list", [""])
+    return lists[0].startswith("RD")
 
 
 def get_cookies_browser() -> str | None:
@@ -245,37 +273,14 @@ def classify_stream_type(info: Mapping[str, Any]) -> str:
     return "media"
 
 
-def playlist_metadata_opts(opts: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of *opts* tuned for a fast playlist-metadata probe.
+# The ID, because two videos can have one title, and the resolution, because one
+# video can be wanted in two. engine.py sets quality_tag; it is empty for audio.
+# 200 bytes leave a title of 100 Arabic letters whole, and the name with
+# yt-dlp's own additions below the 255 bytes that Linux allows.
+_FILE_NAME = "%(title).200B [%(id)s]%(quality_tag& {}|)s.%(ext)s"
 
-    A full ``extract_info`` resolves every entry (~2s each), which blocks for
-    minutes on a large playlist and never finishes on an infinite YouTube
-    Mix/Radio list.  ``extract_flat`` with ``playlistend=1`` returns the
-    playlist title and thumbnail in a second or two without resolving entries.
-
-    Returns a copy: the caller still needs the unmodified options for the
-    download phase itself.
-    """
-    flat = dict(opts)
-    flat["extract_flat"] = "in_playlist"
-    flat["playlistend"] = 1
-    return flat
-
-
-def extract_and_download(ydl: Any, url: str, info: dict[str, Any]) -> None:
-    """Download *url* from already-extracted *info*.
-
-    Playlists go through ``download()`` for full entry handling; a single video
-    reuses the info we already have via ``process_info()`` so yt-dlp does not
-    fetch the page a second time.
-
-    Shared by the CLI and the GUI: the two previously carried separate copies of
-    this branch and had already drifted apart.
-    """
-    if info.get("_type") in ("playlist", "multi_video"):
-        ydl.download([url])
-    else:
-        ydl.process_info(info)
+# The languages to get subtitles in, by the code YouTube uses.
+SUBTITLE_LANGUAGES = {"en": "English", "ar": "Arabic"}
 
 
 def build_ydl_opts(
@@ -288,6 +293,7 @@ def build_ydl_opts(
     sponsorblock: bool = False,
     playlist: bool = False,
     prefer_direct_formats: bool = False,
+    playlist_limit: int | None = None,
 ) -> dict[str, Any]:
     """Build the canonical yt-dlp option dict.
 
@@ -301,20 +307,12 @@ def build_ydl_opts(
 
     opts: dict[str, Any] = {
         "format": fmt,
-        "outtmpl": os.path.join(output_dir, "%(title)s.%(ext)s"),
+        "outtmpl": os.path.join(output_dir, _FILE_NAME),
         "noplaylist": not playlist,
-        # Safety: cap playlist entries to avoid hanging on infinite playlists
-        # (e.g. YouTube Mix/Radio with list=RD…). Process lazily so yt-dlp
-        # yields entries as they arrive instead of waiting for full enumeration.
-        **(
-            {
-                "playlistend": _DEFAULT_PLAYLIST_LIMIT,
-                "lazy_playlist": True,
-            }
-            if playlist
-            else {}
-        ),
-        "progress_hooks": progress_hooks if progress_hooks is not None else [_cli_progress_hook],
+        # A missing video must not end the rest of a playlist. engine.py picks
+        # the errors up: nothing else would mention them.
+        "ignoreerrors": "only_download",
+        "progress_hooks": progress_hooks or [],
         "postprocessor_hooks": postprocessor_hooks or [],
         # No "extractor_args": yt-dlp picks the YouTube player JS variant and
         # transport itself. Pinning player_js_variant to "main" broke every
@@ -329,6 +327,9 @@ def build_ydl_opts(
         # Network resilience
         "retries": 10,
         "fragment_retries": 10,
+        # By default yt-dlp leaves out a segment it cannot get, and calls the
+        # video complete with a hole in it.
+        "skip_unavailable_fragments": False,
         "socket_timeout": 30,
         # Use a larger initial buffer on fast connections while still letting
         # yt-dlp resize dynamically as needed.
@@ -337,16 +338,24 @@ def build_ydl_opts(
         # recover from long-lived connection throttling without forcing every
         # YouTube download onto the slower segmented transport path.
         "http_chunk_size": _DEFAULT_HTTP_CHUNK_SIZE,
-        # Note: concurrent fragment workers only apply to native dash/hls
-        # transports and don't check for cancellation between fragments.
-        # Cancellation takes effect after the current batch finishes.
+        # Only applies to the native dash/hls transports.
         "concurrent_fragment_downloads": _DEFAULT_CONCURRENT_FRAGMENT_DOWNLOADS,
-        # Auto-detect throttling: if speed drops below 100 KB/s for 3s,
-        # re-extract fresh CDN URLs to bypass YouTube rate limits.
-        "throttledratelimit": _THROTTLED_RATE_LIMIT,
+        # No "throttledratelimit": yt-dlp cannot tell a throttled connection
+        # from a slow one, and would start over every three seconds.
         # None (yt-dlp's default) when they are on PATH.
         "ffmpeg_location": find_ffmpeg() or None,
     }
+    if playlist:
+        opts["lazy_playlist"] = True  # download while the list is still being read
+        # Without this, all that is known about every video stays in memory.
+        opts["extract_flat"] = "discard_in_playlist"
+        if playlist_limit is not None:
+            opts["playlistend"] = playlist_limit
+    else:
+        # A channel link is a list whatever "noplaylist" says. This keeps
+        # yt-dlp from looking all of its videos up.
+        opts["extract_flat"] = "in_playlist"
+        opts["playlistend"] = 1
     # Only configure Deno JS runtime when the binary is present (SABR-fork feature)
     if deno_path:
         opts["js_runtimes"] = {"deno": {"path": deno_path}}
@@ -414,11 +423,6 @@ def build_ydl_opts(
     return opts
 
 
-# ---------------------------------------------------------------------------
-# Core download logic
-# ---------------------------------------------------------------------------
-
-
 def get_ydl_version() -> str:
     """Return the installed yt-dlp version string."""
     # yt-dlp ≥2026 moved the attribute to yt_dlp.version.__version__
@@ -428,70 +432,33 @@ def get_ydl_version() -> str:
     return str(ver)
 
 
-def download_video(
-    url: str,
-    output_dir: str = "downloads",
-    format_preset: str = "best",
-    subtitles: bool = False,
-    sponsorblock: bool = False,
-    playlist: bool = False,
-    prefer_direct_formats: bool = False,
-) -> None:
-    """Download a YouTube video to *output_dir*."""
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except OSError as exc:
-        # Reported as a DownloadError so the caller can distinguish "cannot
-        # write here" from a network OSError, which is also an OSError.
-        raise DownloadError(f"Cannot create folder '{output_dir}': {exc}") from exc
-
-    ydl_opts = build_ydl_opts(
-        output_dir,
-        format_preset=format_preset,
-        subtitles=subtitles,
-        sponsorblock=sponsorblock,
-        playlist=playlist,
-        prefer_direct_formats=prefer_direct_formats,
-    )
-
-    if not ydl_opts.get("cookiesfrombrowser"):
-        print("Warning: No browser cookies found. Download may be blocked by YouTube.")
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:  # type: ignore[arg-type]
-        print(f"\nFetching info for: {url}")
-        raw_info = ydl.extract_info(url, download=False)
-        if not raw_info:
-            raise DownloadError("Could not extract video information.")
-        info: dict[str, Any] = dict(raw_info)
-        title: str = str(info.get("title", "Unknown"))
-        duration: int = int(info.get("duration") or 0)
-        mins, secs = divmod(duration, 60)
-        print(f"Title    : {title}")
-        print(f"Duration : {mins}m {secs}s")
-        print(f"Saving to: {os.path.abspath(output_dir)}\n")
-
-        extract_and_download(ydl, url, info)
-
-    print("\nDownload complete!")
-
-
 # ---------------------------------------------------------------------------
 # CLI helpers
 # ---------------------------------------------------------------------------
 
 
-def _cli_progress_hook(d: dict[str, Any]) -> None:
-    if d["status"] == "downloading":
-        percent: str = str(d.get("_percent_str", "?%")).strip()
-        speed: str = str(d.get("_speed_str", "?")).strip()
-        eta: str = str(d.get("_eta_str", "?")).strip()
-        print(f"\r  {percent}  |  Speed: {speed}  |  ETA: {eta}   ", end="", flush=True)
-    elif d["status"] == "finished":
-        print(
-            "\r  Download complete \u2014 processing\u2026                  ",
-            end="",
-            flush=True,
-        )
+class _TerminalEvents:
+    """What the command prints while a link downloads (engine.Events)."""
+
+    def video(self, title: str, thumbnail: str) -> None:
+        del thumbnail  # nowhere to show it
+        print(f"\nTitle    : {title}")
+
+    def progress(self, data: dict[str, Any]) -> None:
+        if data["status"] == "downloading":
+            percent: str = str(data.get("_percent_str", "?%")).strip()
+            speed: str = str(data.get("_speed_str", "?")).strip()
+            eta: str = str(data.get("_eta_str", "?")).strip()
+            print(f"\r  {percent}  |  Speed: {speed}  |  ETA: {eta}   ", end="", flush=True)
+        elif data["status"] == "finished":
+            print(
+                "\r  Download complete \u2014 processing\u2026                  ",
+                end="",
+                flush=True,
+            )
+
+    def postprocessing(self, name: str) -> None:
+        print(f"\n  Post-processing: {name}\u2026", end="", flush=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -569,7 +536,22 @@ def _make_stdout_lenient() -> None:
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     _make_stdout_lenient()
+    try:
+        exit_code = _run(args)
+    except KeyboardInterrupt:  # before the download or after it
+        print("\nCancelled by user.")
+        exit_code = _CANCELLED
+    if exit_code:
+        sys.exit(exit_code)
 
+
+# 130 = terminated by SIGINT.  Exiting 0 here reported success for an aborted
+# download, which broke any script checking the status.
+_CANCELLED = 130
+
+
+def _run(args: argparse.Namespace) -> int:
+    """The command itself. Returns its exit code."""
     print("=" * 50)
     print("       YouTube Video Downloader (yt-dlp)")
     print("=" * 50)
@@ -578,11 +560,11 @@ def main(argv: list[str] | None = None) -> None:
     url = (args.url or _prompt("\nPaste YouTube URL: ")).strip()
     if not url:
         print("No URL provided. Exiting.")
-        sys.exit(1)
+        return 1
 
     if not is_valid_url(url):
         print("Error: That doesn't look like a YouTube URL.")
-        sys.exit(1)
+        return 1
 
     if not has_ffmpeg():
         print(
@@ -590,37 +572,38 @@ def main(argv: list[str] | None = None) -> None:
             "It is required to merge video+audio, extract MP3, and strip sponsor\n"
             "segments. Install it from https://ffmpeg.org/download.html and retry."
         )
-        sys.exit(1)
+        return 1
 
     output_dir = args.output_dir or _prompt(
         "Save folder [press Enter for 'downloads']: ", "downloads"
     )
 
-    try:
-        download_video(
-            url,
-            output_dir,
-            format_preset=args.format_preset,
-            subtitles=args.subtitles,
-            sponsorblock=args.sponsorblock,
-            playlist=args.playlist,
-            prefer_direct_formats=args.prefer_direct_formats,
-        )
-    except DownloadError as e:
-        print(f"\nDownload error: {e}")
-        sys.exit(1)
-    except OSError as e:
-        # Deliberately generic: URLError, TimeoutError and ConnectionResetError
-        # are all OSError subclasses, so naming the output directory here would
-        # send the user after the wrong problem. Disk failures arrive as
-        # DownloadError from download_video's own makedirs guard.
-        print(f"\nSystem error: {e}")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        # 130 = terminated by SIGINT.  Exiting 0 here reported success for an
-        # aborted download, which broke any script checking the status.
-        print("\nCancelled by user.")
-        sys.exit(130)
+    if not get_cookies_browser():
+        print("Warning: No browser cookies found. Download may be blocked by YouTube.")
+
+    # Not at the top of the file: engine imports the options from here.
+    from engine import DownloadOptions, ItemStatus, download_url, summarise
+
+    options = DownloadOptions(
+        output_dir,
+        format_preset=args.format_preset,
+        subtitles=args.subtitles,
+        sponsorblock=args.sponsorblock,
+        playlist=args.playlist,
+        prefer_direct_formats=args.prefer_direct_formats,
+    )
+    print(f"\nFetching info for: {url}")
+    print(f"Saving to: {os.path.abspath(output_dir)}")
+    report = download_url(url, options, _TerminalEvents(), threading.Event())
+
+    print(f"\n\n{summarise([report])}")
+    if len(report.items) > 1:  # otherwise the line above says it all
+        for item in report.items:
+            if item.reason:
+                print(f"  {item.status}: {item.title}: {item.reason}")
+    if report.cancelled:
+        return _CANCELLED
+    return int(any(item.status is ItemStatus.FAILED for item in report.items))
 
 
 if __name__ == "__main__":

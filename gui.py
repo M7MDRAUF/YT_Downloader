@@ -30,21 +30,24 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-import yt_dlp
-
 from config import DATA_DIR, atomic_write_json, load_config, save_config
 from download import (
     FORMAT_LABELS,
-    DownloadError,
     _make_stdout_lenient,
-    build_ydl_opts,
     classify_stream_type,
     describe_ejs_status,
-    extract_and_download,
     get_ydl_version,
     has_ffmpeg,
     is_valid_url,
-    playlist_metadata_opts,
+)
+from engine import (
+    DownloadOptions,
+    ItemStatus,
+    UrlReport,
+    download_url,
+    friendly_error,
+    strip_ansi,
+    summarise,
 )
 from theme import (
     ACCENT,
@@ -101,9 +104,6 @@ def _ensure_pil() -> bool:
     return _has_pil
 
 
-# yt-dlp embeds ANSI color codes in _percent_str, _speed_str, _eta_str.
-# Tkinter cannot render them — they show as squares.  Strip them.
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _SPEED_RE = re.compile(r"^(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMG]i?B/s|B/s)$")
 
 
@@ -118,60 +118,6 @@ def _format_speed_label(raw_speed: str) -> str:
     bytes_per_second = value * _SPEED_UNIT_MULTIPLIERS[unit]
     megabits_per_second = bytes_per_second * 8 / 1_000_000
     return f"{speed} ({megabits_per_second:.1f} Mb/s)"
-
-
-# yt-dlp appends "please report this issue on https://github.com/yt-dlp/..."
-# plus template/update advice; it is noise for GUI users, so drop it.
-_REPORT_BOILERPLATE_RE = re.compile(
-    r"[;,.]?\s*please report this issue\b.*", re.IGNORECASE | re.DOTALL
-)
-_ERROR_PREFIX_RE = re.compile(r"^\s*ERROR:\s*", re.IGNORECASE)
-_MAX_REASON_LEN = 140
-
-# (hint, pattern) pairs checked in order; specific causes before the generic
-# "yt-dlp is broken" class, since that class also matches report boilerplate.
-_FRIENDLY_ERRORS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "YouTube wants you to sign in to confirm you're not a bot. "
-        "Sign in to YouTube in Firefox or Chrome, then retry.",
-        re.compile(r"sign in to confirm|not a bot", re.IGNORECASE),
-    ),
-    (
-        "This video isn't accessible (private, unavailable, or members-only).",
-        re.compile(
-            r"private video|video is private|video unavailable|members[- ]only", re.IGNORECASE
-        ),
-    ),
-    (
-        "YouTube is rate-limiting requests. Wait a few minutes, then retry.",
-        re.compile(r"HTTP Error 429|Too Many Requests", re.IGNORECASE),
-    ),
-    (
-        "YouTube changed something and yt-dlp can't handle it yet. Restart the app "
-        "to fetch the latest yt-dlp update; if it persists, try again later.",
-        re.compile(
-            r"an extractor error has occurred|please report this issue"
-            r"|the page needs to be reloaded|n challenge solving failed|no video formats found",
-            re.IGNORECASE,
-        ),
-    ),
-)
-
-
-def _friendly_error(msg: str) -> str:
-    """Prefix known yt-dlp failure classes with an actionable hint.
-
-    Unknown messages are returned unchanged. For known classes the result is
-    ``"<hint> (Reason: <raw reason>)"`` with yt-dlp's bug-report boilerplate
-    and leading ``ERROR:`` removed from the reason.
-    """
-    hint = next((h for h, pattern in _FRIENDLY_ERRORS if pattern.search(msg)), None)
-    if hint is None:
-        return msg
-    reason = _ERROR_PREFIX_RE.sub("", _REPORT_BOILERPLATE_RE.sub("", msg)).strip()
-    if len(reason) > _MAX_REASON_LEN:
-        reason = reason[: _MAX_REASON_LEN - 3].rstrip() + "..."
-    return f"{hint} (Reason: {reason})" if reason else hint
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +267,56 @@ def _track_child_processes(
         yield
     finally:
         subprocess.Popen.__init__ = original  # type: ignore[method-assign]
+
+
+class _WindowEvents:
+    """Passes on what a download reports to the window (engine.Events).
+
+    Runs on the worker thread, or on one of yt-dlp's own, and so must not
+    touch a widget.
+    """
+
+    def __init__(self, app: "App", position: int) -> None:
+        self._app = app
+        self._position = position  # of the URL, in the queue
+        self._last_update = 0.0
+
+    def video(self, title: str, thumbnail: str) -> None:
+        self._app._maybe_show_thumbnail(thumbnail, title)
+
+    def progress(self, data: dict[str, Any]) -> None:
+        # Throttle UI updates to ~5/sec; always forward "finished" status
+        now = time.monotonic()
+        if data.get("status") != "finished" and (now - self._last_update) < 0.2:
+            return
+        self._last_update = now
+        # Extract only needed fields — avoids holding a ref to the
+        # large, mutable info_dict that yt-dlp may recycle.
+        info: dict[str, Any] = data.get("info_dict") or {}
+        snap: dict[str, Any] = {
+            "status": data.get("status"),
+            "total_bytes": data.get("total_bytes"),
+            "total_bytes_estimate": data.get("total_bytes_estimate"),
+            "downloaded_bytes": data.get("downloaded_bytes", 0),
+            # Tkinter cannot render colour codes: they show as squares.
+            "_speed_str": strip_ansi(str(data.get("_speed_str", ""))),
+            "_eta_str": strip_ansi(str(data.get("_eta_str", ""))),
+            "_percent_str": strip_ansi(str(data.get("_percent_str", ""))),
+            "_queue_index": self._position,
+            # So the UI can distinguish the separate video / audio downloads
+            # of a DASH format pair.
+            "_stream_type": classify_stream_type(info),
+            "info_dict": {
+                "playlist_index": info.get("playlist_index"),
+                "playlist_autonumber": info.get("playlist_autonumber"),
+                "n_entries": info.get("n_entries"),
+                "playlist_count": info.get("playlist_count"),
+            },
+        }
+        self._app._safe_after(0, self._app._update_progress, snap)
+
+    def postprocessing(self, name: str) -> None:
+        self._app._safe_after(0, self._app._set_status, f"Post-processing: {name}\u2026", "loading")
 
 
 # ---------------------------------------------------------------------------
@@ -1166,14 +1162,15 @@ class App(tk.Tk):
         self._save_current_config()
 
         # Read tkinter variables on the main thread (thread-safe)
-        output_dir = self.dir_var.get().strip() or os.path.join(
-            os.path.expanduser("~"), "Downloads", "YouTube"
+        options = DownloadOptions(
+            self.dir_var.get().strip()
+            or os.path.join(os.path.expanduser("~"), "Downloads", "YouTube"),
+            format_preset=_KEY_BY_LABEL.get(self.format_var.get(), "best"),
+            subtitles=self.sub_var.get(),
+            sponsorblock=self.sponsor_var.get(),
+            playlist=self.playlist_var.get(),
+            prefer_direct_formats=self.prefer_direct_var.get(),
         )
-        format_key = _KEY_BY_LABEL.get(self.format_var.get(), "best")
-        subtitles = self.sub_var.get()
-        sponsorblock = self.sponsor_var.get()
-        playlist = self.playlist_var.get()
-        prefer_direct_formats = self.prefer_direct_var.get()
 
         # UI state
         self.btn.configure(state="disabled", bg="#444455")
@@ -1185,236 +1182,34 @@ class App(tk.Tk):
         self._show_speed_eta()
         self._set_status("Starting download\u2026", "loading")
 
-        threading.Thread(
-            target=self._download_thread,
-            args=(
-                urls,
-                output_dir,
-                format_key,
-                subtitles,
-                sponsorblock,
-                playlist,
-                prefer_direct_formats,
-            ),
-            daemon=True,
-        ).start()
+        threading.Thread(target=self._download_thread, args=(urls, options), daemon=True).start()
 
     def _cancel_download(self) -> None:
         self._cancel_event.set()
         self._set_status("Cancelling\u2026", "idle")
 
-    def _download_thread(
-        self,
-        urls: list[str],
-        output_dir: str,
-        format_key: str,
-        subtitles: bool,
-        sponsorblock: bool,
-        playlist: bool,
-        prefer_direct_formats: bool,
-    ) -> None:
+    def _download_thread(self, urls: list[str], options: DownloadOptions) -> None:
+        reports: list[UrlReport] = []
         try:
-            os.makedirs(output_dir, exist_ok=True)
-        except OSError as exc:
-            self._safe_after(0, self._on_error, f"Cannot create folder: {exc}")
-            self._safe_after(0, self._reset_ui)
-            return
-
-        # Track ffmpeg subprocesses so we can terminate them on window close.
-        try:
+            # Track ffmpeg subprocesses so we can terminate them on window close.
             with _track_child_processes(self._child_procs, self._procs_lock):
-                success_count = 0
-                error_count = 0
-                last_title = "Unknown"
-
-                _last_hook_time = 0.0
-                _current_queue_idx = 0
-                _ansi_sub = _ANSI_RE.sub  # local ref avoids attribute lookup per call
-
-                def gui_hook(d: dict[str, Any]) -> None:
-                    nonlocal _last_hook_time
-                    if self._cancel_event.is_set():
-                        raise DownloadError("Cancelled by user")
-                    # Throttle UI updates to ~5/sec; always forward "finished" status
-                    now = time.monotonic()
-                    if d.get("status") != "finished" and (now - _last_hook_time) < 0.2:
-                        return
-                    _last_hook_time = now
-                    # Extract only needed fields — avoids holding a ref to the
-                    # large, mutable info_dict that yt-dlp may recycle.
-                    info: dict[str, Any] = d.get("info_dict") or {}
-
-                    # Determine stream type so the UI can distinguish the
-                    # separate video / audio downloads of a DASH format pair.
-                    stream_type = classify_stream_type(info)
-
-                    snap: dict[str, Any] = {
-                        "status": d.get("status"),
-                        "total_bytes": d.get("total_bytes"),
-                        "total_bytes_estimate": d.get("total_bytes_estimate"),
-                        "downloaded_bytes": d.get("downloaded_bytes", 0),
-                        "_speed_str": _ansi_sub("", str(d.get("_speed_str", ""))),
-                        "_eta_str": _ansi_sub("", str(d.get("_eta_str", ""))),
-                        "_percent_str": _ansi_sub("", str(d.get("_percent_str", ""))),
-                        "_queue_index": _current_queue_idx,
-                        "_stream_type": stream_type,
-                        "info_dict": {
-                            "playlist_index": info.get("playlist_index"),
-                            "playlist_autonumber": info.get("playlist_autonumber"),
-                            "n_entries": info.get("n_entries"),
-                            "playlist_count": info.get("playlist_count"),
-                        },
-                    }
-                    self._safe_after(0, self._update_progress, snap)
-
-                def pp_hook(d: dict[str, Any]) -> None:
-                    """Check cancel during post-processing (ffmpeg merge, audio extract, etc.)."""
-                    if self._cancel_event.is_set():
-                        raise DownloadError("Cancelled by user")
-                    status = d.get("status", "")
-                    if status == "started":
-                        self._safe_after(
-                            0,
-                            self._set_status,
-                            f"Post-processing: {d.get('postprocessor', 'ffmpeg')}\u2026",
-                            "loading",
-                        )
-
                 for i, url in enumerate(urls, 1):
-                    if self._cancel_event.is_set():
-                        break
-
-                    _current_queue_idx = i
+                    position = f" \u2014 URL {i} / {len(urls)}" if len(urls) > 1 else ""
                     self._safe_after(0, self._reset_progress_for_url)
-
-                    if self._queue_total > 1:
-                        self._safe_after(
-                            0,
-                            self._set_status,
-                            f"Fetching info \u2014 URL {i} / {len(urls)}\u2026",
-                            "loading",
-                        )
-                    else:
-                        self._safe_after(0, self._set_status, "Fetching info\u2026", "loading")
-
-                    try:
-                        opts = build_ydl_opts(
-                            output_dir=output_dir,
-                            progress_hooks=[gui_hook],
-                            postprocessor_hooks=[pp_hook],
-                            quiet=True,
-                            format_preset=format_key,
-                            subtitles=subtitles,
-                            sponsorblock=sponsorblock,
-                            playlist=playlist,
-                            prefer_direct_formats=prefer_direct_formats,
-                        )
-
-                        if playlist:
-                            # Playlist mode: use extract_flat for metadata.
-                            # Full extract_info resolves every entry (~2 s each),
-                            # blocking for minutes on large playlists and hanging
-                            # on infinite YouTube Mix/Radio lists (list=RD…).
-                            # extract_flat with playlistend=1 returns the playlist
-                            # title + thumbnail in ~1-2 s without resolving entries.
-                            flat_opts = playlist_metadata_opts(opts)
-                            with yt_dlp.YoutubeDL(flat_opts) as flat_ydl:  # type: ignore[arg-type]
-                                raw = flat_ydl.extract_info(url, download=False)
-                            if not raw:
-                                raise DownloadError("Could not extract playlist information")
-                            info: dict[str, Any] = dict(raw)
-                            title = str(info.get("title", "Unknown"))
-                            thumb_url = info.get("thumbnail", "")
-
-                            if self._cancel_event.is_set():
-                                raise DownloadError("Cancelled by user")
-
-                            self._maybe_show_thumbnail(thumb_url, title)
-
-                            if self._cancel_event.is_set():
-                                raise DownloadError("Cancelled by user")
-
-                            # Download: yt-dlp resolves entries lazily via
-                            # playlistend + lazy_playlist already in opts.
-                            with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                                ydl.download([url])
-
-                        else:
-                            # Single video: full extract_info is fast (one page).
-                            # Reuse the extracted info via process_info to avoid
-                            # a redundant second page fetch.
-                            with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                                raw = ydl.extract_info(url, download=False)
-                                if not raw:
-                                    raise DownloadError("Could not extract video information")
-                                info = dict(raw)
-                                title = str(info.get("title", "Unknown"))
-                                thumb_url = info.get("thumbnail", "")
-
-                                if self._cancel_event.is_set():
-                                    raise DownloadError("Cancelled by user")
-
-                                self._maybe_show_thumbnail(thumb_url, title)
-
-                                if not info.get("formats") and not info.get("url"):
-                                    raise DownloadError(f"No downloadable formats for: {title}")
-
-                                if self._cancel_event.is_set():
-                                    raise DownloadError("Cancelled by user")
-
-                                extract_and_download(ydl, url, info)
-
-                        success_count += 1
-                        last_title = title
-                        self._safe_after(0, self._add_history, title, output_dir, "success")
-
-                    except DownloadError as e:
-                        if "Cancelled" in str(e) or self._cancel_event.is_set():
-                            self._safe_after(0, self._on_error, "Cancelled by user")
-                            return
-                        error_count += 1
-                        err_msg = _friendly_error(_ANSI_RE.sub("", str(e)))[:300]
-                        self._safe_after(
-                            0, self._add_history, f"Failed: {err_msg}", output_dir, "error"
-                        )
-                    except Exception as e:
-                        if self._cancel_event.is_set():
-                            self._safe_after(0, self._on_error, "Cancelled by user")
-                            return
-                        error_count += 1
-                        err_msg = _friendly_error(_ANSI_RE.sub("", str(e)))[:300]
-                        self._safe_after(
-                            0, self._add_history, f"Failed: {err_msg}", output_dir, "error"
-                        )
-
-                # All URLs processed — report accurate outcome
-                if self._cancel_event.is_set() and success_count == 0:
-                    self._safe_after(0, self._on_error, "Cancelled by user")
-                elif self._cancel_event.is_set() and success_count > 0:
                     self._safe_after(
-                        0,
-                        self._on_partial,
-                        output_dir,
-                        last_title,
-                        f"{success_count} succeeded before cancellation",
+                        0, self._set_status, f"Fetching info{position}\u2026", "loading"
                     )
-                elif error_count == 0:
-                    self._safe_after(0, self._on_success, output_dir, last_title, success_count)
-                elif success_count > 0:
-                    self._safe_after(
-                        0,
-                        self._on_partial,
-                        output_dir,
-                        last_title,
-                        f"{success_count} succeeded, {error_count} failed",
-                    )
-                else:
-                    self._safe_after(0, self._on_error, f"All {error_count} download(s) failed")
+                    report = download_url(url, options, _WindowEvents(self, i), self._cancel_event)
+                    reports.append(report)
+                    self._safe_after(0, self._add_report, report, options.output_dir)
+                    if report.cancelled:
+                        break
+            self._safe_after(0, self._on_finished, reports)
         except Exception as exc:
-            err_detail = (
-                _friendly_error(_ANSI_RE.sub("", str(exc)))[:300] or "Unexpected error occurred"
-            )
-            self._safe_after(0, self._on_error, err_detail)
+            # download_url() never raises, so this is a bug. Show it: under
+            # pythonw there is no console to print a traceback to.
+            detail = friendly_error(strip_ansi(str(exc)))[:300] or type(exc).__name__
+            self._safe_after(0, self._on_error, detail)
         finally:
             # Re-enable the UI FIRST. Anything that runs before this is one
             # more way to leave the app permanently disabled, which is the bug
@@ -1433,6 +1228,17 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     # Result handlers
     # ------------------------------------------------------------------
+    def _add_report(self, report: UrlReport, path: str) -> None:
+        """Put what came of one URL into the history."""
+        if not report.items:
+            return
+        failed = any(item.status is ItemStatus.FAILED for item in report.items)
+        if len(report.items) == 1:
+            title = f"Failed: {report.items[0].reason}" if failed else report.title
+        else:
+            title = f"{report.title}: {summarise([report]).splitlines()[0]}"
+        self._add_history(title, path, "error" if failed else "success")
+
     def _add_history(self, title: str, path: str, status: str) -> None:
         self._history.append(
             {
@@ -1466,36 +1272,35 @@ class App(tk.Tk):
         self.cancel_btn.pack_forget()
         self._hide_speed_eta()
 
-    def _on_success(self, output_dir: str, title: str, count: int) -> None:
-        self.progress.configure(mode="determinate", value=100)
-        self._last_title = title
+    def _on_finished(self, reports: list[UrlReport]) -> None:
+        """Say how the run went: every URL is done, or Cancel ended it."""
+        items = [item for report in reports for item in report.items]
+        on_disk = [i for i in items if i.status in (ItemStatus.SAVED, ItemStatus.PRESENT)]
+        cancelled = any(report.cancelled for report in reports)
+        clean = not cancelled and all(item.status is not ItemStatus.FAILED for item in items)
+
         self._hide_thumbnail()
-        self.open_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
-        self.copy_title_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+        if on_disk:
+            self._last_title = on_disk[-1].title
+            self.open_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+            self.copy_title_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+        value = 0 if not on_disk else 100 if clean else 50
+        self.progress.configure(mode="determinate", value=value)
 
-        msg = f"Download complete \u2014 {title}"
-        if count > 1:
-            msg = f"All {count} downloads complete \u2014 last: {title}"
-        self._set_status(msg, "success")
-
-        self.url_text.delete("1.0", "end")
-        self.url_text.focus_set()
-
-    def _on_partial(self, output_dir: str, title: str, msg: str) -> None:
-        self.progress.configure(mode="determinate", value=50)  # partial: some succeeded
-        self._last_title = title
-        self._hide_thumbnail()
-        self.open_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
-        self.copy_title_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
-        self._set_status(msg, "error")
+        message = summarise(reports)
+        if cancelled:
+            self._set_status(message, "idle")
+        elif on_disk and clean:
+            self._set_status(message, "success")
+            self.url_text.delete("1.0", "end")
+            self.url_text.focus_set()
+        else:
+            self._set_status(message if on_disk else f"\u274c  {message}", "error")
 
     def _on_error(self, msg: str) -> None:
         self.progress.configure(mode="determinate", value=0)
         self._hide_thumbnail()
-        if "Cancelled" in msg:
-            self._set_status("Download cancelled.", "idle")
-        else:
-            self._set_status(f"\u274c  {msg[:200]}", "error")
+        self._set_status(f"\u274c  {msg[:200]}", "error")
 
 
 # ---------------------------------------------------------------------------
