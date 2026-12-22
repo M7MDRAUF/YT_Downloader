@@ -12,12 +12,15 @@ display there cannot pass for a successful run of no tests at all.
 """
 
 import contextlib
+import gc
 import os
 import pathlib
 import tkinter as tk
 from collections.abc import Callable, Iterator
 
 import pytest
+
+from tests.helpers import cookie_stores_locked, no_network
 
 
 def _why_tk_is_unusable() -> str | None:
@@ -46,10 +49,22 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 @pytest.fixture(autouse=True)
+def _no_earlier_windows() -> None:
+    """Free the windows of the tests before this one, here on the main thread.
+
+    The app only ever has one. Python frees the others whenever it next collects
+    garbage, on whatever thread that happens to be. On a worker it then takes a
+    second for each of their variables, as tkinter waits for a main loop that
+    has long ended, and until it is done nobody else can collect garbage, which
+    the engine does before it deletes what a cancel left.
+    """
+    gc.collect()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
-    """Never read or write the real settings, history, lock or cookie stores."""
+    """Never read or write the real settings, history or lock."""
     import config
-    import download
     import gui
     import launcher
     import updater
@@ -57,11 +72,21 @@ def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path)
     monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / ".yt_config.json"))
     monkeypatch.setattr(gui, "HISTORY_FILE", str(tmp_path / ".yt_history.json"))
     monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
-    monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
     monkeypatch.setattr(updater, "LOG_FILE", str(tmp_path / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(tmp_path / "update_state.json"))
+    monkeypatch.setattr(updater, "RELEASE_FILE", str(tmp_path / "app-release.json"))
+    monkeypatch.setattr(updater, "_fetch_latest_release", no_network)
+    monkeypatch.setattr(gui, "missing_tools", list)  # whatever this computer lacks
     # A failed start of the Windows app deletes the file this variable names.
     monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_browser_cookies() -> Iterator[None]:
+    """Fail a test that tried to open a real browser's cookies."""
+    with cookie_stores_locked() as opened:
+        yield
+    assert not opened, f"the test tried to open the cookies of {', '.join(opened)}"
 
 
 @pytest.fixture

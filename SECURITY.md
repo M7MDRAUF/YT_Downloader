@@ -15,22 +15,41 @@ seven days.
 
 This app touches a few things worth understanding before you run it.
 
-### It reads your browser cookie stores
+### It can use your browser's YouTube sign-in, if you let it
 
-To download age-restricted or region-limited videos, `get_cookies_browser()`
-(`download.py`) asks yt-dlp to load cookies from your installed browsers, in
-this order: Firefox, Chrome, Edge, Brave, Opera, Chromium, Vivaldi. The first
-one that opens successfully is used.
+YouTube shows some videos only to someone who is signed in, such as
+age-restricted ones. The app can use the sign-in from your browser for them.
+**This is off by default, and while it is off no browser's cookies are opened.**
 
-Cookies are passed to yt-dlp in-process. This app never writes them to disk,
-logs them, or transmits them anywhere except to YouTube as part of the download
-request. If you would rather not use cookies at all, close your browsers or run
-under a profile with no cookie database — the app degrades to unauthenticated
-downloads and prints a warning.
+It is switched on with **Use my browser's YouTube sign-in (cookies)** in the
+window, with `--use-cookies` on the command line, or by answering yes when the
+window asks after YouTube has refused a video. In the window it stays on until
+you untick it. Closing the browser does not switch it off: its cookies are in a
+file, which can be read either way.
 
-The browser probe is skipped entirely under test: `tests/conftest.py` stubs it
-out with an autouse fixture, so running the suite never opens your real cookie
-stores.
+**The account can be banned for this.** yt-dlp
+[warns](https://github.com/yt-dlp/yt-dlp/wiki/Extractors) that YouTube may ban an
+account used with it, temporarily or for good, and advises to do so only when
+necessary, to keep the number of downloads low, or to use a throwaway account.
+
+What happens when it is on, once for every batch of downloads
+(`read_sign_in()` in `download.py`):
+
+- Firefox, Chrome, Edge, Brave, Opera, Chromium and Vivaldi are tried in this
+  order until one is found that is signed in to YouTube.
+- To read a browser's cookies, yt-dlp copies its **whole cookie database** into
+  a temporary folder and deletes the copy straight afterwards. If the app is
+  killed in between, the copy stays behind in the system's temporary folder
+  (its name starts with `yt_dlp`).
+- Of what it read, the app keeps only the cookies of `youtube.com`, which are
+  the only ones yt-dlp's YouTube extractor uses. It keeps them in memory until
+  the batch is done, does not write them to disk or to a log, and sends them
+  only to YouTube. Anyone who had them could use YouTube as you.
+- If no sign-in can be read, the downloads go on without one, and the result
+  says so.
+
+The test suite never opens a real browser's cookies: a test that tries to fails
+(`tests/conftest.py`).
 
 ### It can execute JavaScript fetched at runtime
 

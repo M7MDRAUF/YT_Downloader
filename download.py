@@ -14,17 +14,19 @@ import sys
 import sysconfig
 import threading
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import yt_dlp
+from yt_dlp import cookies as browser_cookies
+from yt_dlp.cookies import YoutubeDLCookieJar
 
 # ---------------------------------------------------------------------------
 # Constants — single source of truth for ydl options
 # ---------------------------------------------------------------------------
 
-# Firefox first: Chrome triggers noisy DPAPI errors on Windows even when it
-# ultimately falls back.  Putting Firefox first avoids those spurious ERRORs.
+# Firefox first: on Windows, Chrome and the browsers made from it encrypt their
+# cookies in a way that no other program can undo.
 _BROWSERS: tuple[str, ...] = (
     "firefox",
     "chrome",
@@ -109,6 +111,29 @@ def _default_remote_components() -> list[str]:
     return components
 
 
+def _to_get(name: str, package: str, site: str) -> str:
+    """How to install a tool that is missing."""
+    winget = f'with "winget install {package}" or ' if sys.platform == "win32" else ""
+    return f"Install {name} {winget}from {site}, then start the app again."
+
+
+_GET_DENO = _to_get("Deno", "DenoLand.Deno", "https://deno.com")
+_GET_FFMPEG = _to_get("ffmpeg", "Gyan.FFmpeg", "https://ffmpeg.org")
+
+
+def missing_tools() -> list[str]:
+    """What downloads need and this computer lacks, for the user to read."""
+    missing = []
+    if not has_ffmpeg():
+        missing.append(f"ffmpeg is missing, which every download needs. {_GET_FFMPEG}")
+    if not _find_deno():
+        missing.append(
+            "Deno is missing, which yt-dlp needs to run YouTube's JavaScript: downloads may "
+            f"fail or be of low quality. {_GET_DENO}"
+        )
+    return missing
+
+
 def describe_ejs_status() -> str:
     """Return a single human-readable line describing the EJS solver setup.
 
@@ -122,10 +147,7 @@ def describe_ejs_status() -> str:
     if _find_deno():
         return f"EJS solver: {solver} | JS runtime: deno"
     # Bundled or not, the solver is JavaScript: without a runtime it cannot run.
-    return (
-        f"EJS solver: {solver} | JS runtime: none — YouTube downloads may fail. "
-        "Install Deno from https://deno.com, then start the app again."
-    )
+    return f"EJS solver: {solver} | JS runtime: none — YouTube downloads may fail. {_GET_DENO}"
 
 
 # ---------------------------------------------------------------------------
@@ -159,50 +181,122 @@ def is_mix_url(url: str) -> bool:
     return lists[0].startswith("RD")
 
 
-def get_cookies_browser() -> str | None:
-    """Return the first browser whose cookie store is accessible, or None.
+# ---------------------------------------------------------------------------
+# The browser's YouTube sign-in
+# ---------------------------------------------------------------------------
 
-    Only positive results are cached — if no browser is found, the next call
-    will probe again (the browser may have been temporarily locked or updating).
+# What the option is called, in the window and on the command line.
+SIGN_IN_OPTION = "Use my browser's YouTube sign-in"
+
+_NO_SIGN_IN = (
+    "No browser on this computer gave a YouTube sign-in, so the download went on without one. "
+    "Sign in to YouTube in Firefox, then retry."
+)
+_NO_RUNTIME = f"Downloads with a sign-in need Deno, which is missing. {_GET_DENO}"
+
+
+class SignIn(NamedTuple):
+    """The YouTube sign-in of a browser, for one batch of downloads."""
+
+    cookies: YoutubeDLCookieJar | None
+    warning: str = ""  # for the user, when it will not work
+
+
+def read_sign_in() -> SignIn:
+    """Read the sign-in of the first browser that is signed in to YouTube.
+
+    Never raises: without a sign-in most videos can still be downloaded. It
+    can take seconds, so call it once per batch and not from the main thread.
+    Nothing is kept for the next batch, by which time the user may have signed
+    in, or out.
     """
-    global _cookies_browser_cache, _cookies_browser_checked
-    if _cookies_browser_checked:
-        return _cookies_browser_cache
-    for browser in _BROWSERS:
-        try:
-            with yt_dlp.YoutubeDL(
-                {"cookiesfrombrowser": (browser,), "quiet": True, "no_warnings": True}
-            ) as ydl:
-                _ = ydl.cookiejar  # triggers cookie load
-            _cookies_browser_cache = browser
-            _cookies_browser_checked = True
-            return browser
-        except Exception:  # noqa: S112 — intentional: probe browsers in order
-            continue
-    # Don't cache negative results — allow retry on next download
-    return None
+    cookies = next(filter(None, map(_youtube_cookies, _BROWSERS)), None)
+    if cookies is None:
+        return SignIn(None, _NO_SIGN_IN)
+    # With an account, yt-dlp asks YouTube only for formats whose addresses
+    # take JavaScript to work out.
+    return SignIn(cookies, "" if _find_deno() else _NO_RUNTIME)
 
 
-_cookies_browser_cache: str | None = None
-_cookies_browser_checked: bool = False
+def _youtube_cookies(browser: str) -> YoutubeDLCookieJar | None:
+    """The youtube.com cookies in *browser*, if it is signed in there.
+
+    No others leave this function. Those are all that yt-dlp's YouTube
+    extractor reads (``_youtube_cookies`` in its _base.py), and a browser holds
+    the sign-ins to everything else too.
+    """
+    try:
+        # Not through YoutubeDL, which prints an error for every browser that
+        # is not installed. By default this says nothing.
+        everything = browser_cookies.extract_cookies_from_browser(browser)
+    except Exception:  # not installed, locked, encrypted, unknown to this yt-dlp
+        return None
+    jar = YoutubeDLCookieJar()
+    for cookie in everything:
+        if f".{cookie.domain}".endswith(".youtube.com"):
+            jar.set_cookie(cookie)
+    return jar if _is_signed_in(jar) else None
+
+
+def _is_signed_in(jar: YoutubeDLCookieJar) -> bool:
+    """What yt-dlp asks too (``_has_auth_cookies``). Everyone who has ever
+    opened YouTube has some cookies of it."""
+    names = {cookie.name for cookie in jar.get_cookies_for_url("https://www.youtube.com")}
+    return "LOGIN_INFO" in names and not names.isdisjoint(
+        {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"}
+    )
 
 
 # ---------------------------------------------------------------------------
 # Format presets — maps user-friendly names to yt-dlp format strings
 # ---------------------------------------------------------------------------
+
+# The first picture and the first sound in the order of _format_sort(), or one
+# format with both. The star: the top resolution may only exist with sound.
+_FIRST = "bv*+ba/b"
+# By codec as well: YouTube's segmented VP9 is called mp4 too, and few players
+# that need an MP4 can show it. The question mark lets an unknown codec pass.
+_MP4 = "[ext=mp4][vcodec!^=?vp]"
+
 FORMAT_PRESETS: dict[str, str] = {
-    "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-    "1080p": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-    "720p": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-    "480p": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
-    "audio": "bestaudio[ext=m4a]/bestaudio",
+    "best": _FIRST,
+    "mp4": f"bv*{_MP4}+ba[ext=m4a]/b{_MP4}/{_FIRST}",
+    "1080p": _FIRST,
+    "720p": _FIRST,
+    "480p": _FIRST,
+    "audio": "ba/b",
 }
+
+_RESOLUTIONS = {"1080p": 1080, "720p": 720, "480p": 480}
+
+
+def _format_sort(format_preset: str, prefer_direct: bool) -> list[str]:
+    """What makes one format better than another, most important first.
+
+    yt-dlp adds its own criteria after these, among them HDR and the codec. A
+    resolution is the shorter side of the picture, or an upright 1080x1920 would
+    not count as 1080p. When there is nothing at or below the one asked for, the
+    next above it is taken.
+    """
+    limit = _RESOLUTIONS.get(format_preset)
+    return [
+        f"res:{limit}" if limit else "res",
+        "fps",
+        "+hasaud",  # sound that comes with the picture is of lower quality
+        "lang",  # the original before a dubbed one, and before any codec
+        *(["proto"] if prefer_direct else []),
+        "quality",
+        "proto",  # a plain download can be resumed, a segmented one cannot
+        "ext",  # MP4 and M4A, which make an MP4 together
+    ]
+
 
 # Display names for the presets above.  Kept here rather than in gui.py so the
 # keys have a single source of truth — see test_labels_and_presets_agree.
 # Insertion order drives the order of the GUI's quality dropdown.
 FORMAT_LABELS: dict[str, str] = {
     "best": "Best Quality",
+    "mp4": "Best MP4",
     "1080p": "1080p",
     "720p": "720p",
     "480p": "480p",
@@ -273,6 +367,16 @@ def classify_stream_type(info: Mapping[str, Any]) -> str:
     return "media"
 
 
+def resolve_folder(text: str) -> str:
+    """The folder that *text* means, which may be typed with ``~`` or a variable
+    such as ``%USERPROFILE%``, or pasted in quotes from "Copy as path".
+
+    Call it once and use the result everywhere: yt-dlp expands these too, so
+    the folder that was made and the one it saved to could differ.
+    """
+    return os.path.expandvars(os.path.expanduser(text.strip().strip('"')))
+
+
 # The ID, because two videos can have one title, and the resolution, because one
 # video can be wanted in two. engine.py sets quality_tag; it is empty for audio.
 # 200 bytes leave a title of 100 Arabic letters whole, and the name with
@@ -315,7 +419,8 @@ def build_ydl_opts(
 
     opts: dict[str, Any] = {
         "format": fmt,
-        "outtmpl": os.path.join(output_dir, _FILE_NAME),
+        # A percent sign in the name of the folder is only that.
+        "outtmpl": os.path.join(output_dir.replace("%", "%%"), _FILE_NAME),
         "noplaylist": not playlist,
         # A missing video must not end the rest of a playlist. engine.py picks
         # the errors up: nothing else would mention them.
@@ -375,13 +480,10 @@ def build_ydl_opts(
     # ignored by yt-dlp with a warning, so this is safe across versions.
     if remote_components:
         opts["remote_components"] = remote_components
-    if prefer_direct_formats:
-        # Prefer direct HTTP(S) delivery when yt-dlp sees equally suitable
-        # formats. This preserves the user's quality choice while nudging
-        # selection away from slower segmented transports when possible.
-        opts["format_sort"] = ["proto"]
+    opts["format_sort"] = _format_sort(format_preset, prefer_direct_formats)
     if not is_audio:
-        opts["merge_output_format"] = "mp4"
+        # MKV for what does not belong in an MP4, such as VP9.
+        opts["merge_output_format"] = "mp4/mkv"
         # Move the MOOV atom (seek index) to the start of the MP4 file.
         # Without this, DASH fragment downloads place it at the end,
         # making seeking impossible in long videos — the player restarts
@@ -432,9 +534,8 @@ def build_ydl_opts(
         # progress bar, and a non-ASCII title in that output crashes the worker
         # thread outright when stdout is redirected to a file.
         opts["noprogress"] = True
-    browser = get_cookies_browser()
-    if browser:
-        opts["cookiesfrombrowser"] = (browser,)
+    # No "cookiesfrombrowser", which hands yt-dlp every cookie the browser has:
+    # see read_sign_in().
     return opts
 
 
@@ -506,6 +607,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="prefer_direct_formats",
         action="store_true",
         help="Prefer direct HTTP formats over segmented transports",
+    )
+    parser.add_argument(
+        "--use-cookies",
+        action="store_true",
+        help="Use your browser's YouTube sign-in, for videos that need one. yt-dlp warns "
+        "that YouTube can ban an account for this, above all after many downloads",
     )
     return parser
 
@@ -589,16 +696,13 @@ def _run(args: argparse.Namespace) -> int:
         print(
             "Error: ffmpeg was not found on PATH.\n"
             "It is required to merge video+audio, extract MP3, and strip sponsor\n"
-            "segments. Install it from https://ffmpeg.org/download.html and retry."
+            f"segments. {_GET_FFMPEG}"
         )
         return 1
 
-    output_dir = args.output_dir or _prompt(
-        "Save folder [press Enter for 'downloads']: ", "downloads"
+    output_dir = resolve_folder(
+        args.output_dir or _prompt("Save folder [press Enter for 'downloads']: ", "downloads")
     )
-
-    if not get_cookies_browser():
-        print("Warning: No browser cookies found. Download may be blocked by YouTube.")
 
     # Not at the top of the file: engine imports the options from here.
     from engine import DownloadOptions, ItemStatus, download_url, summarise
@@ -610,6 +714,7 @@ def _run(args: argparse.Namespace) -> int:
         sponsorblock=args.sponsorblock,
         playlist=args.playlist,
         prefer_direct_formats=args.prefer_direct_formats,
+        use_cookies=args.use_cookies,
     )
     print(f"\nFetching info for: {url}")
     print(f"Saving to: {os.path.abspath(output_dir)}")

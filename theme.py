@@ -8,20 +8,25 @@ finish before anything does.
 import contextlib
 import os
 import sys
+from collections.abc import Callable
 from typing import Any
 
 BG = "#0d1117"
 BG_CARD = "#161b22"
 BG_INPUT = "#21262d"
 ACCENT = "#e94560"
+# White text on ACCENT is hard to read (3.8:1). These two have the 4.5:1 that
+# WCAG asks for.
+ACCENT_BUTTON = "#d42f4b"
 ACCENT_DARK = "#c73652"
-ACCENT_GLOW = "#ff6b84"
 TXT_PRIMARY = "#f0f6fc"
 TXT_MUTED = "#8b949e"
 TXT_SUCCESS = "#3fb950"
 TXT_ERROR = "#f85149"
 TXT_WARN = "#d29922"
+TXT_LINK = "#58a6ff"
 BORDER = "#30363d"
+BORDER_FIELD = "#6e7681"  # around what can be used: 3:1 against both sides
 
 
 def _ui_font() -> str:
@@ -41,10 +46,22 @@ FONT_INPUT = (_FONT, 12)
 FONT_BTN = (_FONT, 12, "bold")
 FONT_SMALL = (_FONT, 10)
 FONT_HIST = (_FONT, 10)
+FONT_LINK = (_FONT, 10, "underline")
 
 # Beside the modules in both the repository and the Windows build; a plain
 # `pip install .` does not ship it, and the windows simply keep Tk's default.
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+
+
+def scaler(window: Any) -> Callable[[float], int]:
+    """What turns a number of pixels into as many as look the same on the screen
+    of *window*.
+
+    Tk does this itself for fonts, whose sizes are in points, and for nothing
+    else: at 200% the texts would be twice as large and the gaps the same.
+    """
+    factor = max(1.0, window.winfo_fpixels("1i") / 96)
+    return lambda pixels: round(pixels * factor)
 
 
 def apply_icon(window: Any) -> None:

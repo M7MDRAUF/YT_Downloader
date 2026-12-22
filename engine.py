@@ -20,11 +20,12 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, NamedTuple, Protocol
 
 import yt_dlp
+from yt_dlp.cookies import YoutubeDLCookieJar
 from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.fragment import FragmentFD
 from yt_dlp.networking.exceptions import HTTPError
@@ -42,7 +43,16 @@ from yt_dlp.utils import (
     prepend_extension,
 )
 
-from download import MIX_LIMIT, MP3_SOURCE, SUBTITLE_LANGUAGES, build_ydl_opts, is_mix_url
+from download import (
+    MIX_LIMIT,
+    MP3_SOURCE,
+    SIGN_IN_OPTION,
+    SUBTITLE_LANGUAGES,
+    SignIn,
+    build_ydl_opts,
+    is_mix_url,
+    read_sign_in,
+)
 
 
 class ItemStatus(StrEnum):
@@ -60,6 +70,7 @@ class ItemResult:
     path: str = ""  # the finished file, for SAVED and PRESENT
     reason: str = ""  # for people to read, for FAILED and UNAVAILABLE
     warnings: tuple[str, ...] = ()
+    wants_sign_in: bool = False  # it failed because YouTube asks who is watching
 
 
 @dataclass(frozen=True)
@@ -79,6 +90,7 @@ class DownloadOptions:
     sponsorblock: bool = False
     playlist: bool = False
     prefer_direct_formats: bool = False
+    use_cookies: bool = False
 
 
 class Events(Protocol):
@@ -119,14 +131,23 @@ _UNAVAILABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# yt-dlp adds its login advice to whatever YouTube says about signing in. It
+# does so for a private video too, where being signed in is rarely enough.
+_SIGN_IN_RE = re.compile(
+    r"sign in to confirm|not a bot|confirm your age|age-restricted|--cookies-from-browser",
+    re.IGNORECASE,
+)
+# That advice is about options which only yt-dlp's own command has.
+_LOGIN_ADVICE_RE = re.compile(r"\s*Use --(?:cookies|username)\b.*", re.DOTALL)
+_MEMBERS_RE = re.compile(
+    r"private video|video is private|members[- ]only|channel's members", re.IGNORECASE
+)
+_TURN_ON = f'turn on "{SIGN_IN_OPTION}" (--use-cookies), then retry.'
+
+
 # (hint, pattern) pairs checked in order; specific causes before the generic
 # "yt-dlp is broken" class, since that class also matches report boilerplate.
 _FRIENDLY_ERRORS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "YouTube wants you to sign in to confirm you're not a bot. "
-        "Sign in to YouTube in Firefox or Chrome, then retry.",
-        re.compile(r"sign in to confirm|not a bot", re.IGNORECASE),
-    ),
     ("YouTube is rate-limiting requests. Wait a few minutes, then retry.", _RATE_LIMITED_RE),
     (
         "This video isn't accessible (private, unavailable, or members-only).",
@@ -149,17 +170,38 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
-def friendly_error(msg: str) -> str:
+def _wants_sign_in(msg: str) -> bool:
+    return bool(_SIGN_IN_RE.search(msg)) and not _UNAVAILABLE_RE.search(msg)
+
+
+def _hint(msg: str, use_cookies: bool) -> str | None:
+    if _wants_sign_in(msg):
+        return "YouTube wants you to sign in for this video. " + (
+            "Check in your browser that you are signed in and that it plays there, then retry."
+            if use_cookies
+            else f"To do that, {_TURN_ON}"
+        )
+    if _MEMBERS_RE.search(msg) and not use_cookies:
+        return (
+            "This video isn't accessible (private or members-only). "
+            f"If your YouTube account can open it, {_TURN_ON}"
+        )
+    return next((hint for hint, pattern in _FRIENDLY_ERRORS if pattern.search(msg)), None)
+
+
+def friendly_error(msg: str, use_cookies: bool = False) -> str:
     """Prefix known yt-dlp failure classes with an actionable hint.
 
     Unknown messages are returned unchanged. For known classes the result is
-    ``"<hint> (Reason: <raw reason>)"`` with yt-dlp's bug-report boilerplate
-    and leading ``ERROR:`` removed from the reason.
+    ``"<hint> (Reason: <raw reason>)"`` with yt-dlp's bug-report boilerplate,
+    its login advice and leading ``ERROR:`` removed from the reason.
     """
-    hint = next((h for h, pattern in _FRIENDLY_ERRORS if pattern.search(msg)), None)
+    hint = _hint(msg, use_cookies)
     if hint is None:
         return msg
-    reason = _ERROR_PREFIX_RE.sub("", _REPORT_BOILERPLATE_RE.sub("", msg)).strip()
+    for noise in (_REPORT_BOILERPLATE_RE, _LOGIN_ADVICE_RE, _ERROR_PREFIX_RE):
+        msg = noise.sub("", msg)
+    reason = msg.strip()
     if len(reason) > _MAX_REASON_LEN:
         reason = reason[: _MAX_REASON_LEN - 3].rstrip() + "..."
     return f"{hint} (Reason: {reason})" if reason else hint
@@ -201,7 +243,8 @@ def summarise(reports: Sequence[UrlReport]) -> str:
         reasons = {item.reason for item in items if item.status is ItemStatus.FAILED}
         if len(reasons) == 1:
             lines += reasons
-    lines += [report.notice for report in reports if report.notice]
+    # Once: two links can have the same thing to say.
+    lines += dict.fromkeys(line for report in reports for line in report.notice.splitlines())
     warnings = Counter(warning for item in items for warning in item.warnings)
     for warning, videos in warnings.most_common(_MAX_WARNINGS):
         lines.append(f"{warning} ({videos} videos)" if videos > 1 else warning)
@@ -388,8 +431,16 @@ class EngineYDL(yt_dlp.YoutubeDL):
     """
 
     def __init__(
-        self, url: str, options: DownloadOptions, events: Events, cancel: threading.Event
+        self,
+        url: str,
+        options: DownloadOptions,
+        events: Events,
+        cancel: threading.Event,
+        cookies: YoutubeDLCookieJar | None = None,
     ) -> None:
+        if cookies is not None:
+            # A cached property: this takes the place of reading them.
+            self.cookiejar = cookies
         # First, because yt-dlp's own __init__ can already report something.
         self.items: list[ItemResult] = []
         self._options = options
@@ -465,7 +516,10 @@ class EngineYDL(yt_dlp.YoutubeDL):
                 ItemStatus.UNAVAILABLE if gone else ItemStatus.FAILED,
                 self._target.title,
                 self._target.url,
-                reason=friendly_error(problem.message)[:_MAX_MESSAGE_LEN],
+                reason=friendly_error(problem.message, self._options.use_cookies)[
+                    :_MAX_MESSAGE_LEN
+                ],
+                wants_sign_in=_wants_sign_in(problem.message),
             )
         )
         self._problems.clear()
@@ -804,13 +858,37 @@ def _forget_missing_ffmpeg() -> None:
 
 
 def download_url(
-    url: str, options: DownloadOptions, events: Events, cancel: threading.Event
+    url: str,
+    options: DownloadOptions,
+    events: Events,
+    cancel: threading.Event,
+    sign_in: SignIn | None = None,
 ) -> UrlReport:
     """Download everything behind *url* that *options* ask for. Never raises.
 
     Setting *cancel* ends it at the next request, block of data or step. What
     was finished until then is in the report.
+
+    *sign_in* is for a caller with several links, who reads it once for all of
+    them. Without the option it is not used, and no browser is looked at.
     """
+    if not options.use_cookies:
+        return _download(url, options, events, cancel, None)
+    if sign_in is None:
+        sign_in = read_sign_in()
+    report = _download(url, options, events, cancel, sign_in.cookies)
+    if not sign_in.warning or report.cancelled:
+        return report
+    return replace(report, notice=f"{report.notice}\n{sign_in.warning}".strip())
+
+
+def _download(
+    url: str,
+    options: DownloadOptions,
+    events: Events,
+    cancel: threading.Event,
+    cookies: YoutubeDLCookieJar | None,
+) -> UrlReport:
     if cancel.is_set():
         return UrlReport(url, url, (), cancelled=True)
     try:
@@ -821,7 +899,7 @@ def download_url(
     ydl: EngineYDL | None = None
     cancelled = False
     try:
-        with EngineYDL(url, options, events, cancel) as ydl:
+        with EngineYDL(url, options, events, cancel, cookies) as ydl:
             ydl.extract_info(url)
     except (DownloadCancelled, KeyboardInterrupt):
         cancelled = True

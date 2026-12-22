@@ -4,20 +4,18 @@ Two jobs, both about making the suite hermetic:
 
 1. Install a minimal ``tkinter`` stub *once*, before any test module imports
    ``gui``, so the GUI module is importable without a display.
-2. Neutralise browser-cookie probing.  ``build_ydl_opts()`` calls
-   ``get_cookies_browser()``, which opens the real Firefox/Chrome cookie
-   stores of whoever runs pytest.  Without this the suite reads a developer's
-   personal data, and — because a dev machine finds cookies while CI does not
-   — dev and CI exercise different branches and build different option dicts.
+2. Fail every test that opens the browser cookie stores of whoever runs
+   pytest. They are private, and what is in them differs from machine to
+   machine.
 """
 
 import sys
 import types
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 
+from tests.helpers import FakeBrowsers, cookie_stores_locked, no_network
 from tests.media import Tube, local_tube
 
 
@@ -86,37 +84,44 @@ def _install_tkinter_stub() -> None:
 
 _install_tkinter_stub()
 
-# Captured before any fixture patches it, so tests that genuinely target the
-# cookie-probe logic can opt back into the real implementation.
-import download  # noqa: E402 — must follow the tkinter stub install
 
-_REAL_GET_COOKIES_BROWSER = download.get_cookies_browser
+@pytest.fixture(autouse=True, scope="session")
+def cookie_stores() -> Iterator[list[str]]:
+    """For the whole session, so that it covers fixtures of any scope."""
+    with cookie_stores_locked() as opened:
+        yield opened
 
 
 @pytest.fixture(autouse=True)
-def _no_browser_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stop every test from touching the developer's real browser cookie DBs.
+def _no_browser_cookies(cookie_stores: list[str]) -> Iterator[None]:
+    """Fail a test that tried to open a real browser's cookies."""
+    yield
+    opened = list(cookie_stores)
+    cookie_stores.clear()
+    assert not opened, f"the test tried to open the cookies of {', '.join(opened)}"
 
-    Autouse and unconditional: ``build_ydl_opts()`` reaches
-    ``get_cookies_browser()`` on every call, so opting in per-test would leave
-    the default path reading private data.  Tests that care about the
-    cookies-found branch patch it explicitly instead.
-    """
-    import download
 
-    monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
+@pytest.fixture
+def browsers(monkeypatch: pytest.MonkeyPatch) -> FakeBrowsers:
+    """The user's browsers: none are installed until the test adds one."""
+    fake = FakeBrowsers()
+    monkeypatch.setattr("yt_dlp.cookies.extract_cookies_from_browser", fake)
+    return fake
 
 
 @pytest.fixture(autouse=True)
 def _no_real_update_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Keep the updater's log and state out of the real data directory and venv."""
+    """Keep the updater's log and state out of the real data directory and venv,
+    and do not ask GitHub about new versions."""
     import updater
 
     scratch = tmp_path_factory.mktemp("update-files")
     monkeypatch.setattr(updater, "LOG_FILE", str(scratch / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(scratch / "update_state.json"))
+    monkeypatch.setattr(updater, "RELEASE_FILE", str(scratch / "app-release.json"))
+    monkeypatch.setattr(updater, "_fetch_latest_release", no_network)
 
 
 @pytest.fixture(autouse=True)
@@ -125,19 +130,6 @@ def _not_the_windows_app(monkeypatch: pytest.MonkeyPatch) -> None:
     import launcher
 
     monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
-
-
-@pytest.fixture
-def real_cookie_probe(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Restore the genuine ``get_cookies_browser`` for tests that target it.
-
-    The autouse fixture above stubs it out for everyone; these tests supply
-    their own fake ``YoutubeDL`` so no real cookie store is ever opened.
-    """
-    import download
-
-    monkeypatch.setattr(download, "get_cookies_browser", _REAL_GET_COOKIES_BROWSER)
-    return _REAL_GET_COOKIES_BROWSER
 
 
 @pytest.fixture

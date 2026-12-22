@@ -160,8 +160,8 @@ def _self_test_script(app_dir: str) -> str:
 
     Importing yt-dlp is not enough: an option the app passes can stop being
     accepted while yt-dlp itself still imports. So it also builds the app's
-    real options and the YouTube extractor with them. Offline: no browser
-    cookie probing, no network request.
+    real options and the YouTube extractor with them. Offline, and no browser's
+    cookies are read: the options never do that.
 
     Nor is building them: player_js_variant=['main'] was accepted, and then
     every download failed with KeyError('main') while yt-dlp worked out the
@@ -181,7 +181,6 @@ def _self_test_script(app_dir: str) -> str:
         "with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}):\n"
         "    pass\n"
         "import download\n"
-        "download.get_cookies_browser = lambda: None  # no browser probing\n"
         "opts = download.build_ydl_opts(quiet=True)\n"
         "from yt_dlp.extractor import gen_extractor_classes\n"
         "known = {ie.ie_key().lower() for ie in gen_extractor_classes()}\n"
@@ -1272,7 +1271,7 @@ def _fetch_latest_release() -> Any:
 def newer_app_release(
     record_path: str = _DEFAULT_PATH,
     *,
-    fetch: Callable[[], Any] = _fetch_latest_release,
+    fetch: Callable[[], Any] | None = None,  # default: _fetch_latest_release
     now: Callable[[], float] = time.time,
 ) -> tuple[str, str] | None:
     """(version, page address) of a release newer than this one, else None.
@@ -1289,7 +1288,7 @@ def newer_app_release(
             record.data["checked"] = now()
             if not record.save():
                 return None
-            release = fetch()
+            release = (fetch or _fetch_latest_release)()
             record.data["version"] = str(release["tag_name"]).removeprefix("v")
             record.data["url"] = str(release["html_url"])
             record.save()

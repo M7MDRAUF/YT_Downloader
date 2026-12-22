@@ -5,15 +5,23 @@
 # _default_remote_components) to lock in behaviour.
 
 import io
+import os
+import sys
 import threading
 from typing import Any
 
 import pytest
 import yt_dlp
+from yt_dlp import cookies as browser_cookies
+from yt_dlp.utils import DownloadError
 
 import download
 import engine
 from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport
+from tests.helpers import SIGNED_IN, FakeBrowsers
+
+# Before any fixture puts something else in its place.
+REAL_EXTRACT = browser_cookies.extract_cookies_from_browser
 
 
 class TestIsValidUrl:
@@ -117,16 +125,241 @@ class TestIsMixUrl:
 
 
 class TestFormatPresets:
-    """FORMAT_PRESETS has expected keys and non-empty values."""
+    """What the presets are called. What they choose is in TestWhatIsChosen."""
 
     def test_has_expected_keys(self) -> None:
-        expected = {"best", "1080p", "720p", "480p", "audio"}
+        expected = {"best", "mp4", "1080p", "720p", "480p", "audio"}
         assert set(download.FORMAT_PRESETS.keys()) == expected
 
     def test_values_are_strings(self) -> None:
         for v in download.FORMAT_PRESETS.values():
             assert isinstance(v, str)
             assert len(v) > 0
+
+
+def _picture(
+    name: str, codec: str, size: str, *, segmented: bool = False, **fields: Any
+) -> dict[str, Any]:
+    """One of YouTube's pictures without sound, as yt-dlp describes it."""
+    width, height = (int(side) for side in size.split("x"))
+    return {
+        "format_id": name,
+        "url": f"https://media.example/{name}",
+        # YouTube's segmented formats are all called mp4, whatever is in them.
+        "ext": "mp4" if segmented or not codec.startswith("vp9") else "webm",
+        "protocol": "m3u8_native" if segmented else "https",
+        "width": width,
+        "height": height,
+        "fps": 60,
+        "vcodec": codec,
+        "acodec": "none",
+        "dynamic_range": "SDR",
+        "quality": {2160: 11, 1080: 9, 720: 8, 480: 7, 360: 6}[min(width, height)],
+        "source_preference": -1,
+        **({} if segmented else {"language_preference": -1}),
+        **fields,
+    }
+
+
+def _sound(name: str, codec: str = "mp4a.40.2", **fields: Any) -> dict[str, Any]:
+    return {
+        "format_id": name,
+        "url": f"https://media.example/{name}",
+        "ext": "webm" if codec == "opus" else "m4a",
+        "protocol": "https",
+        "vcodec": "none",
+        "acodec": codec,
+        "audio_channels": 2,
+        "quality": 3,
+        "source_preference": -1,
+        "language_preference": -1,
+        "tbr": 133 if codec == "opus" else 129,
+        **fields,
+    }
+
+
+# Shortened from what YouTube offered in December 2026, sorted as it sorts them.
+_SOUNDS = [
+    _sound("139", tbr=49, quality=2),
+    _sound("140-drc", quality=2.5),
+    _sound("140"),
+    _sound("251", "opus"),
+]
+_UP_TO_1080 = [
+    _picture("134", "avc1.4D401E", "640x360"),
+    _picture("243", "vp9", "640x360"),
+    _picture("135", "avc1.4D401F", "854x480"),
+    _picture("606", "vp09.00.30.08", "854x480", segmented=True),
+    _picture("244", "vp9", "854x480"),
+    _picture("298", "avc1.4D4020", "1280x720"),
+    _picture("612", "vp09.00.40.08", "1280x720", segmented=True),
+    _picture("302", "vp9", "1280x720"),
+    _picture("312", "avc1.64002A", "1920x1080", segmented=True),
+    _picture("299", "avc1.64002A", "1920x1080"),
+    _picture("617", "vp09.00.41.08", "1920x1080", segmented=True),
+    _picture("303", "vp9", "1920x1080"),
+    _picture("616", "vp09.00.40.08", "1920x1080", segmented=True, source_preference=99),
+]
+_VP9_4K = [
+    _picture("628", "vp09.00.51.08", "3840x2160", segmented=True),
+    _picture("315", "vp9", "3840x2160"),
+]
+_HDR: dict[str, Any] = {"dynamic_range": "HDR10"}
+
+
+class TestWhatIsChosen:
+    """yt-dlp's own selection, with the app's options, on YouTube's formats."""
+
+    @staticmethod
+    def _choose(formats: list[dict[str, Any]], **options: Any) -> tuple[str, str]:
+        """(the formats that would be downloaded, the ending of the file)"""
+        video = {
+            "id": "dQw4w9WgXcQ",
+            "title": "Intro",
+            "extractor": "youtube",
+            "extractor_key": "Youtube",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "formats": [dict(fmt) for fmt in formats],  # yt-dlp edits them
+            # From the YouTube extractor; yt-dlp puts it after the app's order.
+            "_format_sort_fields": (
+                *("quality", "res", "fps", "hdr:12", "source"),
+                *("vcodec", "channels", "acodec", "lang", "proto"),
+            ),
+        }
+        opts = download.build_ydl_opts(quiet=True, **options)
+        with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+            chosen: Any = ydl.process_ie_result(video, download=False)  # type: ignore[arg-type]
+        return chosen["format_id"], chosen["ext"]
+
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize(
+        ("preset", "chosen"),
+        [
+            ("best", ("315+140", "mkv")),
+            ("mp4", ("299+140", "mp4")),
+            ("1080p", ("299+140", "mp4")),
+            ("720p", ("298+140", "mp4")),
+            ("480p", ("135+140", "mp4")),
+            ("audio", ("140", "m4a")),
+        ],
+    )
+    def test_4k_in_vp9_alone(self, preset: str, chosen: tuple[str, str], direct: bool) -> None:
+        # "Best" used to stop at 1080p, because YouTube has no higher H.264.
+        formats = [*_SOUNDS, *_UP_TO_1080, *_VP9_4K]
+        assert self._choose(formats, format_preset=preset, prefer_direct_formats=direct) == chosen
+
+    @pytest.mark.parametrize("preset", ["best", "mp4"])
+    def test_4k_in_av1_is_an_mp4(self, preset: str) -> None:
+        av1 = _picture("401", "av01.0.13M.08", "3840x2160")
+        formats = [*_SOUNDS, *_UP_TO_1080, *_VP9_4K, av1]
+        assert self._choose(formats, format_preset=preset) == ("401+140", "mp4")
+
+    @pytest.mark.parametrize(
+        ("preset", "chosen"), [("1080p", "299+140"), ("720p", "298+140"), ("480p", "135+140")]
+    )
+    def test_an_upright_video_is_measured_by_its_shorter_side(
+        self, preset: str, chosen: str
+    ) -> None:
+        # By its height, a Short of 1080x1920 was over every limit, and 480p
+        # brought the 480x854 one, but 720p that one as well.
+        upright = [{**fmt, "width": fmt["height"], "height": fmt["width"]} for fmt in _UP_TO_1080]
+        assert self._choose([*_SOUNDS, *upright], format_preset=preset) == (chosen, "mp4")
+
+    def test_a_resolution_that_only_comes_with_sound(self) -> None:
+        # The segmented 1080p of some videos; the separate ones end at 720p.
+        whole = _picture("96", "avc1.640028", "1920x1080", segmented=True, acodec="mp4a.40.2")
+        formats = [*_SOUNDS, *_UP_TO_1080[:8], whole]
+        for direct in (False, True):
+            chosen = self._choose(formats, format_preset="best", prefer_direct_formats=direct)
+            assert chosen == ("96", "mp4")
+        assert self._choose(formats, format_preset="720p") == ("298+140", "mp4")
+
+    def test_but_not_when_the_picture_is_there_without(self) -> None:
+        # Its language is known, which must not count for more than its sound.
+        whole = _picture(
+            *("96", "avc1.640028", "1920x1080"),
+            segmented=True,
+            acodec="mp4a.40.2",
+            language_preference=10,
+        )
+        assert self._choose([*_SOUNDS, *_UP_TO_1080, whole]) == ("299+140", "mp4")
+
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize("preset", ["best", "720p", "audio"])
+    def test_the_original_language_comes_first(self, preset: str, direct: bool) -> None:
+        dubbed = [
+            _sound("140-0", language="ar", audio_channels=6),
+            _sound("140-1", language="es", tbr=200),
+            # Whatever is wrong with the original: it is what was asked for.
+            _sound(
+                *("251-2", "opus"),
+                language="en",
+                language_preference=10,
+                protocol="m3u8_native",
+                quality=2,
+            ),
+        ]
+        chosen, _ext = self._choose(
+            [*dubbed, *_UP_TO_1080], format_preset=preset, prefer_direct_formats=direct
+        )
+        assert chosen.split("+")[-1] == "251-2"
+
+    def test_direct_does_not_come_before_resolution_or_frame_rate(self) -> None:
+        # It used to come before everything, and got the 360p that is direct.
+        formats = [
+            *_SOUNDS,
+            _picture("134", "avc1.4D401E", "640x360"),
+            _picture("137", "avc1.640028", "1920x1080", fps=30),
+            _picture("312", "avc1.64002A", "1920x1080", segmented=True),
+        ]
+        assert self._choose(formats, prefer_direct_formats=True) == ("312+140", "mp4")
+
+    def test_hdr_only_when_it_costs_nothing(self) -> None:
+        formats = [*_SOUNDS, *_UP_TO_1080, _picture("335", "vp9.2", "1920x1080", **_HDR)]
+        assert self._choose(formats) == ("299+140", "mp4")
+        formats.append(_picture("699", "av01.0.09M.10", "1920x1080", **_HDR))
+        assert self._choose(formats) == ("699+140", "mp4")
+
+    @pytest.mark.parametrize("preset", list(download.FORMAT_PRESETS))
+    def test_there_is_always_something(self, preset: str) -> None:
+        only = {
+            "webm": [_picture("303", "vp9", "1920x1080"), _sound("251", "opus")],
+            "higher": [_picture("315", "vp9", "3840x2160"), _sound("140")],
+            "one file": [_picture("18", "avc1.42001E", "640x360", acodec="mp4a.40.2")],
+        }
+        for formats in only.values():
+            assert self._choose(formats, format_preset=preset)[0]
+
+
+class TestResolveFolder:
+    @pytest.fixture(autouse=True)
+    def _home(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, os.path.join("c:", "me"))
+        monkeypatch.setenv("YT_TEST_FOLDER", "films")
+
+    @pytest.mark.parametrize(
+        ("typed", "folder"),
+        [
+            ("~", os.path.join("c:", "me")),
+            (" ~/videos ", os.path.join("c:", "me") + "/videos"),
+            ("$YT_TEST_FOLDER/new", "films/new"),
+            ('"d:/my films"', "d:/my films"),  # "Copy as path"
+            ("d:/50% off", "d:/50% off"),
+            ("%NO_SUCH_VARIABLE%/x", "%NO_SUCH_VARIABLE%/x"),
+            ("", ""),
+        ],
+    )
+    def test_what_is_typed(self, typed: str, folder: str) -> None:
+        assert download.resolve_folder(typed) == folder
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows writes variables like this")
+    def test_a_windows_variable(self) -> None:
+        assert download.resolve_folder("%YT_TEST_FOLDER%\\new") == "films\\new"
+
+    def test_the_command_expands_it_too(self, fake_engine: "FakeEngine") -> None:
+        download.main(["https://youtu.be/abc", "-o", "$YT_TEST_FOLDER"])
+        assert fake_engine.options.output_dir == "films"
 
 
 class TestBuildYdlOpts:
@@ -218,16 +451,6 @@ class TestBuildYdlOpts:
         assert opts["concurrent_fragment_downloads"] == 8
         # A slow connection is no reason to start over.
         assert "throttledratelimit" not in opts
-        # format_sort is off by default (prefer_direct_formats=False)
-        assert "format_sort" not in opts
-
-    def test_format_sort_when_prefer_direct(self) -> None:
-        opts = download.build_ydl_opts(prefer_direct_formats=True)
-        assert opts["format_sort"] == ["proto"]
-
-    def test_can_disable_direct_format_preference(self) -> None:
-        opts = download.build_ydl_opts(prefer_direct_formats=False)
-        assert "format_sort" not in opts
 
     def test_merger_args_include_faststart_and_threads(self) -> None:
         opts = download.build_ydl_opts(format_preset="best")
@@ -394,6 +617,23 @@ class TestEjsHelpers:
         assert "deno" in msg.lower()
 
 
+class TestMissingTools:
+    @pytest.mark.parametrize("ffmpeg", [False, True])
+    @pytest.mark.parametrize("deno", [None, "/fake/deno"])
+    def test_each_one_is_named_with_how_to_get_it(
+        self, monkeypatch: pytest.MonkeyPatch, ffmpeg: bool, deno: str | None
+    ) -> None:
+        monkeypatch.setattr(download, "has_ffmpeg", lambda: ffmpeg)
+        monkeypatch.setattr(download, "_find_deno", lambda: deno)
+        missing = download.missing_tools()
+        expected = [] if ffmpeg else [("ffmpeg", "winget install Gyan.FFmpeg", "ffmpeg.org")]
+        expected += [] if deno else [("Deno", "winget install DenoLand.Deno", "deno.com")]
+        assert len(missing) == len(expected)
+        for text, (name, winget, site) in zip(missing, expected, strict=True):
+            assert text.startswith(f"{name} is missing")
+            assert (winget if sys.platform == "win32" else site) in text
+
+
 class TestGetYdlVersion:
     """get_ydl_version() returns a version string."""
 
@@ -453,46 +693,92 @@ class TestHasFfmpeg:
         download.has_ffmpeg.cache_clear()
 
 
-class TestGetCookiesBrowser:
-    def test_returns_first_successful_browser(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+class TestReadSignIn:
+    """Which browser the YouTube sign-in comes from, and what is taken along."""
+
+    @pytest.fixture(autouse=True)
+    def _with_deno(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(download, "_find_deno", lambda: "/fake/deno")
+
+    @staticmethod
+    def _cookies(jar: Any) -> list[str]:
+        return sorted(f"{cookie.domain} {cookie.name}" for cookie in jar or ())
+
+    def test_only_the_cookies_of_youtube_are_taken(self, browsers: FakeBrowsers) -> None:
+        elsewhere = (
+            ".google.com SID",
+            "mail.google.com COMPASS",
+            ".bank.example session",
+            ".notyoutube.com LOGIN_INFO",
+            "youtube.com.evil.example LOGIN_INFO",
+        )
+        browsers.cookies = {"firefox": (*SIGNED_IN, *elsewhere, "www.youtube.com ST-1")}
+        cookies, warning = download.read_sign_in()
+        assert self._cookies(cookies) == [*SIGNED_IN, "www.youtube.com ST-1"]
+        assert warning == ""
+
+    def test_firefox_comes_first_and_the_rest_stay_closed(self, browsers: FakeBrowsers) -> None:
+        browsers.cookies = {"chrome": SIGNED_IN, "firefox": SIGNED_IN}
+        assert download.read_sign_in().cookies is not None
+        assert browsers.opened == ["firefox"]
+
+    @pytest.mark.parametrize(
+        "firefox",
+        [
+            FileNotFoundError("could not find firefox cookies database"),
+            PermissionError(13, "in use"),
+            DownloadError("Could not copy Chrome cookie database"),
+            (),
+            (".example.org LOGIN_INFO", ".example.org SAPISID"),
+            # Everyone who has opened YouTube has these; they are no sign-in.
+            (".youtube.com VISITOR_INFO1_LIVE", ".youtube.com PREF"),
+            # What is left after signing out (see _has_auth_cookies in yt-dlp).
+            (".youtube.com __Secure-3PAPISID",),
+        ],
+    )
+    def test_a_browser_that_is_not_signed_in_is_passed_over(
+        self, browsers: FakeBrowsers, firefox: Any
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", False)
-        monkeypatch.setattr(download, "_cookies_browser_cache", None)
+        browsers.cookies = {"firefox": firefox, "edge": SIGNED_IN}
+        cookies, warning = download.read_sign_in()
+        assert self._cookies(cookies) == list(SIGNED_IN)
+        assert warning == ""
+        assert browsers.opened == ["firefox", "chrome", "edge"]
 
-        class _OK:
-            def __init__(self, opts: dict[str, object]) -> None:
-                self.cookiejar = object()
-
-            def __enter__(self) -> "_OK":
-                return self
-
-            def __exit__(self, *_e: object) -> None:
-                return None
-
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _OK)
-        assert download.get_cookies_browser() == download._BROWSERS[0]
-
-    def test_returns_none_when_all_fail(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+    def test_without_any_there_is_a_warning(
+        self, browsers: FakeBrowsers, capfd: pytest.CaptureFixture[str]
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", False)
-        monkeypatch.setattr(download, "_cookies_browser_cache", None)
+        cookies, warning = download.read_sign_in()
+        assert cookies is None
+        assert "Firefox" in warning
+        assert browsers.opened == list(download._BROWSERS)
+        assert capfd.readouterr() == ("", "")
 
-        def _boom(_opts: dict[str, object]) -> None:
-            raise RuntimeError("locked")
+    def test_the_answer_is_not_kept(self, browsers: FakeBrowsers) -> None:
+        assert download.read_sign_in().cookies is None
+        browsers.cookies = {"firefox": SIGNED_IN}
+        assert download.read_sign_in().cookies is not None
+        browsers.cookies = {}
+        assert download.read_sign_in().cookies is None
 
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _boom)
-        assert download.get_cookies_browser() is None
-
-    def test_positive_result_is_cached(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+    def test_a_missing_javascript_runtime_is_mentioned(
+        self, browsers: FakeBrowsers, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", True)
-        monkeypatch.setattr(download, "_cookies_browser_cache", "firefox")
-        # Would raise if the cache were not consulted first.
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", None)
-        assert download.get_cookies_browser() == "firefox"
+        monkeypatch.setattr(download, "_find_deno", lambda: None)
+        browsers.cookies = {"firefox": SIGNED_IN}
+        cookies, warning = download.read_sign_in()
+        assert cookies is not None
+        assert "Deno" in warning
+
+    def test_yt_dlp_itself_is_quiet_about_a_missing_browser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        """The real function, in a home folder with no browser in it."""
+        monkeypatch.setattr(browser_cookies, "extract_cookies_from_browser", REAL_EXTRACT)
+        for name in ("APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE", "XDG_CONFIG_HOME"):
+            monkeypatch.setenv(name, str(tmp_path))
+        assert download.read_sign_in().cookies is None
+        assert capfd.readouterr() == ("", "")
 
 
 class TestTerminalEvents:
@@ -543,6 +829,7 @@ class TestBuildArgParser:
                 "--sponsorblock",
                 "--playlist",
                 "--prefer-direct",
+                "--use-cookies",
             ]
         )
         assert args.url == "https://youtu.be/x"
@@ -552,6 +839,7 @@ class TestBuildArgParser:
         assert args.sponsorblock
         assert args.playlist
         assert args.prefer_direct_formats
+        assert args.use_cookies
 
     def test_defaults_are_off(self) -> None:
         args = download.build_arg_parser().parse_args(["u"])
@@ -560,6 +848,7 @@ class TestBuildArgParser:
         assert not args.sponsorblock
         assert not args.playlist
         assert not args.prefer_direct_formats
+        assert not args.use_cookies
 
     def test_rejects_unknown_preset(self) -> None:
         with pytest.raises(SystemExit):
@@ -659,10 +948,11 @@ class TestMain:
             [
                 *("https://youtu.be/abc", "-o", "out", "-f", "720p"),
                 *("--subtitles", "--sponsorblock", "--playlist", "--prefer-direct"),
+                "--use-cookies",
             ]
         )
         assert fake_engine.url == "https://youtu.be/abc"
-        assert fake_engine.options == DownloadOptions("out", "720p", True, True, True, True)
+        assert fake_engine.options == DownloadOptions("out", "720p", True, True, True, True, True)
 
     def test_does_not_prompt_when_piped(
         self, monkeypatch: pytest.MonkeyPatch, fake_engine: FakeEngine
@@ -787,26 +1077,19 @@ class TestPromptRobustness:
         assert fake_engine.options.output_dir == "downloads"
 
 
-class TestCookiesBranch:
-    """The cookies-found branch of build_ydl_opts.
+class TestTheOptionsOpenNoBrowser:
+    """The self-test after an update builds them too (updater.py)."""
 
-    The autouse hermeticity fixture stubs get_cookies_browser to return None,
-    which left this line unexercised — the one real coverage cost of keeping
-    the suite out of the developer's cookie stores.
-    """
+    def test_whatever_is_asked_for(self) -> None:
+        opts = download.build_ydl_opts(playlist=True, subtitles=True, sponsorblock=True)
+        assert "cookiesfrombrowser" not in opts
+        assert "cookiefile" not in opts
 
-    def test_sets_cookiesfrombrowser_when_a_browser_is_found(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(download, "get_cookies_browser", lambda: "firefox")
-        opts = download.build_ydl_opts()
-        assert opts["cookiesfrombrowser"] == ("firefox",)
-
-    def test_omits_cookiesfrombrowser_when_none_found(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
-        assert "cookiesfrombrowser" not in download.build_ydl_opts()
+    def test_control_a_test_that_opens_one_is_caught(self, cookie_stores: list[str]) -> None:
+        # Not by the refusal alone: the app takes that for a missing browser.
+        assert download.read_sign_in().cookies is None
+        assert cookie_stores == list(download._BROWSERS)
+        cookie_stores.clear()
 
 
 class TestBundledEjsDetection:
@@ -829,9 +1112,10 @@ class TestBundledEjsDetection:
 
 class TestMergeOutputFormat:
     def test_video_presets_merge_to_mp4(self) -> None:
-        for preset in ("best", "1080p", "720p", "480p"):
+        # Or MKV, which yt-dlp takes for codecs that an MP4 cannot hold.
+        for preset in ("best", "mp4", "1080p", "720p", "480p"):
             opts = download.build_ydl_opts(format_preset=preset)
-            assert opts["merge_output_format"] == "mp4", preset
+            assert opts["merge_output_format"] == "mp4/mkv", preset
 
     def test_audio_preset_does_not_merge_video(self) -> None:
         assert "merge_output_format" not in download.build_ydl_opts(format_preset="audio")

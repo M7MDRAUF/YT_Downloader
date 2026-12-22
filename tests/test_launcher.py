@@ -11,6 +11,7 @@ import errno
 import os
 import pathlib
 import stat
+import subprocess
 import sys
 import threading
 import tkinter as tk  # the conftest stub
@@ -70,6 +71,55 @@ def windows_app(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> path
     monkeypatch.setattr(launcher, "_environment_dir", lambda: str(venv))
     monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
     return marker
+
+
+class TestSharpWindows:
+    """Windows stretches, and blurs, what a program draws unless it is told not to."""
+
+    @staticmethod
+    def _awareness(call: str) -> str:
+        """What Windows thinks of a new process that has run *call*."""
+        code = (
+            "import ctypes, launcher\n"
+            f"{call}\n"
+            "value = ctypes.c_int()\n"
+            "ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(value))\n"
+            "print(value.value)"
+        )
+        repo = pathlib.Path(launcher.__file__).parent
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.strip()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="only Windows does this")
+    def test_windows_is_told(self) -> None:
+        assert self._awareness("pass") == "0"  # control: Python itself does not
+        # Twice, as the update window and then the app do.
+        assert self._awareness("launcher.make_dpi_aware(); launcher.make_dpi_aware()") == "1"
+
+    def test_before_the_first_window(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        lock_path: pathlib.Path,
+        messages: list[tuple[str, str, bool]],
+    ) -> None:
+        calls: list[Any] = []
+
+        class NoDisplay(tk.Tk):
+            def __init__(self) -> None:
+                calls.append("window")
+                raise tk.TclError("no display")
+
+        monkeypatch.setattr(launcher, "make_dpi_aware", recording(calls, "aware"))
+        monkeypatch.setattr(launcher.tk, "Tk", NoDisplay)
+        with pytest.raises(tk.TclError):
+            launcher.UpdateSplash(threading.Event())  # as the first-start setup does
+        assert calls == ["aware", "window"]
+
+        calls.clear()
+        launcher.main([], update=recording(calls, "update"), load_app=lambda: calls.append)
+        assert calls == ["aware", "update", None]
 
 
 class TestInstanceLock:

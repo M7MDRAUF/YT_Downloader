@@ -4,18 +4,95 @@ Lives here rather than in conftest.py so both pytest and mypy can import it
 by a normal module path.
 """
 
+import contextlib
 import json
 import os
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from http.cookiejar import Cookie
 from typing import Any
+from unittest import mock
 
+import yt_dlp.cookies
 from packaging.requirements import Requirement
 from packaging.version import Version
 
 from updater import CommandResult
+
+
+def no_network() -> None:
+    """In place of anything that would ask a server."""
+    raise OSError("tests may not use the network")
+
+
+# ---------------------------------------------------------------------------
+# Browsers
+# ---------------------------------------------------------------------------
+
+# What a browser that is signed in to YouTube holds, as "domain name".
+SIGNED_IN = (".youtube.com LOGIN_INFO", ".youtube.com SAPISID")
+
+
+@contextlib.contextmanager
+def cookie_stores_locked() -> Iterator[list[str]]:
+    """Refuse every attempt to open a real browser's cookies, and list them.
+
+    A test has to look at the list: the app takes a refusal for a browser that
+    is not installed.
+    """
+    opened: list[str] = []
+
+    def refuse(browser: str, *_args: Any, **_kwargs: Any) -> None:
+        opened.append(browser)
+        raise AssertionError(f"tests may not open the cookies of {browser}")
+
+    with mock.patch.object(yt_dlp.cookies, "extract_cookies_from_browser", refuse):
+        yield opened
+
+
+class FakeBrowsers:
+    """Stands in for the yt-dlp function that reads a browser's cookies.
+
+    *cookies* maps a browser to what it holds ("domain name"), or to the error
+    that reading it ends with. Any other browser is not installed.
+    """
+
+    def __init__(self, **cookies: Sequence[str] | Exception) -> None:
+        self.cookies = cookies
+        self.opened: list[str] = []
+
+    def __call__(self, browser: str, *_args: Any) -> yt_dlp.cookies.YoutubeDLCookieJar:
+        self.opened.append(browser)
+        held = self.cookies.get(browser, FileNotFoundError(f"could not find {browser} cookies"))
+        if isinstance(held, Exception):
+            raise held
+        jar = yt_dlp.cookies.YoutubeDLCookieJar()
+        for cookie in held:
+            domain, name = cookie.split()
+            jar.set_cookie(
+                Cookie(
+                    version=0,
+                    name=name,
+                    value="secret",
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=True,
+                    domain_initial_dot=domain.startswith("."),
+                    path="/",
+                    path_specified=True,
+                    secure=True,
+                    expires=None,
+                    discard=False,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+        return jar
+
 
 # ---------------------------------------------------------------------------
 # pip

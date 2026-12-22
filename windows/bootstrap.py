@@ -274,9 +274,16 @@ def app_command(venv: str, argv: Sequence[str], app_dir: str = APP_DIR) -> list[
 def _launch(
     cmd: Sequence[str], cwd: str, environment: Mapping[str, str]
 ) -> "subprocess.Popen[bytes]":
-    """Start the app, its output going to launcher.GUI_LOG (a fresh one per start)."""
+    """Start the app, its output going to launcher.GUI_LOG.
+
+    A fresh one per start, unless a copy of the app is running: this start will
+    then only say so, and must not wipe what that copy has written. Windows
+    refuses to delete a file that is open.
+    """
+    with contextlib.suppress(OSError):
+        os.remove(launcher.GUI_LOG)
     try:
-        output: Any = open(launcher.GUI_LOG, "wb")  # noqa: SIM115 - the child writes to it
+        output: Any = open(launcher.GUI_LOG, "ab")  # noqa: SIM115 - the child writes to it
     except OSError:
         output = subprocess.DEVNULL
     try:

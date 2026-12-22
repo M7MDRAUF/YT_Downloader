@@ -131,7 +131,6 @@ def _check_options(download: Any) -> None:
     """yt-dlp itself accepts the ffmpeg that the app's options name."""
     yt_dlp: Any = importlib.import_module("yt_dlp")
     ffmpeg: Any = importlib.import_module("yt_dlp.postprocessor.ffmpeg")
-    download.get_cookies_browser = lambda: None  # never open a browser's cookies here
     with yt_dlp.YoutubeDL(download.build_ydl_opts(quiet=True)) as ydl:
         processor = ffmpeg.FFmpegPostProcessor(ydl)
         if not (processor.available and processor.probe_available):
