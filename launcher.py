@@ -376,8 +376,7 @@ def _load_failure_advice(marker: str | None, update: UpdateResult | None) -> str
     if update is not None and update.outcome is Outcome.BROKEN:
         return f"A dependency failed to load. {update.message}"  # which says what to run
     return (
-        "A dependency failed to load. Reinstall the dependencies with:\n\n"
-        f"    {updater.repair_command()}"
+        f"A dependency failed to load. To reinstall the dependencies:\n\n{updater.repair_advice()}"
     )
 
 

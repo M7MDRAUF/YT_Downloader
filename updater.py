@@ -516,14 +516,25 @@ class InstalledFiles:
         self._site = site or sysconfig.get_path("purelib")
 
     def intact(self, name: str) -> bool:
-        """Whether every file pip recorded for *name* is there, unchanged."""
+        """False if a file that pip recorded for *name* is missing or changed,
+        or the record itself is of no use.
+
+        Only then: a file that another program holds open, or a package outside
+        this environment (--system-site-packages), cannot be judged, and a
+        repair would take a healthy package apart.
+        """
         try:
-            [folder] = self._metadata(name)  # two: pip could not remove the other
+            folders = self._metadata(name)
+            if not folders:
+                return True
+            [folder] = folders  # two: pip could not remove the other
             with open(os.path.join(folder, "RECORD"), encoding="utf-8", newline="") as f:
                 hashes = [(path, digest) for path, digest, _size in csv.reader(f) if digest]
             return bool(hashes) and all(self._matches(path, digest) for path, digest in hashes)
-        except (OSError, ValueError, csv.Error):
+        except (FileNotFoundError, ValueError, csv.Error):
             return False
+        except OSError:
+            return True
 
     def forget(self, name: str) -> None:
         """Remove the metadata of *name*, so that pip installs it afresh. pip
@@ -543,8 +554,13 @@ class InstalledFiles:
 
     def _matches(self, path: str, digest: str) -> bool:
         algorithm, _, expected = digest.partition("=")
-        with open(os.path.join(self._site, path), "rb") as f:
-            actual = hashlib.file_digest(f, algorithm).digest()
+        try:
+            with open(os.path.join(self._site, path), "rb") as f:
+                actual = hashlib.file_digest(f, algorithm).digest()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # see intact(); the other files still count
         return base64.urlsafe_b64encode(actual).rstrip(b"=").decode("ascii") == expected
 
 
@@ -796,8 +812,36 @@ def _follows_nightly(current: str | None, state: Mapping[str, Any]) -> bool:
     return is_prerelease(current) or current == state.get("nightly_holdover")
 
 
+def _on_nightly(run: _Run, unfinished: _Installing | None) -> bool:
+    """Whether to look for nightlies. What an unfinished install left does not
+    say: yt-dlp may be gone, or be a stable release that was to follow a
+    nightly. Then the version it replaced does."""
+    current = run.version_of("yt-dlp")
+    if unfinished and current in (None, unfinished.new.get("yt-dlp")):
+        current = unfinished.old.get("yt-dlp", current)
+    return _follows_nightly(current, run.state.data)
+
+
+def _remember_channel(run: _Run, nightly: bool) -> None:
+    """Note a stable release that follows a nightly (see _follows_nightly)."""
+    now = run.version_of("yt-dlp")
+    if nightly and now is not None and not is_prerelease(now):
+        run.state.data["nightly_holdover"] = now
+    else:
+        run.state.data.pop("nightly_holdover", None)
+
+
+def _wanted(run: _Run) -> VersionLookup:
+    """The installed versions, to ask for newer ones. A package that the install
+    on record has lost counts as the version it had: otherwise nothing would ask
+    for an optional one again, nor keep yt-dlp from going back."""
+    lost = _Installing.read(run.state.data) or _Installing({}, {})
+    return lambda name: run.version_of(name) or lost.old.get(canonical_name(name))
+
+
 def _update(run: _Run) -> UpdateResult:
     unfinished = _Installing.read(run.state.data)
+    nightly = _on_nightly(run, unfinished)
     damaged = False
     if unfinished is not None:
         run.progress("Checking the last update\u2026", False)
@@ -808,9 +852,10 @@ def _update(run: _Run) -> UpdateResult:
             damaged = _damaged(run, unfinished)
         if not (damaged or _half_done(run, unfinished)):
             del run.state.data["installing"]
+            _remember_channel(run, nightly)
     try:
         # Also when the restore did not help: a newer release may.
-        result = _upgrade(run)
+        result = _upgrade(run, nightly)
     except _StoppedError as stopped:
         result = stopped.result
     still_damaged = damaged and result.outcome is not Outcome.BROKEN
@@ -848,9 +893,8 @@ def _half_done(run: _Run, install: _Installing) -> bool:
     return now != install.new and any(now[name] != old for name, old in install.old.items())
 
 
-def _upgrade(run: _Run) -> UpdateResult:
+def _upgrade(run: _Run, nightly: bool) -> UpdateResult:
     state = run.state.data
-    nightly = _follows_nightly(run.version_of("yt-dlp"), state)
     run.progress("Checking for updates\u2026", True)
     # Whatever happens to the folder afterwards is no reason to report a failed
     # update: Windows can hold on to the files of a pip that was just killed.
@@ -883,7 +927,7 @@ def _upgrade(run: _Run) -> UpdateResult:
             wheels = os.path.join(tmp, "wheels")
             _download(run, pins, wheels)
             install = _put_on_record(run, _by_name(pins))
-            result = _install(run, pins, wheels, install)
+            result, failed_test = _install(run, pins, wheels, install)
             if result.outcome is not Outcome.BROKEN:
                 del state["installing"]
             kept = _kept_wheels(run)
@@ -892,21 +936,19 @@ def _upgrade(run: _Run) -> UpdateResult:
         else:
             state.pop("installing", None)  # half done, but pip has nothing to add
             result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+            failed_test = False
 
     # Remember what the next start needs. Only a self-test failure is held
     # back: an install that failed (a locked file, say) may work
     # next time.
-    if result.outcome in (Outcome.ROLLED_BACK, Outcome.BROKEN):
+    if failed_test:
         versions = sorted([name, version] for name, version in attempt.items())
         state["held_back"] = {"app_version": __version__, "pins": versions}
     elif result.outcome is Outcome.UPDATED and not holding:
         state.pop("held_back", None)
         state.pop("nothing_else_in", None)
-    now = run.version_of("yt-dlp")
-    if nightly and now is not None and not is_prerelease(now):
-        state["nightly_holdover"] = now
-    else:
-        state.pop("nightly_holdover", None)
+    if result.outcome is not Outcome.BROKEN:  # then the record still says it
+        _remember_channel(run, nightly)
     return result
 
 
@@ -931,7 +973,7 @@ def _check(run: _Run, folder: str, nightly: bool, *, stay: bool = False) -> list
     report_path = os.path.join(folder, "report.json")
     pinned = retry = True
     while True:
-        requirements = runtime_requirements(run.version_of, nightly, pinned, stay)
+        requirements = runtime_requirements(_wanted(run), nightly, pinned, stay)
         cmd = build_check_command(requirements, report_path)
         # Any connection failure already means "could not check", so stop
         # there rather than wait for pip to fail on every package in turn.
@@ -972,7 +1014,7 @@ def _passed_over(run: _Run, folder: str, nightly: bool) -> bool:
     if run.state.path is None or _within_a_day(run.state.data.get("asked_for_newer"), run.now()):
         return False
     report_path = os.path.join(folder, "newest.json")
-    [yt_dlp, *_] = runtime_requirements(run.version_of, nightly, pinned=False)
+    [yt_dlp, *_] = runtime_requirements(_wanted(run), nightly, pinned=False)
     cmd = build_check_command([yt_dlp], report_path, deps=False)
     answer = run.command("newer yt-dlp?", cmd, CHECK_TIMEOUT, run.cancel, _lost_connection)
     if answer.cancelled or run.cancel.is_set():
@@ -1017,7 +1059,9 @@ def _download(run: _Run, pins: list[tuple[str, str]], dest: str) -> None:
 
 def _install(
     run: _Run, pins: list[tuple[str, str]], wheels: str, record: _Installing
-) -> UpdateResult:
+) -> tuple[UpdateResult, bool]:
+    """Install *pins* from the folder *wheels*, or put everything back. Also
+    says whether the new versions were all there and failed the self-test."""
     before = {name: run.version_of(name) for name, _ in pins}
     run.progress(f"Installing {_what(pins)}\u2026", False)
     # No cancel event: this phase must run to completion.
@@ -1028,41 +1072,42 @@ def _install(
     if install.ok and _self_test(run):
         if any(run.version_of(name) != new for name, new in pins):
             # pip.ini with target/prefix/root: pip succeeded, somewhere else.
-            return UpdateResult(
+            elsewhere = UpdateResult(
                 Outcome.FAILED,
                 "pip reported success, but the new versions are not in this Python"
                 " (check pip's target, prefix and root settings)",
             )
+            return elsewhere, False
         changes = _yt_dlp_first(PackageChange(name, before[name], new) for name, new in pins)
-        return UpdateResult(Outcome.UPDATED, _describe(changes), changes)
+        return UpdateResult(Outcome.UPDATED, _describe(changes), changes), False
 
     # Either pip stopped part-way — it keeps what it had already installed,
     # in an order it picks itself — or the new versions do not even import.
     # Both leave a set nobody tested: put the old one back.
     run.progress("Restoring the previous versions\u2026", False)
     _restore(run, record)
-    if _damaged(run, record):
-        return UpdateResult(
-            Outcome.BROKEN,
-            f"The update broke yt-dlp and could not be undone. {_advice(run, record)}",
-        )
     left = _yt_dlp_first(
         PackageChange(name, before[name], new)
         for name, new in pins
         if before[name] is not None and run.version_of(name) == new
     )
-    if install.ok:
-        if not left:
-            return UpdateResult(
-                Outcome.ROLLED_BACK, "The update failed its self-test and was rolled back"
-            )
-        return UpdateResult(
+    if _damaged(run, record):
+        advice = _advice(run, record)
+        result = UpdateResult(
+            Outcome.BROKEN, f"The update broke yt-dlp and could not be undone. {advice}"
+        )
+    elif install.ok and left:
+        result = UpdateResult(
             Outcome.FAILED, "The update failed its self-test and was only partly rolled back", left
         )
-    reason = _pip_error(install)
-    if not left:
-        return UpdateResult(Outcome.FAILED, f"Could not install updates: {reason}")
-    return UpdateResult(Outcome.FAILED, f"Updates were only partly installed: {reason}", left)
+    elif install.ok:
+        result = UpdateResult(
+            Outcome.ROLLED_BACK, "The update failed its self-test and was rolled back"
+        )
+    else:
+        failure = "Updates were only partly installed" if left else "Could not install updates"
+        result = UpdateResult(Outcome.FAILED, f"{failure}: {_pip_error(install)}", left)
+    return result, install.ok
 
 
 def _restore(run: _Run, install: _Installing) -> None:
@@ -1102,19 +1147,23 @@ def _advice(run: _Run, install: _Installing) -> str:
             return install.old.get(key)
         return install.old.get(key) or install.new.get(key) or run.version_of(name)
 
-    return f"Run: {repair_command(runtime_requirements(version_of, stay=True))}"
+    return repair_advice(runtime_requirements(version_of, stay=True))
 
 
-def repair_command(requirements: Sequence[str] = ("yt-dlp[default,pin]",)) -> str:
+def repair_advice(requirements: Sequence[str] = ("yt-dlp[default,pin]",)) -> str:
     """The command that reinstalls *requirements* in this Python, for people to
     copy: "python" may be another one than the app's."""
-    folder, program = os.path.split(sys.executable)
-    if program.lower() == "pythonw.exe":  # which would say nothing at all
-        program = "python.exe"
-    parts = [os.path.join(folder, program), "-m", "pip", "install", "--force-reinstall"]
-    return " ".join(
-        f'"{part}"' if re.search(r"[ \[]", part) else part for part in [*parts, *requirements]
+    # Not pythonw.exe, which would say nothing at all.
+    python = re.sub(r"pythonw\.exe$", "python.exe", sys.executable, flags=re.IGNORECASE)
+    parts = [python, "-m", "pip", "install", "--force-reinstall"]
+    # Quoted unless it is plain: "&" and "(" mean something to the shells too.
+    command = " ".join(
+        part if re.fullmatch(r"[\w.:\\/+~-]+", part) else f'"{part}"'
+        for part in [*parts, *requirements]
     )
+    # PowerShell would take a quoted program for a piece of text.
+    where = "In Command Prompt, run" if sys.platform == "win32" else "Run"
+    return f"{where}: {command}"
 
 
 def _kept_wheels(run: _Run) -> str | None:

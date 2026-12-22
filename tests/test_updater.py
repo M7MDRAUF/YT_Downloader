@@ -9,6 +9,7 @@ real process, and its tests use short-lived ``python -c`` children.
 # pyright: reportPrivateUsage=false
 
 import base64
+import errno
 import hashlib
 import importlib.util
 import io
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -52,6 +54,7 @@ def run_update(
     state_path: str | None = None,
     now: float = 1_000_000.0,
     runner: updater.Runner | None = None,
+    files: updater.PackageFiles | None = None,
     log_path: str | None = None,
 ) -> UpdateResult:
     """An update of *pip*'s environment. *runner* stands between the two."""
@@ -60,7 +63,7 @@ def run_update(
         cancel,
         runner=runner or pip,
         version_of=pip.version_of,
-        files=pip,  # never this Python's: a repair removes what it finds damaged
+        files=files or pip,  # never this Python's: a repair removes what it finds damaged
         now=lambda: now,
         log_path=log_path,
         state_path=state_path,
@@ -1010,6 +1013,40 @@ class TestNightlyChannel:
         run_update(pip, state_path=state)
         assert pip.installed["yt-dlp"] == "2026.9.21.232951.dev0"
 
+    def test_survives_a_damaged_yt_dlp_that_cannot_go_back(self, tmp_path: pathlib.Path) -> None:
+        # Its metadata is gone, and the index no longer has the old nightly:
+        # nothing installed says any more which channel this is.
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.9.16.232951.dev0"},
+            latest={"yt-dlp": "2026.9.20"},
+            prereleases={"yt-dlp": "2026.9.25.232951.dev0"},
+        )
+        _cut_off(pip, state, damaged="yt-dlp")
+        pip.failing_pins = {"yt-dlp==2026.9.16.232951.dev0"}
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+        assert pip.installed["yt-dlp"] == "2026.9.25.232951.dev0"
+
+    @pytest.mark.parametrize("offline", [False, True])
+    def test_survives_an_interrupted_move_to_a_stable_release(
+        self, tmp_path: pathlib.Path, offline: bool
+    ) -> None:
+        # Complete, but cut off before the holdover was noted down.
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.9.16.232951.dev0"},
+            latest={"yt-dlp": "2026.9.20"},
+            prereleases={"yt-dlp": "2026.9.16.232951.dev0"},
+        )
+        _cut_off(pip, state)
+        if offline:
+            pip.offline = NO_DNS
+            assert run_update(pip, state_path=state).outcome is Outcome.CHECK_FAILED
+            pip.offline = ""
+        pip.prereleases["yt-dlp"] = "2026.9.21.232951.dev0"
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+        assert pip.installed["yt-dlp"] == "2026.9.21.232951.dev0"
+
     def test_installing_stable_by_hand_leaves_the_nightly_channel(
         self, tmp_path: pathlib.Path
     ) -> None:
@@ -1115,6 +1152,20 @@ class TestBrokenUpdateIsNotRetried:
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
         assert pip.installed["yt-dlp"] == "2026.8.20"
 
+    def test_a_release_that_was_only_partly_undone_is_held_back_too(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"certifi": "2026.2.25", "yt-dlp": "2026.6.9"},
+            latest={"certifi": "2026.7.22", "yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+            failing_pins={"certifi==2026.2.25"},
+        )
+        assert run_update(pip, state_path=state).outcome is Outcome.FAILED
+        assert run_update(pip, state_path=state).outcome is Outcome.HELD_BACK
+        assert pip.installed == {"certifi": "2026.7.22", "yt-dlp": "2026.6.9"}
+
     def test_neither_does_another_bad_release_beside_it(self, tmp_path: pathlib.Path) -> None:
         state = str(tmp_path / "state.json")
         pip = self._held_with_other_updates(state)
@@ -1160,6 +1211,116 @@ def _cut_off(pip: FakePip, state: str, damaged: str = "") -> None:
         run_update(pip, state_path=state, runner=runner)
     pip.damaged = {damaged} if damaged else set()
     pip.calls.clear()
+
+
+def _write_package(site: pathlib.Path, name: str, version: str) -> pathlib.Path:
+    """*name* in the site-packages folder *site*, as pip leaves it. Returns its
+    script, the last file pip writes."""
+    info = f"{name}-{version}.dist-info"
+    files = {
+        f"{name}/__init__.py": b"x = 1\n",
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\n".encode(),
+        f"{info}/INSTALLER": b"pip\n",
+        f"../../Scripts/{name}.exe": b"MZ" * 50,
+    }
+    lines = []
+    for path, content in files.items():
+        target = site / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest())
+        lines.append(f"{path},sha256={digest.rstrip(b'=').decode()},{len(content)}")
+    # Neither has a hash; compiled files may go at any time.
+    lines += [f"{info}/RECORD,,", f"{name}/__pycache__/x.pyc,,"]
+    (site / info / "RECORD").write_text("\n".join(lines) + "\n")
+    return site / f"../../Scripts/{name}.exe"
+
+
+def _hold_open(monkeypatch: pytest.MonkeyPatch, held: pathlib.Path) -> None:
+    """Another program has *held* open and lets nobody else read it."""
+
+    def open_unless_held(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.path.realpath(path) == os.path.realpath(held):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(updater, "open", open_unless_held, raising=False)
+
+
+class _CertifiOnDisk:
+    """The files of a FakePip environment, except that certifi's are real."""
+
+    def __init__(self, pip: FakePip, site: pathlib.Path) -> None:
+        self._pip = pip
+        self._site = site
+        self._disk = updater.InstalledFiles(str(site))
+
+    def intact(self, name: str) -> bool:
+        return (self._disk if name == "certifi" else self._pip).intact(name)
+
+    def forget(self, name: str) -> None:
+        had_metadata = any(self._site.glob(f"{name}-*.dist-info"))
+        self._disk.forget(name)
+        if name != "certifi" or had_metadata:
+            self._pip.forget(name)
+
+
+class TestAHealthyPackageThatPipCannotReplace:
+    """pip fails, and puts the package back itself. Nothing is broken then."""
+
+    @staticmethod
+    def _blocked() -> FakePip:
+        return FakePip(
+            installed={"certifi": "2026.2.25", "yt-dlp": "2026.6.9"},
+            latest={"certifi": "2026.7.22", "yt-dlp": "2026.8.19"},
+            failing_pins={"certifi==2026.7.22", "certifi==2026.2.25"},
+        )
+
+    @pytest.mark.parametrize("where", ["held open", "outside the environment"])
+    def test_is_neither_repaired_nor_held_against_yt_dlp(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        # The same program that keeps pip from replacing a file may keep the
+        # updater from reading it; and with --system-site-packages the package
+        # may be one that has no files in this environment.
+        site = tmp_path / "Lib" / "site-packages"
+        site.mkdir(parents=True)
+        if where == "held open":
+            _hold_open(monkeypatch, _write_package(site, "certifi", "2026.2.25"))
+        state, pip = str(tmp_path / "state.json"), self._blocked()
+        files = _CertifiOnDisk(pip, site)
+        for _start in range(2):
+            result = run_update(pip, state_path=state, files=files)
+            assert result.outcome is Outcome.FAILED
+            assert "being used by another process" in result.message
+            assert pip.installed == {"certifi": "2026.2.25", "yt-dlp": "2026.6.9"}
+            assert updater.read_state(state) == {}
+        pip.failing_pins.clear()
+        assert run_update(pip, state_path=state, files=files).outcome is Outcome.UPDATED
+        assert pip.installed == pip.latest
+
+    def test_a_broken_install_that_was_never_tested_is_tried_again(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # pip was stopped half-way through certifi, which then would not go
+        # back either. That says nothing about the new yt-dlp.
+        state, pip = str(tmp_path / "state.json"), self._blocked()
+
+        def damaging(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel, stop_when)
+            if pip.kinds()[-1] == "install":
+                pip.damaged.add("certifi")
+            return result
+
+        assert run_update(pip, state_path=state, runner=damaging).outcome is Outcome.BROKEN
+        pip.failing_pins.clear()
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+        assert pip.installed == pip.latest
 
 
 class TestInterruptedInstall:
@@ -1378,6 +1539,19 @@ class TestTheWayOutOfABrokenUpdate:
         assert pip.installed == pip.latest
         assert pip.damaged == set()
 
+    def test_a_lost_extra_whose_old_version_is_gone_is_still_asked_for(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.8.19", "deno": "2.9.8"},
+            latest={"yt-dlp": "2026.8.19", "deno": "2.9.9"},
+        )
+        _cut_off(pip, state, damaged="deno")
+        pip.failing_pins = {"deno==2.9.8"}
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+        assert pip.installed == pip.latest
+
     @pytest.mark.parametrize("how", ["_could_not_be_undone", "_was_interrupted"])
     def test_the_advice_goes_back_to_the_version_that_worked(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, how: str
@@ -1390,9 +1564,29 @@ class TestTheWayOutOfABrokenUpdate:
         pip: FakePip = getattr(self, how)(state)
         message = run_update(pip, state_path=state).message
         assert message.endswith(
-            f'Run: "{folder / "python.exe"}" -m pip install --force-reinstall'
+            f'un: "{folder / "python.exe"}" -m pip install --force-reinstall'
             ' "yt-dlp[default,pin]==2026.6.9"'
         )
+
+    @pytest.mark.parametrize(
+        ("platform", "python", "start"),
+        [
+            # PowerShell takes a quoted program for a piece of text.
+            ("win32", "C:\\env\\python.exe", "In Command Prompt, run: C:\\env\\python.exe -m"),
+            ("win32", "C:\\my env\\p.exe", 'In Command Prompt, run: "C:\\my env\\p.exe" -m'),
+            ("win32", "C:\\R&D\\p.exe", 'In Command Prompt, run: "C:\\R&D\\p.exe" -m'),
+            ("win32", "C:\\apps(x86)\\p.exe", 'In Command Prompt, run: "C:\\apps(x86)\\p.exe" -m'),
+            ("linux", "/home/me/.venv/bin/python", "Run: /home/me/.venv/bin/python -m"),
+            ("linux", "/home/me/my env/python", 'Run: "/home/me/my env/python" -m'),
+        ],
+    )
+    def test_the_advice_can_be_pasted(
+        self, monkeypatch: pytest.MonkeyPatch, platform: str, python: str, start: str
+    ) -> None:
+        here = types.SimpleNamespace(platform=platform, executable=python)
+        monkeypatch.setattr(updater, "sys", here)
+        assert updater.repair_advice().startswith(start)
+        assert updater.repair_advice().endswith('--force-reinstall "yt-dlp[default,pin]"')
 
     def test_the_advice_covers_the_optional_packages(self, tmp_path: pathlib.Path) -> None:
         state = str(tmp_path / "state.json")
@@ -1412,24 +1606,9 @@ class TestInstalledFiles:
 
     @pytest.fixture
     def site(self, tmp_path: pathlib.Path) -> pathlib.Path:
-        """site-packages with a complete "Some.Tool" 2.0, as pip leaves it."""
+        """site-packages with a complete "Some.Tool" 2.0."""
         site = tmp_path / "Lib" / "site-packages"
-        files = {
-            "some_tool/__init__.py": b"x = 1\n",
-            "some_tool-2.0.dist-info/METADATA": b"Metadata-Version: 2.1\nName: Some.Tool\n",
-            "some_tool-2.0.dist-info/INSTALLER": b"pip\n",
-            "../../Scripts/tool.exe": b"MZ" * 50,
-        }
-        lines = []
-        for name, content in files.items():
-            path = site / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
-            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest())
-            lines.append(f"{name},sha256={digest.rstrip(b'=').decode()},{len(content)}")
-        # Neither has a hash; compiled files may go at any time.
-        lines += ["some_tool-2.0.dist-info/RECORD,,", "some_tool/__pycache__/x.pyc,,"]
-        (site / "some_tool-2.0.dist-info" / "RECORD").write_text("\n".join(lines) + "\n")
+        _write_package(site, "some_tool", "2.0")
         (site / "some_tool_extras-1.0.dist-info").mkdir()  # another package
         return site
 
@@ -1441,14 +1620,29 @@ class TestInstalledFiles:
     def test_real_packages_are_complete(self) -> None:
         # Of this Python, by default. (yt-dlp has 2000 files; these do as well.)
         assert updater.InstalledFiles().intact("yt-dlp-ejs") is True
-        assert updater.InstalledFiles().intact("no-such-package") is False
+
+    def test_a_package_outside_this_environment(self, site: pathlib.Path) -> None:
+        # Seen through --system-site-packages: not pip's to repair from here.
+        assert updater.InstalledFiles(str(site)).intact("numpy") is True
+
+    @pytest.mark.parametrize("held", ["some_tool.exe", "RECORD"])
+    def test_a_file_that_cannot_be_read_is_no_damage(
+        self, site: pathlib.Path, monkeypatch: pytest.MonkeyPatch, held: str
+    ) -> None:
+        [path] = site.parent.parent.rglob(held)
+        _hold_open(monkeypatch, path)
+        files = updater.InstalledFiles(str(site))
+        assert files.intact("some-tool") is True
+        if held != "RECORD":  # and it does not hide what is
+            (site / "some_tool" / "__init__.py").unlink()
+            assert files.intact("some-tool") is False
 
     @pytest.mark.parametrize(
         "damage",
         ["missing", "cut short", "zeroed", "no record", "record zeroed", "record empty", "twice"],
     )
     def test_a_package_that_is_not(self, site: pathlib.Path, damage: str) -> None:
-        exe = site / "../../Scripts/tool.exe"
+        exe = site / "../../Scripts/some_tool.exe"
         info = site / "some_tool-2.0.dist-info"
         record = info / "RECORD"
         if damage == "missing":
