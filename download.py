@@ -113,8 +113,8 @@ def _default_remote_components() -> list[str]:
 
 def _to_get(name: str, package: str, site: str) -> str:
     """How to install a tool that is missing."""
-    how = f'run "winget install {package}"' if sys.platform == "win32" else f"get it from {site}"
-    return f"To install {name}, {how}, then start the app again."
+    winget = f'with "winget install {package}" or ' if sys.platform == "win32" else ""
+    return f"Install {name} {winget}from {site}, then start the app again."
 
 
 _GET_DENO = _to_get("Deno", "DenoLand.Deno", "https://deno.com")
