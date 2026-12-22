@@ -204,8 +204,9 @@ class TestLiveStream:
         seconds, codecs = probe(out / name)
         assert seconds >= 5
         assert codecs == (["mp3"] if name.endswith(".mp3") else ["aac", "h264"])
-        # The index ffmpeg writes last. Without it Windows plays nothing.
-        assert name.endswith(".mp3") or b"mfra" in run.files[name]
+        # In fragments Windows only plays it with the index that ffmpeg writes last.
+        # ffmpeg 9 does not when the connection is lost: then it is made a plain MP4.
+        assert b"moof" not in run.files[name] or b"mfra" in run.files[name]
 
     @pytest.mark.parametrize("preset", ["best", "mp4", "480p"])
     def test_stopping_it_keeps_it(

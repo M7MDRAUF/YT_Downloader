@@ -476,6 +476,16 @@ def _has_fragment(path: str) -> bool:
         return False
 
 
+def _has_end(path: str) -> bool:
+    """Whether ffmpeg finished the recording: its last box says how long the index is."""
+    try:
+        with open(path, "rb") as file:
+            file.seek(-16, os.SEEK_END)
+            return file.read(8)[4:] == b"mfro"
+    except OSError:
+        return True  # nothing that could be mended
+
+
 # What EngineYDL replaces in yt-dlp. A method that yt-dlp renames would never be
 # called again, without any error, so self_test() looks for each of them.
 _REPLACED = (
@@ -907,12 +917,13 @@ class EngineYDL(yt_dlp.YoutubeDL):
             module.Popen = popen
             if not self._recorded:
                 self._in_pieces.add(name)  # nothing in it to keep
-        if killed and self._recorded:
+        if self._recorded and not _has_end(name):
             self._mend(name)
         return result
 
     def _mend(self, path: str) -> None:
-        """Give a recording the end that a killed ffmpeg did not write.
+        """Give a recording the end that ffmpeg did not write: it was killed, or lost
+        the connection, after which ffmpeg 9 just stops.
 
         Other players do without, but not the one of Windows.
         """

@@ -824,7 +824,11 @@ class TestLiveStream:
         video.segments[2].hold(cancel.set)
         report = fetch(video.url, out, cancel=cancel)
         assert statuses(report) == [SAVED]
-        assert b"mfra" in pathlib.Path(report.items[0].path).read_bytes()
+        recording = pathlib.Path(report.items[0].path)
+        assert b"mfra" in recording.read_bytes()
+        assert engine._has_end(str(recording))
+        recording.write_bytes(recording.read_bytes()[:-16])
+        assert not engine._has_end(str(recording))
 
     def test_in_a_list_it_is_left_out(self, tube: Tube, out: pathlib.Path) -> None:
         # It would go on until the disk is full, and nothing after it be saved.
