@@ -60,28 +60,47 @@ class Splash(Protocol):
 
 def acquire_instance_lock() -> io.TextIOWrapper | None:
     """Try to acquire a single-instance advisory lock. Return the file handle
-    on success, or None if another instance already holds the lock.
+    on success, or None if another instance already holds the lock. Raises
+    OSError if the lock file cannot be used at all (see lock_failure_text).
 
     Taken before the update: two launchers running pip against one
     environment at the same time can corrupt it. The Windows app's first
     start takes it too, before it replaces the environment the app runs from.
     """
+    # Open in write mode; on Windows the file stays locked while open. That is
+    # no obstacle to opening it here: a failure means the folder or the file.
+    lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
     try:
-        # Open in write mode; on Windows the file stays locked while open
-        lock_fh = open(_LOCK_FILE, "w", encoding="utf-8")  # noqa: SIM115
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock(lock_fh)
         lock_fh.write(str(os.getpid()))
         lock_fh.flush()
         return lock_fh
-    except (OSError, ImportError):
-        return None
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            lock_fh.close()
+        if isinstance(exc, (BlockingIOError, PermissionError)):
+            return None  # what flock and msvcrt.locking say of a lock that is held
+        raise
+
+
+def _lock(lock_fh: io.TextIOWrapper) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def lock_failure_text(exc: OSError) -> str:
+    """What to tell the user when acquire_instance_lock raised *exc*."""
+    return (
+        "YouTube Downloader cannot write to its data folder:\n"
+        f"{os.path.dirname(_LOCK_FILE)}\n\n{exc.strerror or exc}\n\n"
+        "Check that you may write to that folder and that the disk is not full."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +401,11 @@ def main(
     """
     args = sys.argv[1:] if argv is None else list(argv)
     repair_marker = _repair_marker()
-    lock = acquire_instance_lock()
+    try:
+        lock = acquire_instance_lock()
+    except OSError as exc:
+        show_message("YouTube Downloader could not start", lock_failure_text(exc), error=True)
+        return 1
     if lock is None:
         show_message(
             "Already Running", "Another instance of YouTube Downloader is already running."
