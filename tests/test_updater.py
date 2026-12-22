@@ -1818,6 +1818,42 @@ class TestSelfTest:
         tests = [call.cmd for call in pip.calls if call.kind == "self-test"]
         assert tests == [[sys.executable, "-P", "-c", updater._SELF_TEST]]
 
+    @pytest.mark.parametrize(
+        ("timeouts", "outcome", "version"),
+        [(1, Outcome.UPDATED, "2026.8.19"), (2, Outcome.ROLLED_BACK, "2026.6.9")],
+    )
+    def test_one_that_timed_out_is_run_once_more(
+        self, timeouts: int, outcome: Outcome, version: str
+    ) -> None:
+        # The first run after an update compiles everything it imports, which
+        # can take a slow PC longer than the time there is. The second does not.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        left = [True] * timeouts
+
+        def runner(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel, stop_when)
+            if pip.calls[-1].kind == "self-test" and left:
+                left.pop()
+                return CommandResult(returncode=1, stdout="", stderr="", timed_out=True)
+            return result
+
+        assert run_update(pip, runner=runner).outcome is outcome
+        assert pip.installed == {"yt-dlp": version}
+
+    def test_one_that_failed_is_not_run_again(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        assert run_update(pip).outcome is Outcome.ROLLED_BACK
+        assert pip.kinds()[-4:] == ["install", "self-test", "install", "self-test"]
+
     def test_script_uses_the_apps_own_options(self) -> None:
         assert (pathlib.Path(updater._APP_DIR) / "download.py").is_file()
         assert repr(updater._APP_DIR) in updater._SELF_TEST

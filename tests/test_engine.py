@@ -4,10 +4,13 @@ yt-dlp is the real one, on the local stand-in for YouTube (tests/media.py).
 What the window and the command make of it is in tests/test_journeys.py.
 """
 
+import errno
+import importlib.util
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -175,6 +178,16 @@ class TestReport:
         assert report.items[2].url == listing.url
         assert report.items[2].title == "Course"
         assert "stopped listing" in report.items[2].reason
+        assert "If this keeps happening" in report.items[2].reason
+
+    def test_a_video_whose_own_page_is_incomplete_is_not_the_list(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        # The same words, from the extractor of a single video.
+        videos = [tube.video(f"Lesson {n}", progressive(f"{n}")) for n in range(3)]
+        videos[1].page_incomplete = True
+        report = fetch(tube.playlist("Course", videos).url, out, playlist=True)
+        assert statuses(report) == [SAVED] * 3
 
     def test_the_same_warning_before_the_list_began_is_no_reason(
         self, tube: Tube, out: pathlib.Path
@@ -360,6 +373,27 @@ class TestExpiredAddress:
         assert tube.names({path.name: path.read_bytes()}) == ["first"]
         assert tube.extracted == [video.id, video.id]
         assert tube.requests.count(media.path) == 5  # one refused, none repeated
+
+    @pytest.mark.parametrize("change", [{"format_id": "other"}, {"filesize": 900_000}])
+    def test_another_file_does_not_continue_the_first(
+        self, tube: Tube, out: pathlib.Path, change: dict[str, Any]
+    ) -> None:
+        # Both would be called "Intro [id] 360p.mp4".
+        tube.ydl_params["http_chunk_size"] = 300_000
+        video = tube.video("Intro", progressive("first", size=1_000_000))
+        other = tube.video("Other", progressive("second", size=900_000))
+        video.formats[0]["filesize"] = 1_000_000
+        (media,) = video.media
+
+        def expire() -> None:
+            media.status = 403
+            video.formats[0].update(url=other.formats[0]["url"], **change)
+
+        media.hold(expire, after=100_000)
+        report = fetch(video.url, out)
+        assert statuses(report) == [SAVED]
+        path = pathlib.Path(report.items[0].path)
+        assert tube.names({path.name: path.read_bytes()}) == ["second"]
 
     def test_the_list_of_segments_of_a_stream_expires_too(
         self, tube: Tube, out: pathlib.Path
@@ -909,6 +943,20 @@ class TestSponsorBlock:
         assert "only cut out of new downloads" in warning
         assert "subtitles" not in warning
 
+    def test_after_a_cancel_the_user_hears_how_to_get_it_cut(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        # The video is whole by then, so it is kept, but it is not cut.
+        cancel = threading.Event()
+        video = tube.video("Intro", progressive("first"))
+        events = Listener(on_step=lambda _name: cancel.set())
+        report = fetch(video.url, out, sponsorblock=True, events=events, cancel=cancel)
+        assert report.cancelled
+        assert files(out) == [f"Intro [{video.id}] 360p.mp4"]
+        report = fetch(video.url, out, sponsorblock=True)
+        assert statuses(report) == [PRESENT]
+        assert "delete its file first" in report.items[0].warnings[0]
+
     def test_new_subtitles_beside_it_may_not_match(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -976,6 +1024,9 @@ class TestSubtitles:
         )
 
 
+_FROM_NAMED = "ar-en-j3PyPqV-e1s"
+
+
 class TestSubtitleLanguages:
     # As YouTube lists them: a translation into every language, of the
     # automatic captions ("ar") and of every real track ("ar-en-US").
@@ -1013,6 +1064,9 @@ class TestSubtitleLanguages:
             (("de", "en-GB"), {"en-GB": "en-GB", "ar": "ar-en-GB"}),
             (("fr", "de"), {"en": "en-fr", "ar": "ar-fr"}),
             ((), {}),
+            # The uploader gave these tracks a name, which YouTube adds as an ID.
+            (("en-j3PyPqV-e1s", "en-eEY6OEpapPo"), {"en": "en-j3PyPqV-e1s", "ar": _FROM_NAMED}),
+            (("en-j3PyPqV-e1s", "en-US"), {"en-US": "en-US", "ar": _FROM_NAMED}),
             # "ar!": there are automatic Arabic captions as well.
             (("de", "ar!"), {"en": "en-de", "ar": "ar"}),
         ],
@@ -1031,6 +1085,21 @@ class TestSubtitleLanguages:
             {key: [{"ext": "srt", "url": key}] for key in (*plain, *translations)},
         )
         assert {key: track["url"] for key, track in (chosen or {}).items()} == expected
+
+    def test_a_named_track_is_saved_under_the_plain_code(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video(
+            "Intro",
+            progressive("first"),
+            subtitles={"en-j3PyPqV-e1s": "with a name"},
+            automatic={"en": "automatic", "ar": "automatic too"},
+        )
+        report = fetch(video.url, out, subtitles=True)
+        assert report.items[0].warnings == ()
+        name = f"Intro [{video.id}] 360p"
+        assert files(out) == [f"{name}.ar.srt", f"{name}.en.srt", f"{name}.mp4"]
+        assert "with a name" in (out / f"{name}.en.srt").read_text()
 
     def test_a_translation_is_saved_under_the_plain_code(
         self, tube: Tube, out: pathlib.Path
@@ -1226,11 +1295,50 @@ class TestAnotherCopy:
         finally:
             release()
 
-    def test_without_a_place_for_the_claims_it_downloads_all_the_same(
+    @staticmethod
+    def _no_temporary_folder() -> str:
+        raise FileNotFoundError(2, "No usable temporary directory found")
+
+    def test_without_a_temporary_folder_it_downloads_all_the_same(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(engine, "_CLAIMS", str(out / "missing" / "claims"))
+        monkeypatch.setattr(tempfile, "gettempdir", self._no_temporary_folder)
         assert statuses(fetch(tube.video("Intro", progressive("first")).url, out)) == [SAVED]
+
+    def test_nor_does_that_stop_the_app_from_opening(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(tempfile, "gettempdir", self._no_temporary_folder)
+        spec = importlib.util.spec_from_file_location("engine_copy", engine.__file__)
+        assert spec is not None
+        assert spec.loader is not None
+        copy = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, "engine_copy", copy)  # dataclasses look there
+        spec.loader.exec_module(copy)
+
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [
+            # What msvcrt.locking and fcntl.lockf say of a byte that is taken.
+            (PermissionError(errno.EACCES, "Permission denied"), FAILED),
+            (BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"), FAILED),
+            # And what a network folder says that has no locks.
+            (OSError(errno.ENOLCK, "No locks available"), SAVED),
+            (OSError(errno.EINVAL, "Invalid argument"), SAVED),
+        ],
+    )
+    def test_only_a_taken_byte_means_another_copy(
+        self,
+        tube: Tube,
+        out: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error: OSError,
+        status: ItemStatus,
+    ) -> None:
+        def lock_byte(*_args: Any) -> None:
+            raise error
+
+        monkeypatch.setattr(engine, "_lock_byte", lock_byte)
+        report = fetch(tube.video("Intro", progressive("first")).url, out)
+        assert statuses(report) == [status]
 
 
 class TestNewerYtDlp:
@@ -1278,6 +1386,7 @@ class TestSelfTest:
     @pytest.fixture(autouse=True)
     def _own_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("no_proxy", "set by the test")
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)  # between its attempts
 
     def test_passes(self, capfd: pytest.CaptureFixture[str]) -> None:
         engine.self_test()
@@ -1292,6 +1401,34 @@ class TestSelfTest:
         monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", lambda *_a, **_k: (True, True))
         with pytest.raises(RuntimeError, match="without a file"):
             engine.self_test()
+
+    def test_a_virus_scanner_is_not_yt_dlps_fault(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # It holds the finished file for longer than yt-dlp tries to rename it,
+        # and once more in the second attempt.
+        real = os.replace
+        refused: list[Any] = []
+
+        def replace(source: Any, target: Any) -> None:
+            if str(source).endswith(".part") and len(refused) < 8:
+                refused.append(source)
+                raise PermissionError(13, "in use")
+            real(source, target)
+
+        monkeypatch.setattr(os, "replace", replace)
+        engine.self_test()
+        assert len(refused) == 8
+
+    def test_it_gives_up_after_three_attempts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        attempts: list[str] = []
+
+        def dl(_self: Any, name: str, *_args: Any, **_kwargs: Any) -> tuple[bool, bool]:
+            attempts.append(name)
+            return True, True
+
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", dl)
+        with pytest.raises(RuntimeError, match="without a file"):
+            engine.self_test()
+        assert len(attempts) == 3
 
     def test_an_error_nobody_hears_of(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(yt_dlp.YoutubeDL, "report_error", lambda *_a, **_k: None)

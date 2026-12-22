@@ -281,6 +281,7 @@ class Video:
     segments: list[Route] = field(default_factory=list)  # of its HLS stream
     subtitles: dict[str, Route] = field(default_factory=dict)  # by language
     automatic: dict[str, Route] = field(default_factory=dict)  # captions made by YouTube
+    page_incomplete: bool = False  # what is around the video, which yt-dlp can do without
 
     @property
     def url(self) -> str:
@@ -466,6 +467,8 @@ class YoutubeIE(InfoExtractor):
         self._download_webpage(self.tube.address(video.player), video_id, "Downloading player")
         if video.unavailable:
             raise ExtractorError(video.unavailable, expected=True, video_id=video_id)
+        if video.page_incomplete:
+            _warn_of_incomplete_data(self)
         return {
             "id": video_id,
             "title": video.title,
@@ -483,6 +486,12 @@ class YoutubeIE(InfoExtractor):
             language: [{"url": self.tube.address(route), "ext": "srt", "impersonate": True}]
             for language, route in routes.items()
         }
+
+
+def _warn_of_incomplete_data(extractor: Any) -> None:
+    """What yt-dlp does with an answer that is incomplete however often it asks."""
+    for retry in extractor.RetryManager(fatal=False):
+        retry.error = ExtractorError("Incomplete data received", expected=True)
 
 
 class YoutubeTabIE(InfoExtractor):
@@ -509,12 +518,8 @@ class YoutubeTabIE(InfoExtractor):
     def _entries(self, listing: Listing) -> Iterator[dict[str, Any]]:
         for number, video in enumerate(listing.videos()):
             if number == listing.breaks_off_after:
-                # What the real extractor does with a page that is incomplete
-                # however often it asks: a warning, and no more entries.
-                attempts: Any = self.RetryManager
-                for retry in attempts(fatal=False):
-                    retry.error = ExtractorError("Incomplete data received", expected=True)
-                return
+                _warn_of_incomplete_data(self)
+                return  # as if this had been the end
             yield self._entry(video)
 
     @staticmethod

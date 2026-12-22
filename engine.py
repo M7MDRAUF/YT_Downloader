@@ -280,25 +280,26 @@ def _remove_pieces(name: str) -> None:
         _remove(path)
 
 
-# One byte of this file stands for each video being downloaded. So nothing is
-# left beside the videos, and the claim of a copy that crashed ends with it.
-_CLAIMS = os.path.join(tempfile.gettempdir(), "yt-downloader-claims.lock")
-
-
 def _claim(path: str) -> Callable[[], None] | None:
     """Keep other copies of the app off the video that ends up at *path*.
 
     There is one window, but the command can run beside it, and both would
     write to the same unfinished files. Returns what gives the video free
     again, or None if another copy has it.
+
+    One byte of a file in the temporary folder stands for each video. So
+    nothing is left beside it, and the claim of a copy that crashed ends with
+    it. Where that file cannot be used, a download without a claim is better
+    than none.
     """
     name = os.path.normcase(os.path.abspath(path))
     digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).digest()
     offset = int.from_bytes(digest[:4], "big") >> 1  # msvcrt takes 31 bits
     try:
-        handle = os.open(_CLAIMS, os.O_RDWR | os.O_CREAT, 0o600)
+        file = os.path.join(tempfile.gettempdir(), "yt-downloader-claims.lock")
+        handle = os.open(file, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
-        return lambda: None  # better without a claim than not at all
+        return lambda: None
 
     def release() -> None:
         with contextlib.suppress(OSError):
@@ -307,9 +308,11 @@ def _claim(path: str) -> Callable[[], None] | None:
 
     try:
         _lock_byte(handle, offset, True)
-    except OSError:
+    except (BlockingIOError, PermissionError):  # what lockf and locking() say of a taken byte
         os.close(handle)
         return None
+    except OSError:  # say, a folder on a network that has no locks
+        pass
     return release
 
 
@@ -334,7 +337,10 @@ def _lock_byte(handle: int, offset: int, lock: bool) -> None:
 _BROKE_OFF_RE = re.compile(r"Incomplete data received.*Giving up", re.IGNORECASE | re.DOTALL)
 _SPONSOR_STEPS = (SponsorBlockPP, ModifyChaptersPP)
 _CLAIMED = "Another copy of the app is already downloading this video."
-_LIST_BROKE_OFF = "YouTube stopped listing early, so videos may be missing. Retry to get the rest."
+_LIST_BROKE_OFF = (
+    "YouTube stopped listing early, so videos may be missing. Retry to get the rest. "
+    "If this keeps happening, YouTube is not listing the rest."
+)
 _LIST_WITH_PLAYLISTS_OFF = (
     'This link leads to a playlist or channel. Turn on "Download Playlist" (--playlist) '
     "to download its videos."
@@ -398,6 +404,7 @@ class EngineYDL(yt_dlp.YoutubeDL):
         self._release: Callable[[], None] | None = None  # the claim on it
         self._broke_off = False  # the list, before its end
         self._looked_up_again: set[str] = set()  # videos whose address had expired
+        self._begun: dict[str, Any] = {}  # by file name, what that address led to
         self._in_pieces: set[str] = set()  # files that cannot be resumed
         self._to_mp3 = options.format_preset == "audio"
         self._limit = MIX_LIMIT if options.playlist and is_mix_url(url) else None
@@ -519,9 +526,10 @@ class EngineYDL(yt_dlp.YoutubeDL):
 
     def report_warning(self, message: Any, *args: Any, **kwargs: Any) -> None:
         # The only sign that a page of the list did not come: yt-dlp gives up on
-        # it and takes the list for finished. Before the list has begun it is
-        # about something else, that yt-dlp can do without.
-        if self._list_title is not None and _BROKE_OFF_RE.search(str(message)):
+        # it and takes the list for finished. Before the list has begun, or from
+        # one of its videos, it is about something that yt-dlp can do without.
+        reading_list = self._list_title is not None and not self._target.listed
+        if reading_list and _BROKE_OFF_RE.search(str(message)):
             self._broke_off = True
         super().report_warning(message, *args, **kwargs)
 
@@ -592,9 +600,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
             self._settle()
         else:
             if self._present and self._options.sponsorblock:
+                # It may never have been cut: a cancel at that step keeps the video.
                 self._warnings.append(
                     "Sponsor segments are only cut out of new downloads"
                     + (", so the new subtitles may not match" if self._new_subtitles else "")
+                    + ". To have a video cut that is already there, delete its file first."
                 )
             status = ItemStatus.PRESENT if self._present else ItemStatus.SAVED
             self.items.append(ItemResult(status, title, url, final, warnings=tuple(self._warnings)))
@@ -621,9 +631,13 @@ class EngineYDL(yt_dlp.YoutubeDL):
         names = [fmt["filepath"] for fmt in formats if fmt.get("filepath")] or [name]
         downloader: Any = get_suitable_downloader(info, self.params)
         in_pieces = subtitle or (downloader is not None and issubclass(downloader, FragmentFD))
+        this = [(fmt.get("format_id"), fmt.get("filesize")) for fmt in formats]
         for each in names:
             if in_pieces or os.path.exists(f"{each}.ytdl"):
                 _remove_pieces(each)
+            elif self._begun.pop(each, this) != this:
+                # Looked up again, it is another file, with the same name.
+                _remove(f"{each}.part")
         if in_pieces:
             self._in_pieces.update(names)
 
@@ -637,6 +651,7 @@ class EngineYDL(yt_dlp.YoutubeDL):
                 self.add_problem(exc)
                 result = (False, True)
             elif self._may_have_expired(exc):
+                self._begun = dict.fromkeys(names, this)
                 raise ReExtractInfo("The address of the video has expired", expected=True) from exc
             else:
                 raise
@@ -694,11 +709,19 @@ class EngineYDL(yt_dlp.YoutubeDL):
 
         Real subtitles, or else the automatic captions, or else a translation
         by YouTube of the real ones in another language. That is listed as
-        "ar-en", Arabic from English, and is given the plain code here.
+        "ar-en", Arabic from English, and is given the plain code here. So is a
+        real track the uploader gave a name, listed as "en-j3PyPqV-e1s", if
+        there is no other: the options ask for languages and regions only.
         """
-        real = list(normal_subtitles or ())
+        subtitles = dict(normal_subtitles or {})
+        real = list(subtitles)
         spoken = {_language(track) for track in real}
         captions = dict(automatic_captions or {})
+        wanted = self.params.get("subtitleslangs") or ()
+        for code in spoken.intersection(SUBTITLE_LANGUAGES):
+            tracks = [track for track in real if _language(track) == code]
+            if not any(re.fullmatch(lang, key, re.I) for lang in wanted for key in tracks):
+                subtitles[code] = subtitles[tracks[0]]
         automatic = {key: value for key, value in captions.items() if _language(key) not in spoken}
         # From English if possible, as most translations are made from it.
         sources = sorted(real, key=lambda track: _language(track) != "en")
@@ -706,7 +729,7 @@ class EngineYDL(yt_dlp.YoutubeDL):
             translated = [f"{code}-{track}" for track in sources if f"{code}-{track}" in captions]
             if code not in spoken and translated:
                 automatic.setdefault(code, captions[translated[0]])
-        return super().process_subtitles(video_id, normal_subtitles, automatic, *args, **kwargs)
+        return super().process_subtitles(video_id, subtitles, automatic, *args, **kwargs)
 
     def _warn_of_subtitles(self, name: str, reported: list[str]) -> None:
         code = _language(name.split(".")[-2])  # "Title [id].en-US.srt"
@@ -877,8 +900,6 @@ def self_test() -> None:
     Python can do that (a firewall, a full disk) yt-dlp is not to blame, and
     the test is left out.
     """
-    import urllib.request
-
     gone = [name for name in _REPLACED if not callable(getattr(yt_dlp.YoutubeDL, name, None))]
     if gone:
         raise RuntimeError(f"yt-dlp no longer has {', '.join(gone)}")
@@ -886,26 +907,41 @@ def self_test() -> None:
     # For yt-dlp: a proxy could not reach this machine. The process that runs
     # this does nothing else.
     os.environ["no_proxy"] = "127.0.0.1"
+    for pause in (0.5, 2, None):
+        try:
+            _try_downloads()
+            return
+        except OSError as exc:
+            print(f"download not checked: {exc!r}", file=sys.stderr)
+            return
+        except RuntimeError:
+            # Undoing an update is worth being sure: a virus scanner can hold
+            # the file for longer than yt-dlp tries to rename it.
+            if pause is None:
+                raise
+            time.sleep(pause)
+
+
+def _try_downloads() -> None:
+    """One attempt of self_test(). OSError: this machine is not up to it."""
+    import urllib.request
+
     body = bytes(range(256)) * 64
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     said = io.StringIO()  # yt-dlp's own words, only of use in a failure
-    try:
-        with (
-            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder,
-            _serving(body) as address,
-        ):
-            with direct.open(f"{address}/video.mp4", timeout=10) as answer:
-                pathlib.Path(folder, "without yt-dlp").write_bytes(answer.read())
-            options, never = DownloadOptions(folder), threading.Event()
-            with contextlib.redirect_stderr(said):
-                saved, missing = (
-                    download_url(f"{address}/{name}.mp4", options, _Nobody(), never).items[0]
-                    for name in ("video", "missing")
-                )
-            content = pathlib.Path(saved.path).read_bytes() if saved.path else b""
-    except OSError as exc:
-        print(f"download not checked: {exc!r}", file=sys.stderr)
-        return
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder,
+        _serving(body) as address,
+    ):
+        with direct.open(f"{address}/video.mp4", timeout=10) as answer:
+            pathlib.Path(folder, "without yt-dlp").write_bytes(answer.read())
+        options, never = DownloadOptions(folder), threading.Event()
+        with contextlib.redirect_stderr(said):
+            saved, missing = (
+                download_url(f"{address}/{name}.mp4", options, _Nobody(), never).items[0]
+                for name in ("video", "missing")
+            )
+        content = pathlib.Path(saved.path).read_bytes() if saved.path else b""
     if saved.status is not ItemStatus.SAVED or content != body:
         raise RuntimeError(f"A download failed: {saved}\n{said.getvalue()}")
     if missing.status is not ItemStatus.FAILED or "404" not in missing.reason:

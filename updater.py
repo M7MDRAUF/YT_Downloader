@@ -1201,7 +1201,12 @@ def _self_test(run: _Run) -> bool:
     """Try the app's own options and a download on the installed yt-dlp, in a
     fresh interpreter (see _self_test_script)."""
     cmd = [sys.executable, "-P", "-c", _SELF_TEST]
-    return run.command("self-test", cmd, SELF_TEST_TIMEOUT).ok
+    result = run.command("self-test", cmd, SELF_TEST_TIMEOUT)
+    if result.timed_out:
+        # On a slow PC the first import after an update, which compiles
+        # everything, can take that long. The second finds it done.
+        result = run.command("self-test", cmd, SELF_TEST_TIMEOUT)
+    return result.ok
 
 
 def _is_yt_dlp(name: str) -> bool:
