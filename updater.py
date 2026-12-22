@@ -42,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -78,6 +79,11 @@ INSTALL_TIMEOUT = 900.0
 # The first import after an upgrade compiles every .pyc, which is slow on a
 # synced folder (OneDrive) or a cold disk.
 SELF_TEST_TIMEOUT = 120.0
+
+# The app's own releases (see newer_app_release).
+_RELEASE_API = "https://api.github.com/repos/M7MDRAUF/YT_Downloader/releases/latest"
+_RELEASE_PAGE_RE = re.compile(r"https://github\.com/M7MDRAUF/YT_Downloader/[\w./+-]*", re.ASCII)
+_RELEASE_CHECK_SECONDS = 24 * 60 * 60.0
 
 _POLL_SECONDS = 0.1
 
@@ -949,6 +955,70 @@ def _pip_error(result: CommandResult) -> str:
     text = errors[0] if errors else lines[-1] if lines else f"exit code {result.returncode}"
     text = text.removeprefix("ERROR:").strip()
     return text if len(text) <= 200 else text[:197] + "..."
+
+
+# ---------------------------------------------------------------------------
+# New versions of the app itself
+# ---------------------------------------------------------------------------
+
+
+def _fetch_latest_release() -> Any:
+    """GitHub's description of the latest release. The request carries nothing
+    about the user, nor which version they run."""
+    request = urllib.request.Request(
+        _RELEASE_API,
+        headers={"User-Agent": "YT-Downloader", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310
+        return json.loads(response.read(1_000_000))
+
+
+def newer_app_release(
+    state_path: str | None = _DEFAULT_PATH,
+    *,
+    fetch: Callable[[], Any] = _fetch_latest_release,
+    now: Callable[[], float] = time.time,
+) -> tuple[str, str] | None:
+    """(version, page address) of a release newer than this one, else None.
+
+    Asks GitHub at most once a day, failures included, and remembers the answer
+    in the state file. Never raises, but may take seconds: call it from a
+    worker thread, after the update, and not when updates are switched off.
+    """
+    state = _State(STATE_FILE if state_path is _DEFAULT_PATH else state_path)
+    try:
+        known = state.data.get("app_release")
+        if not isinstance(known, dict) or not isinstance(known.get("checked"), int | float):
+            known = {"checked": float("-inf")}
+        if not 0 <= now() - known["checked"] < _RELEASE_CHECK_SECONDS:
+            # On record before asking: without a file to remember it in, the
+            # app would ask at every start.
+            state.data["app_release"] = known = {**known, "checked": now()}
+            if not state.save():
+                return None
+            release = fetch()
+            version = str(release["tag_name"]).removeprefix("v")
+            state.data["app_release"] = known = {
+                **known,
+                "version": version,
+                "url": str(release["html_url"]),
+            }
+            state.save()
+        version, url = known["version"], known["url"]
+        newer = _release_number(version) > _release_number(__version__)
+        # The app opens this address: only ever a page of its own project.
+        ours = _RELEASE_PAGE_RE.fullmatch(url) is not None and ".." not in url
+        return (version, url) if newer and ours else None
+    except Exception:  # no news: offline, an answer or a record that makes no sense
+        return None
+
+
+def _release_number(version: str) -> tuple[int, ...]:
+    """ "1.10.0" as (1, 10), so that versions compare by number. ValueError for
+    anything but a final release."""
+    if not re.fullmatch(r"\d+(\.\d+)*", version, re.ASCII):
+        raise ValueError(f"not a release number: {version!r}")
+    return tuple(int(part) for part in re.sub(r"(\.0+)+$", "", version).split("."))
 
 
 class _UpdateLog:

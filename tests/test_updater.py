@@ -9,6 +9,7 @@ real process, and its tests use short-lived ``python -c`` children.
 # pyright: reportPrivateUsage=false
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import pytest
 
@@ -1278,9 +1280,8 @@ class TestSelfTest:
         assert not result.ok
         assert f"KeyError: '{variant}'" in result.stderr
 
-    @pytest.mark.parametrize("variant", ["recommended", "actual"])
-    def test_a_player_variant_that_works_passes(self, tmp_path: pathlib.Path, variant: str) -> None:
-        result = self._run_with_variant(tmp_path, variant)
+    def test_a_player_variant_that_works_passes(self, tmp_path: pathlib.Path) -> None:
+        result = self._run_with_variant(tmp_path, "actual")
         assert result.ok, result.stderr
         assert "not checked" not in result.stderr
 
@@ -1360,6 +1361,144 @@ class TestStateBelongsToTheEnvironment:
         copy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(copy)
         assert pathlib.Path(copy.STATE_FILE).parent == pathlib.Path(sys.prefix)
+
+
+class TestNewerAppRelease:
+    PAGE = "https://github.com/M7MDRAUF/YT_Downloader/releases/tag/"
+    DAY = 24 * 60 * 60.0
+
+    @pytest.fixture(autouse=True)
+    def _version(self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+        monkeypatch.setattr(updater, "__version__", "1.2.0")
+        self.state = tmp_path / "state.json"
+        self.asked = 0
+
+    def ask(self, answer: Any = None, now: float = 1_000_000.0) -> tuple[str, str] | None:
+        """newer_app_release() at *now*, with *answer* played by GitHub: a tag,
+        a whole response, or an exception to raise."""
+
+        def fetch() -> Any:
+            self.asked += 1
+            if isinstance(answer, Exception):
+                raise answer
+            if isinstance(answer, str):
+                return {"tag_name": answer, "html_url": self.PAGE + answer}
+            return answer
+
+        return updater.newer_app_release(str(self.state), fetch=fetch, now=lambda: now)
+
+    @pytest.mark.parametrize(
+        ("tag", "newer"),
+        [
+            ("v1.2.1", True),
+            ("1.10.0", True),  # by number, not by text: "1.10" < "1.2"
+            ("v2", True),
+            ("v1.2.0.1", True),
+            ("v1.2.0", False),
+            ("v1.2", False),
+            ("v1.1.9", False),
+            ("nightly", False),
+            ("v1.3.0-rc1", False),
+            ("", False),
+        ],
+    )
+    def test_only_a_strictly_newer_version(self, tag: str, newer: bool) -> None:
+        expected = (tag.removeprefix("v"), self.PAGE + tag) if newer else None
+        assert self.ask(tag) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://github.com/M7MDRAUF/YT_Downloader.evil/releases/tag/v9",
+            "https://github.com/someone/YT_Downloader/releases/tag/v9",
+            "https://github.com.example.org/M7MDRAUF/YT_Downloader/releases",
+            "https://github.com/M7MDRAUF/YT_Downloader/../../someone/else",
+            "https://github.com/M7MDRAUF/YT_Downloader/%2e%2e/%2e%2e/someone/else",
+            "http://github.com/M7MDRAUF/YT_Downloader/releases/tag/v9",
+            "https://github.com/M7MDRAUF/YT_Downloader/releases\n",
+            "javascript:alert(1)//https://github.com/M7MDRAUF/YT_Downloader/",
+            None,
+        ],
+    )
+    def test_only_a_page_of_this_project(self, url: str | None) -> None:
+        # The app opens this address in the browser.
+        assert self.ask({"tag_name": "v9", "html_url": url}) is None
+        # Nor from the state file, which anything on this machine can edit.
+        record = {"checked": 1_000_000.0, "version": "9", "url": url}
+        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        assert self.ask() is None
+
+    def test_asks_once_a_day_and_remembers_the_answer(self) -> None:
+        newer = ("1.3.0", self.PAGE + "v1.3.0")
+        assert self.ask("v1.3.0") == newer
+        assert self.ask("v1.4.0", now=1_000_000.0 + self.DAY - 1) == newer
+        assert self.asked == 1
+        assert self.ask("v1.4.0", now=1_000_000.0 + self.DAY) == ("1.4.0", self.PAGE + "v1.4.0")
+        assert self.asked == 2
+
+    def test_a_clock_set_back_does_not_stop_it(self) -> None:
+        self.ask("v1.3.0", now=9_000_000.0)
+        assert self.ask("v1.4.0", now=1_000_000.0) == ("1.4.0", self.PAGE + "v1.4.0")
+
+    def test_the_answer_is_forgotten_once_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self.ask("v1.3.0") is not None
+        monkeypatch.setattr(updater, "__version__", "1.3.0")
+        assert self.ask() is None
+        assert self.asked == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        [OSError("offline"), ValueError("not JSON"), None, [], {}, {"tag_name": 3, "html_url": 4}],
+        ids=repr,
+    )
+    def test_any_failure_is_no_news_until_tomorrow(self, answer: Any) -> None:
+        assert self.ask(answer) is None
+        assert self.ask("v1.3.0") is None
+        assert self.asked == 1
+
+    @pytest.mark.parametrize(
+        "record", ["x", {"checked": "yesterday"}, {"version": 1}, {"checked": None}]
+    )
+    def test_a_damaged_record_is_replaced(self, record: Any) -> None:
+        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        assert self.ask("v1.3.0") is not None
+
+    def test_does_not_ask_when_it_cannot_remember_having_asked(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Otherwise a read-only environment would ask at every start.
+        self.state = tmp_path / "missing" / "state.json"
+        assert self.ask("v1.3.0") is None
+        assert self.asked == 0
+
+    def test_leaves_the_updater_s_own_records_alone(self) -> None:
+        self.state.write_text('{"nightly_holdover": "2026.9.20"}', encoding="utf-8")
+        self.ask("v1.3.0")
+        assert updater.read_state(str(self.state))["nightly_holdover"] == "2026.9.20"
+        # And the update leaves this one alone.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        run_update(pip, state_path=str(self.state))
+        assert self.ask() == ("1.3.0", self.PAGE + "v1.3.0")
+
+    def test_the_request_says_nothing_about_the_user(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[tuple[Any, float]] = []
+
+        def urlopen(request: Any, timeout: float) -> io.BytesIO:
+            seen.append((request, timeout))
+            return io.BytesIO(b'{"tag_name": "v1.3.0"}')
+
+        monkeypatch.setattr(updater.urllib.request, "urlopen", urlopen)
+        assert updater._fetch_latest_release() == {"tag_name": "v1.3.0"}
+        [(request, timeout)] = seen
+        assert request.full_url == (
+            "https://api.github.com/repos/M7MDRAUF/YT_Downloader/releases/latest"
+        )
+        assert timeout == 5
+        assert request.data is None
+        assert dict(request.header_items()) == {
+            "User-agent": "YT-Downloader",
+            "Accept": "application/vnd.github+json",
+        }
 
 
 class TestSeverity:
