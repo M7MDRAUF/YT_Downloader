@@ -101,6 +101,7 @@ _SKIP_DIRS = {
     "lib/turtledemo",
 }
 _SKIP_FILES = {"news.txt"}
+_INSTALLER = re.compile(r"python-\d[^/]*\.exe")  # which GitHub leaves beside its Python
 _SKIP_DLL_PREFIXES = ("_test", "_ctypes_test", "xxlimited", "xxsubtype")
 
 # What the app needs from the trimmed runtime: tkinter with its Tcl library
@@ -122,7 +123,7 @@ def runtime_files(home: str) -> Iterator[tuple[str, str]]:
         for name in filenames:
             rel = _join(rel_dir, name)
             lower = rel.lower()
-            if lower in _SKIP_FILES:
+            if lower in _SKIP_FILES or _INSTALLER.fullmatch(lower):
                 continue
             if lower.startswith("dlls/") and name.lower().startswith(_SKIP_DLL_PREFIXES):
                 continue

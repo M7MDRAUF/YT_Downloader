@@ -47,6 +47,7 @@ def make_python_install(root: pathlib.Path) -> pathlib.Path:
         "Doc/python.chm",
         "include/Python.h",
         "libs/python314.lib",
+        "python-3.14.11-amd64.exe",
         "Scripts/pip.exe",
         "Tools/scripts/untabify.py",
     ]
@@ -98,6 +99,8 @@ class TestRuntimeFiles:
             "Lib/ensurepip/_bundled/pip-26.2.1-py3-none-any.whl",
             "DLLs/_testcapi.pyd",
             "DLLs/_ctypes_test.pyd",
+            # GitHub leaves the installer, 33 MB, beside the Python it installed.
+            "python-3.14.11-amd64.exe",
             "DLLs/xxlimited.pyd",
             "Doc/python.chm",
             "include/Python.h",
