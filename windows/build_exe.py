@@ -11,7 +11,7 @@ The result::
       app/                the app's modules, bootstrap.py and assets/icon.ico
       wheels/             yt-dlp, its dependencies, Deno (x64) and Pillow: an offline first start
       bin/                ffmpeg and ffprobe (x64), which the app finds there (download.py)
-      README.md, LICENSE, THIRD-PARTY-NOTICES.txt
+      README.md, SECURITY.md, LICENSE, THIRD-PARTY-NOTICES.txt
 
 On its first start the app builds a virtual environment in
 ``%LOCALAPPDATA%\\YT_Downloader\\venv`` from ``wheels/`` and from then on keeps it
@@ -408,7 +408,8 @@ def build(out: str, channel: str, make_zip: bool) -> str:
     check_runtime(runtime)
     _copy_app(os.path.join(root, "app"))
     print("- app: modules, bootstrap.py, icon")
-    for path in (os.path.join(REPO, "README.md"), os.path.join(REPO, "LICENSE"), NOTICES):
+    documents = [os.path.join(REPO, name) for name in ("README.md", "SECURITY.md", "LICENSE")]
+    for path in (*documents, NOTICES):  # README.md sends its readers to SECURITY.md
         shutil.copy2(path, root)
     add_ffmpeg(os.path.join(root, "bin"), platform)
     print("- wheels:")

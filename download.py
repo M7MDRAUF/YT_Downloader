@@ -726,7 +726,7 @@ def _run(args: argparse.Namespace) -> int:
 
     if not has_ffmpeg():
         print(
-            "Error: ffmpeg was not found on PATH.\n"
+            "Error: ffmpeg was not found.\n"
             "It is required to merge video+audio, extract MP3, and strip sponsor\n"
             f"segments. {_GET_FFMPEG}"
         )
