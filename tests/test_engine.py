@@ -6,9 +6,11 @@ What the window and the command make of it is in tests/test_journeys.py.
 
 import os
 import pathlib
+import subprocess
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.error import URLError
 
@@ -17,7 +19,7 @@ import yt_dlp
 from yt_dlp.downloader.fragment import FragmentFD
 from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP, FFmpegPostProcessor
 from yt_dlp.postprocessor.modify_chapters import ModifyChaptersPP
-from yt_dlp.utils import PostProcessingError, ThrottledDownload
+from yt_dlp.utils import PostProcessingError
 
 import download
 import engine
@@ -84,6 +86,9 @@ def statuses(report: UrlReport) -> list[ItemStatus]:
 
 def files(out: pathlib.Path) -> list[str]:
     return sorted(path.name for path in out.iterdir())
+
+
+_TAB = {"extractor": "youtube:tab", "extractor_key": "YoutubeTab", "webpage_url": "u"}
 
 
 class TestReport:
@@ -161,6 +166,43 @@ class TestReport:
         assert statuses(report) == [FAILED]
         assert "no videos" in report.items[0].reason
 
+    def test_a_playlist_that_breaks_off(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"{n}")) for n in range(4)]
+        listing = tube.playlist("Course", videos)
+        listing.breaks_off_after = 2
+        report = fetch(listing.url, out, playlist=True)
+        assert statuses(report) == [SAVED, SAVED, FAILED]
+        assert report.items[2].url == listing.url
+        assert report.items[2].title == "Course"
+        assert "stopped listing" in report.items[2].reason
+
+    def test_the_same_warning_before_the_list_began_is_no_reason(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        # Such as about the button that shows unavailable videos: yt-dlp does
+        # without it, and reads the whole list.
+        options = DownloadOptions(str(out), playlist=True)
+        ydl = engine.EngineYDL("https://youtu.be/x", options, Listener(), threading.Event())
+        ydl.report_warning("Incomplete data received. Giving up after 3 retries")
+        ydl.extract_info(tube.playlist("Course", [tube.video("One", progressive("1"))]).url)
+        assert statuses(ydl.finish(cancelled=False)) == [SAVED]
+
+    def test_yt_dlp_still_says_so_in_these_words(
+        self, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The real extractor, with an answer from YouTube that lacks a page."""
+        options = DownloadOptions(str(out), playlist=True)
+        ydl = engine.EngineYDL("https://youtu.be/x", options, Listener(), threading.Event())
+        extractor: Any = ydl.get_info_extractor("YoutubeTab")
+        monkeypatch.setattr(extractor, "_call_api", lambda **_kwargs: {})
+
+        def entries() -> Iterator[dict[str, Any]]:
+            assert extractor._extract_response("PL page 2", {}, check_get_keys="contents") is None
+            yield from ()
+
+        ydl.process_ie_result(extractor.playlist_result(entries(), "PL", "Course") | _TAB)
+        assert "stopped listing" in ydl.finish(cancelled=False).items[0].reason
+
     def test_a_list_with_playlists_off(self, tube: Tube, out: pathlib.Path) -> None:
         videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(3)]
         report = fetch(tube.channel("Studio", videos).url, out)
@@ -206,23 +248,55 @@ class TestNothingIsSavedWithoutAFile:
         assert statuses(fetch(video.url, out)) == [SAVED]
         assert path.read_bytes() == whole
 
-    def test_an_error_beside_a_finished_file(
+    def test_an_error_after_the_download(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        real = yt_dlp.YoutubeDL.dl
+        real = yt_dlp.YoutubeDL.post_process
 
-        def dl(self: Any, *args: Any, **kwargs: Any) -> Any:
-            result = real(self, *args, **kwargs)
+        def post_process(self: Any, *args: Any, **kwargs: Any) -> Any:
             self.report_error("something else went wrong")
-            return result
+            return real(self, *args, **kwargs)
 
-        monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", dl)
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "post_process", post_process)
         report = fetch(tube.video("Intro", progressive("first")).url, out)
         assert statuses(report) == [FAILED]
         assert report.items[0].reason == "something else went wrong"
 
+    def test_an_error_beside_a_missing_file(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp goes on when it cannot give the finished file its name.
+        def dl(self: Any, *_args: Any, **_kwargs: Any) -> tuple[bool, bool]:
+            self.report_error("Unable to rename file: in use")
+            return True, True
+
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", dl)
+        report = fetch(tube.video("Intro", progressive("first")).url, out)
+        assert statuses(report) == [FAILED]
+        assert "Unable to rename" in report.items[0].reason
+
 
 class TestItNeverRaises:
+    def test_when_the_report_cannot_be_made(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def finish(_self: Any, _cancelled: bool) -> None:
+            raise AttributeError("renamed in yt-dlp")
+
+        monkeypatch.setattr(engine.EngineYDL, "finish", finish)
+        report = fetch(tube.video("Intro", progressive("first")).url, out)
+        assert statuses(report) == [SAVED, FAILED]  # what was saved is not forgotten
+        assert "renamed in yt-dlp" in report.items[1].reason
+
+    def test_when_yt_dlp_keeps_its_ffmpeg_versions_elsewhere(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(FFmpegPostProcessor, "_version_cache")
+        video, cancel = tube.video("Intro", progressive("first")), threading.Event()
+        video.page.hold(cancel.set)
+        report = fetch(video.url, out, cancel=cancel)
+        assert (report.cancelled, report.items) == (True, ())
+
     def test_a_folder_that_cannot_be_made(self, tmp_path: pathlib.Path) -> None:
         in_the_way = tmp_path / "videos"
         in_the_way.write_text("a file")
@@ -267,25 +341,59 @@ class TestItNeverRaises:
         )
 
 
-class TestRecovery:
-    def test_expired_addresses_are_looked_up_again(
-        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """yt-dlp does this inside extract_info(). It failed the download when
-        the app called process_info() itself."""
-        real = yt_dlp.YoutubeDL.dl
-        expired = [True]
+class TestExpiredAddress:
+    """YouTube's addresses are good for some hours, and then answer 403."""
 
-        def dl(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if expired.pop() if expired else False:
-                raise ThrottledDownload
-            return real(self, *args, **kwargs)
+    def test_the_video_is_looked_up_again_and_resumed(self, tube: Tube, out: pathlib.Path) -> None:
+        tube.ydl_params["http_chunk_size"] = 300_000
+        video = tube.video("Intro", progressive("first", size=1_000_000))
+        (media,) = video.media
 
-        monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", dl)
-        video = tube.video("Intro", progressive("first"))
+        def expire() -> None:
+            media.status = 403
+            video.page.hold(lambda: setattr(media, "status", 200))
+
+        media.hold(expire, after=100_000)  # during the first of four requests
         report = fetch(video.url, out)
-        assert statuses(report) == [SAVED]
+        assert statuses(report) == [SAVED], report.items[0].reason
+        path = pathlib.Path(report.items[0].path)
+        assert tube.names({path.name: path.read_bytes()}) == ["first"]
         assert tube.extracted == [video.id, video.id]
+        assert tube.requests.count(media.path) == 5  # one refused, none repeated
+
+    def test_the_list_of_segments_of_a_stream_expires_too(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video("Stream", hls("whole", segments=3))
+        (manifest,) = video.media
+        manifest.status = 403
+        manifest.hold(lambda: video.page.hold(lambda: setattr(manifest, "status", 200)))
+        assert statuses(fetch(video.url, out)) == [SAVED]
+
+    def test_only_once(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        video.media[0].status = 403
+        report = fetch(video.url, out)
+        assert statuses(report) == [FAILED]
+        assert "403" in report.items[0].reason
+        assert tube.extracted == [video.id, video.id]
+
+    def test_in_a_playlist_only_that_video(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"{n}")) for n in range(3)]
+        (media,) = videos[1].media
+        media.status = 403
+        media.hold(lambda: videos[1].page.hold(lambda: setattr(media, "status", 200)))
+        report = fetch(tube.playlist("Course", videos).url, out, playlist=True)
+        assert statuses(report) == [SAVED] * 3
+        assert tube.extracted == [videos[n].id for n in (0, 1, 1, 2)]
+
+
+def _convert(_self: Any, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """FFmpegExtractAudioPP.run without ffmpeg."""
+    source = pathlib.Path(info["filepath"])
+    info["filepath"] = str(source.with_suffix(".mp3"))
+    pathlib.Path(info["filepath"]).write_bytes(b"converted")
+    return [str(source)], info
 
 
 class TestFileNames:
@@ -328,13 +436,7 @@ class TestFileNames:
         assert len(name.encode()) < 230
 
     def test_an_mp3_has_no_tag(self, tube: Tube, out: pathlib.Path, monkeypatch: Any) -> None:
-        def run(_self: Any, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
-            source = pathlib.Path(info["filepath"])
-            info["filepath"] = str(source.with_suffix(".mp3"))
-            pathlib.Path(info["filepath"]).write_bytes(b"sound")
-            return [str(source)], info
-
-        monkeypatch.setattr(FFmpegExtractAudioPP, "run", run)
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _convert)
         video = tube.video("Intro", audio_only("sound", b"sound"))
         report = fetch(video.url, out, format_preset="audio")
         assert statuses(report) == [SAVED]
@@ -342,7 +444,8 @@ class TestFileNames:
 
 
 class TestMp3:
-    """ffmpeg writes to the final name from the start."""
+    """ffmpeg writes to the name it is given from the start, so that is not yet
+    the final one."""
 
     def _done(self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path) -> Any:
         video = tube.video("Song", audio_only("sound", real_sound(tmp_path, 440)))
@@ -362,18 +465,56 @@ class TestMp3:
         assert tube.requests.count(video.media[0].path) == 1
 
     @needs_ffmpeg
-    @pytest.mark.parametrize("source", [".m4a", ".webm", ".opus"])
     def test_one_that_was_cut_off_is_made_again(
-        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path, source: str
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path
     ) -> None:
         # As a power cut leaves it: half an MP3, and what it is made from.
         video, mp3 = self._done(tube, tmp_path, out)
         whole = mp3.read_bytes()
-        mp3.write_bytes(whole[: len(whole) // 2])
-        mp3.with_suffix(source).write_bytes(real_sound(tmp_path, 440))
+        mp3.unlink()
+        (out / f"Song [{video.id}].source.mp3").write_bytes(whole[: len(whole) // 2])
+        (out / f"Song [{video.id}].source.m4a").write_bytes(real_sound(tmp_path, 440))
         report = fetch(video.url, out, format_preset="audio")
         assert statuses(report) == [SAVED]
+        assert files(out) == [mp3.name]
         assert len(mp3.read_bytes()) == len(whole)
+        assert tube.requests.count(video.media[0].path) == 1  # the source was reused
+
+    @needs_ffmpeg
+    def test_the_users_own_audio_is_neither_used_nor_deleted(
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path
+    ) -> None:
+        # "Title [id].m4a" is what yt-dlp itself calls it.
+        video = tube.video("Song", audio_only("sound", real_sound(tmp_path, 440)))
+        own = out / f"Song [{video.id}].m4a"
+        out.mkdir()
+        own.write_bytes(b"the user's own")
+        report = fetch(video.url, out, format_preset="audio")
+        assert statuses(report) == [SAVED], report.items[0].reason
+        assert own.read_bytes() == b"the user's own"
+        assert files(out) == [own.name, f"Song [{video.id}].mp3"]
+
+    @pytest.mark.parametrize("beside", [".mp4", ".m4a", ".webm"])
+    def test_a_file_beside_a_finished_one_changes_nothing(
+        self, tube: Tube, out: pathlib.Path, beside: str
+    ) -> None:
+        video = tube.video("Song", audio_only("sound", b"sound"))
+        out.mkdir()
+        mp3, other = (out / f"Song [{video.id}]{ext}" for ext in (".mp3", beside))
+        mp3.write_bytes(b"converted")
+        other.write_bytes(b"the user's own")
+        report = fetch(video.url, out, format_preset="audio")
+        assert statuses(report) == [PRESENT]
+        assert (mp3.read_bytes(), other.read_bytes()) == (b"converted", b"the user's own")
+
+    def test_new_subtitles_get_the_name_of_the_mp3(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _convert)
+        video = tube.video("Song", audio_only("sound", b"sound"), subtitles={"en": "english"})
+        report = fetch(video.url, out, format_preset="audio", subtitles=True)
+        assert statuses(report) == [SAVED]
+        assert files(out) == [f"Song [{video.id}].en.srt", f"Song [{video.id}].mp3"]
 
     def test_subtitles_can_still_be_fetched_for_one(self, tube: Tube, out: pathlib.Path) -> None:
         video = tube.video("Song", audio_only("sound", b"sound"), subtitles={"en": "english"})
@@ -414,7 +555,7 @@ class TestMp3:
         video = tube.video("Song", audio_only("sound", b"sound"))
         report = fetch(video.url, out, format_preset="audio", events=events, cancel=cancel)
         assert report.cancelled
-        assert files(out) == [f"Song [{video.id}].m4a"]  # which the retry converts
+        assert files(out) == [f"Song [{video.id}].source.m4a"]  # which the retry converts
 
     @needs_ffmpeg
     def test_a_cancel_after_the_conversion_keeps_it(
@@ -549,6 +690,42 @@ class TestHoldingFilesOpen:
 
 
 class TestVirusScanner:
+    def test_one_reading_a_segment_does_not_fail_the_video(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real, refusals = os.remove, [1, 2, 3, 4]  # as often as yt-dlp tries
+
+        def remove(path: Any, **kwargs: Any) -> None:
+            if str(path).endswith("-Frag3") and refusals:
+                refusals.pop()
+                raise PermissionError(13, "in use")
+            real(path, **kwargs)
+
+        monkeypatch.setattr(os, "remove", remove)
+        video = tube.video("Stream", hls("whole", segments=6))
+        report = fetch(video.url, out)
+        assert statuses(report) == [SAVED], report.items[0].reason
+        assert "Unable to remove file" in report.items[0].warnings[0]
+        assert files(out) == [f"Stream [{video.id}] 360p.ts"]
+
+    def test_one_reading_the_mp3_does_not_fail_it(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real, refusals = os.replace, [1, 2]
+
+        def replace(source: Any, target: Any) -> None:
+            if str(target).endswith("].mp3") and refusals:
+                refusals.pop()
+                raise PermissionError(13, "in use")
+            real(source, target)
+
+        monkeypatch.setattr(os, "replace", replace)
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _convert)
+        video = tube.video("Song", audio_only("sound", b"sound"))
+        report = fetch(video.url, out, format_preset="audio")
+        assert statuses(report) == [SAVED]
+        assert files(out) == [f"Song [{video.id}].mp3"]
+
     def test_a_file_in_use_for_a_moment_is_removed(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -707,8 +884,71 @@ class TestSponsorBlock:
         assert files(out) == [f"Intro [{video.id}] 360p.mp4"]
         assert tube.names({"": pathlib.Path(report.items[0].path).read_bytes()}) == ["first"]
 
+    @staticmethod
+    def _twice(tube: Tube, out: pathlib.Path, monkeypatch: Any, **options: Any) -> UrlReport:
+        """The same video without cutting, then with it."""
+
+        def run(_self: Any, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+            pathlib.Path(info["filepath"]).write_bytes(b"cut")
+            return [], info
+
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "a", "ar": "b"})
+        first = fetch(video.url, out)
+        whole = pathlib.Path(first.items[0].path).read_bytes()
+        monkeypatch.setattr(ModifyChaptersPP, "run", run)
+        second = fetch(video.url, out, sponsorblock=True, **options)
+        assert statuses(second) == [PRESENT]
+        assert pathlib.Path(second.items[0].path).read_bytes() == whole
+        return second
+
+    def test_a_video_that_was_there_is_not_cut(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Nor is SponsorBlock asked, which the stand-in would complain about.
+        (warning,) = self._twice(tube, out, monkeypatch).items[0].warnings
+        assert "only cut out of new downloads" in warning
+        assert "subtitles" not in warning
+
+    def test_new_subtitles_beside_it_may_not_match(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        report = self._twice(tube, out, monkeypatch, subtitles=True)
+        (warning,) = report.items[0].warnings
+        assert "new subtitles may not match" in warning
+
+    def test_nor_is_a_finished_mp3(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Song", audio_only("sound", b"sound"))
+        out.mkdir()
+        (out / f"Song [{video.id}].mp3").write_bytes(b"converted")
+        report = fetch(video.url, out, format_preset="audio", sponsorblock=True)
+        assert statuses(report) == [PRESENT]
+        assert "only cut out of new downloads" in report.items[0].warnings[0]
+
 
 class TestSubtitles:
+    def test_the_user_hears_nothing_about_impersonation(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "a", "ar": "b"})
+        report = fetch(video.url, out, subtitles=True)
+        assert statuses(report) == [SAVED]
+        assert report.items[0].warnings == ()
+        assert len(files(out)) == 3
+
+    def test_they_never_cost_the_video(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # _write_subtitles is private to yt-dlp, and can be renamed any day.
+        if "_write_subtitles" in vars(engine.EngineYDL):
+            monkeypatch.delattr(engine.EngineYDL, "_write_subtitles")
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "a", "ar": "b"})
+        video.subtitles["en"].status = 429
+        report = fetch(video.url, out, subtitles=True)
+        assert statuses(report) == [SAVED]
+        assert report.items[0].warnings == (
+            "The English subtitles could not be downloaded (HTTP Error 429: Too Many Requests)",
+        )
+
     @pytest.mark.parametrize("status", [404, 429, 503])
     def test_one_that_cannot_be_fetched_is_a_warning(
         self, tube: Tube, out: pathlib.Path, status: int
@@ -764,6 +1004,49 @@ class TestSubtitleLanguages:
             "id", dict.fromkeys(real, tracks), dict.fromkeys(self.AUTOMATIC, tracks)
         )
         assert list(chosen or {}) == expected
+
+    @pytest.mark.parametrize(
+        ("real", "expected"),
+        [
+            # As on YouTube's first video, which nobody speaks clearly in.
+            (("de", "en"), {"en": "en", "ar": "ar-en"}),
+            (("de", "en-GB"), {"en-GB": "en-GB", "ar": "ar-en-GB"}),
+            (("fr", "de"), {"en": "en-fr", "ar": "ar-fr"}),
+            ((), {}),
+            # "ar!": there are automatic Arabic captions as well.
+            (("de", "ar!"), {"en": "en-de", "ar": "ar"}),
+        ],
+    )
+    def test_a_translation_when_there_is_nothing_else(
+        self, out: pathlib.Path, real: tuple[str, ...], expected: dict[str, str]
+    ) -> None:
+        options = DownloadOptions(str(out), subtitles=True)
+        ydl = engine.EngineYDL("https://youtu.be/x", options, Listener(), threading.Event())
+        plain = [key.rstrip("!") for key in real if key.endswith("!")]
+        real = tuple(key for key in real if not key.endswith("!"))
+        translations = [f"{into}-{track}" for track in real for into in ("en", "ar", "fr")]
+        chosen: Any = ydl.process_subtitles(
+            "id",
+            {key: [{"ext": "srt", "url": key}] for key in real},
+            {key: [{"ext": "srt", "url": key}] for key in (*plain, *translations)},
+        )
+        assert {key: track["url"] for key, track in (chosen or {}).items()} == expected
+
+    def test_a_translation_is_saved_under_the_plain_code(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video(
+            "Intro",
+            progressive("first"),
+            subtitles={"en": "english", "de": "german"},
+            automatic={"ar-de": "from german", "ar-en": "from english", "de-en": "other"},
+        )
+        report = fetch(video.url, out, subtitles=True)
+        assert statuses(report) == [SAVED]
+        assert report.items[0].warnings == ()
+        name = f"Intro [{video.id}] 360p"
+        assert files(out) == [f"{name}.ar.srt", f"{name}.en.srt", f"{name}.mp4"]
+        assert "from english" in (out / f"{name}.ar.srt").read_text()
 
 
 class TestOptions:
@@ -898,6 +1181,132 @@ class TestFriendlyError:
         assert result.startswith(_BROKEN_HINT)
         assert len(result) <= 300
         assert result.endswith("...)")
+
+
+class TestAnotherCopy:
+    """The command beside the window, or two of the command."""
+
+    HOLD = (
+        "import sys, engine\n"
+        "release = engine._claim(sys.argv[1])\n"
+        "print('claimed', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+
+    def test_one_video_is_downloaded_by_one_of_them(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        path = out / f"Intro [{video.id}] 360p.mp4"
+        app = str(pathlib.Path(engine.__file__).parent)
+        other = subprocess.Popen(
+            [sys.executable, "-c", self.HOLD, str(path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "PYTHONPATH": app},
+        )
+        try:
+            assert other.stdout is not None
+            assert other.stdout.readline().strip() == b"claimed"
+            report = fetch(video.url, out)
+            assert statuses(report) == [FAILED]
+            assert "already downloading" in report.items[0].reason
+            assert video.media[0].path not in tube.requests
+        finally:
+            other.kill()
+            other.communicate()
+        # Its end, however it came, sets the video free.
+        assert statuses(fetch(video.url, out)) == [SAVED]
+
+    def test_control_two_videos_do_not_wait_for_each_other(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        release = engine._claim(str(out / "Another [video000001] 360p.mp4"))
+        assert release is not None
+        try:
+            assert statuses(fetch(tube.video("Intro", progressive("first")).url, out)) == [SAVED]
+        finally:
+            release()
+
+    def test_without_a_place_for_the_claims_it_downloads_all_the_same(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(engine, "_CLAIMS", str(out / "missing" / "claims"))
+        assert statuses(fetch(tube.video("Intro", progressive("first")).url, out)) == [SAVED]
+
+
+class TestNewerYtDlp:
+    """The app updates yt-dlp by itself, so its inside can change any day."""
+
+    def test_every_method_replaced_is_known_to_the_self_test(self) -> None:
+        # One that yt-dlp renames is never called again, without any error.
+        own = {name for name in vars(engine.EngineYDL) if not name.startswith("__")}
+        replaced = {name for name in own if hasattr(yt_dlp.YoutubeDL, name)}
+        assert replaced == set(engine._REPLACED)
+        assert not any(name.startswith("_") for name in replaced)
+
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            ("dl", ("name", {"url": "http://127.0.0.1/x", "protocol": "http"})),
+            ("process_ie_result", ({"_type": "video"},)),
+            ("process_info", ({"id": "x", "title": "x", "ext": "mp4"},)),
+            ("process_subtitles", ("x", {}, {})),
+            ("report_warning", ("x",)),
+            ("run_pp", (None, {})),
+            ("trouble", ("x",)),
+            ("urlopen", ("http://127.0.0.1/x",)),
+        ],
+    )
+    def test_a_new_argument_is_passed_on(
+        self, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str, args: Any
+    ) -> None:
+        got: list[Any] = []
+
+        def newer(*_args: Any, brand_new: str = "", **_kwargs: Any) -> tuple[bool, bool]:
+            got.append(brand_new)
+            return False, True
+
+        options = DownloadOptions(str(out))
+        ydl = engine.EngineYDL("https://youtu.be/x", options, Listener(), threading.Event())
+        monkeypatch.setattr(yt_dlp.YoutubeDL, name, newer)
+        getattr(ydl, name)(*args, brand_new="yes")
+        assert got[0] == "yes"
+
+
+class TestSelfTest:
+    """What updater.py runs in a new interpreter; here it only has to fail."""
+
+    @pytest.fixture(autouse=True)
+    def _own_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("no_proxy", "set by the test")
+
+    def test_passes(self, capfd: pytest.CaptureFixture[str]) -> None:
+        engine.self_test()
+        assert capfd.readouterr() == ("", "")
+
+    def test_a_method_that_is_gone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(engine, "_REPLACED", (*engine._REPLACED, "no_such_method"))
+        with pytest.raises(RuntimeError, match="no_such_method"):
+            engine.self_test()
+
+    def test_a_download_without_a_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", lambda *_a, **_k: (True, True))
+        with pytest.raises(RuntimeError, match="without a file"):
+            engine.self_test()
+
+    def test_an_error_nobody_hears_of(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "report_error", lambda *_a, **_k: None)
+        with pytest.raises(RuntimeError, match="404"):
+            engine.self_test()
+
+    def test_no_network_even_to_itself_is_not_yt_dlps_fault(
+        self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        def connect(*_args: Any) -> None:
+            raise OSError("blocked by the firewall")
+
+        monkeypatch.setattr("socket.socket.connect", connect)
+        engine.self_test()
+        assert "not checked" in capfd.readouterr().err
 
 
 def _report(*items: ItemResult, **fields: Any) -> UrlReport:

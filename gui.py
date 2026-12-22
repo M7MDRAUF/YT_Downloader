@@ -273,7 +273,9 @@ def _left_over(jobs: Sequence[_Job], reports: Sequence[UrlReport]) -> tuple[list
             keep.add(job.line)
             again = replace(job, line="") if report and report.cancelled else job
             if job.playlist and item.url != job.url:
-                again = replace(again, url=item.url, playlist=False)
+                # Still as a playlist: youtu.be/<video>?list=... fails under the
+                # address it leads to. To a single video it makes no difference.
+                again = replace(again, url=item.url)
             retry.append(again)
     return retry, {job.line for job in jobs} - keep
 

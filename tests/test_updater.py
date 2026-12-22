@@ -1783,8 +1783,20 @@ _BROKEN_APP_OPTIONS = {
 }
 
 
+def _sabotaged_app(root: pathlib.Path, setup: str) -> str:
+    """The app itself, in an interpreter where *setup* has changed yt-dlp."""
+    for name in ("download.py", "engine.py"):
+        source = (pathlib.Path(updater._APP_DIR) / name).read_text(encoding="utf-8")
+        (root / name).write_text(source, encoding="utf-8")
+    (root / "yt_dlp_changes.py").write_text(setup, encoding="utf-8")
+    path = root / "download.py"
+    path.write_text(f"import yt_dlp_changes\n{path.read_text('utf-8')}", encoding="utf-8")
+    return str(root)
+
+
 def _fake_app(root: pathlib.Path, options: str, setup: str = "") -> str:
     """An app directory whose download.py builds *options*, after running *setup*."""
+    (root / "engine.py").write_text("def self_test():\n    pass\n", encoding="utf-8")
     (root / "download.py").write_text(
         f"{setup}\ndef get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
         f"def build_ydl_opts(quiet=False):\n"
@@ -1893,6 +1905,57 @@ class TestSelfTest:
         result = self._run_with_variant(tmp_path, "recommended", setup)
         assert not result.ok
         assert "KeyError: 'tv'" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("change", "complaint"),
+        [
+            (
+                "import yt_dlp.postprocessor.modify_chapters as module\n"
+                "module.EditChaptersPP = module.__dict__.pop('ModifyChaptersPP')\n",
+                "ModifyChaptersPP",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "YoutubeDL.handle_trouble = YoutubeDL.trouble\n"
+                "YoutubeDL.report_error = YoutubeDL.handle_trouble\n"
+                "del YoutubeDL.trouble\n",
+                "trouble",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "YoutubeDL.process_info = lambda self, info_dict: None\n",
+                "without a file",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "real = YoutubeDL.process_ie_result\n"
+                "YoutubeDL.process_ie_result = lambda self, result, download: real(\n"
+                "    self, result, download)\n",
+                "takes 3 positional arguments",
+            ),
+        ],
+        ids=["import gone", "method renamed", "nothing saved", "argument gone"],
+    )
+    def test_a_yt_dlp_the_engine_cannot_use_fails(
+        self, tmp_path: pathlib.Path, change: str, complaint: str
+    ) -> None:
+        """Importing download.py alone let all of these through, and the app
+        could not start or download again, at every start from then on."""
+        script = updater._self_test_script(_sabotaged_app(tmp_path, change))
+        result = updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+        assert not result.ok
+        assert complaint in result.stderr
+
+    def test_the_engine_gets_a_download_through(self, tmp_path: pathlib.Path) -> None:
+        script = updater._self_test_script(_sabotaged_app(tmp_path, ""))
+        result = updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+        assert result.ok, result.stderr
+        assert "not checked" not in result.stderr
+        assert "engine.self_test()" in script
 
     def test_failing_app_options_roll_the_update_back(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

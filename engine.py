@@ -9,13 +9,17 @@ nothing about what is on disk.
 import contextlib
 import gc
 import glob
+import hashlib
+import io
 import os
+import pathlib
 import re
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NamedTuple, Protocol
@@ -23,6 +27,7 @@ from typing import Any, NamedTuple, Protocol
 import yt_dlp
 from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.fragment import FragmentFD
+from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.postprocessor.ffmpeg import (
     FFmpegExtractAudioPP,
     FFmpegFixupPostProcessor,
@@ -31,13 +36,13 @@ from yt_dlp.postprocessor.ffmpeg import (
 from yt_dlp.postprocessor.modify_chapters import ModifyChaptersPP
 from yt_dlp.postprocessor.sponsorblock import SponsorBlockPP
 from yt_dlp.utils import (
-    MEDIA_EXTENSIONS,
     DownloadCancelled,
     GeoRestrictedError,
+    ReExtractInfo,
     prepend_extension,
 )
 
-from download import MIX_LIMIT, SUBTITLE_LANGUAGES, build_ydl_opts, is_mix_url
+from download import MIX_LIMIT, MP3_SOURCE, SUBTITLE_LANGUAGES, build_ydl_opts, is_mix_url
 
 
 class ItemStatus(StrEnum):
@@ -235,35 +240,33 @@ def _has_content(path: str) -> bool:
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
-def _mp3_beside(path: str) -> str:
-    return os.path.splitext(path)[0] + ".mp3"
+def _mp3_from(source: str) -> str:
+    """The finished MP3 for *source*, the audio it is made from.
 
-
-def _is_converted(source: str) -> bool:
-    """True if the MP3 made from *source* is there and complete.
-
-    ffmpeg writes straight to the final name, so a conversion that was cut off
-    leaves an MP3 as well. But yt-dlp deletes the source only after a good
-    one: as long as any source is left, the MP3 cannot be trusted.
+    ffmpeg writes to the name it is given from the start, so a conversion that
+    was cut off leaves an MP3 as well. That one still has the name of the
+    source: only a complete MP3 ever gets this name.
     """
-    mp3 = _mp3_beside(source)
-    base = os.path.splitext(source)[0]
-    extensions = {*MEDIA_EXTENSIONS.audio, *MEDIA_EXTENSIONS.video} - {"mp3"}
-    return _has_content(mp3) and not any(os.path.exists(f"{base}.{ext}") for ext in extensions)
+    return os.path.splitext(source)[0].removesuffix(MP3_SOURCE) + ".mp3"
+
+
+def _patiently(action: Callable[[], None]) -> None:
+    """Do *action* on a file, giving a virus scanner time to let go of it."""
+    for pause in (0.05, 0.2, 0.5):
+        try:
+            action()
+            return
+        except FileNotFoundError:
+            raise
+        except OSError:
+            time.sleep(pause)
+    action()
 
 
 def _remove(path: str) -> None:
-    """Delete *path* if it is there, giving a virus scanner time to let go."""
-    for pause in (0.05, 0.2, 0.5, None):
-        try:
-            os.remove(path)
-            return
-        except FileNotFoundError:
-            return
-        except OSError:
-            if pause is None:
-                raise
-            time.sleep(pause)
+    """Delete *path*, if it is there."""
+    with contextlib.suppress(FileNotFoundError):
+        _patiently(lambda: os.remove(path))
 
 
 def _remove_pieces(name: str) -> None:
@@ -277,10 +280,61 @@ def _remove_pieces(name: str) -> None:
         _remove(path)
 
 
+# One byte of this file stands for each video being downloaded. So nothing is
+# left beside the videos, and the claim of a copy that crashed ends with it.
+_CLAIMS = os.path.join(tempfile.gettempdir(), "yt-downloader-claims.lock")
+
+
+def _claim(path: str) -> Callable[[], None] | None:
+    """Keep other copies of the app off the video that ends up at *path*.
+
+    There is one window, but the command can run beside it, and both would
+    write to the same unfinished files. Returns what gives the video free
+    again, or None if another copy has it.
+    """
+    name = os.path.normcase(os.path.abspath(path))
+    digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).digest()
+    offset = int.from_bytes(digest[:4], "big") >> 1  # msvcrt takes 31 bits
+    try:
+        handle = os.open(_CLAIMS, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return lambda: None  # better without a claim than not at all
+
+    def release() -> None:
+        with contextlib.suppress(OSError):
+            _lock_byte(handle, offset, False)
+        os.close(handle)
+
+    try:
+        _lock_byte(handle, offset, True)
+    except OSError:
+        os.close(handle)
+        return None
+    return release
+
+
+def _lock_byte(handle: int, offset: int, lock: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(handle, offset, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        flags = fcntl.LOCK_EX | fcntl.LOCK_NB if lock else fcntl.LOCK_UN
+        fcntl.lockf(handle, flags, 1, offset)
+
+
 # ---------------------------------------------------------------------------
 # yt-dlp
 # ---------------------------------------------------------------------------
 
+# After the last attempt; those before it end in "Retrying".
+_BROKE_OFF_RE = re.compile(r"Incomplete data received.*Giving up", re.IGNORECASE | re.DOTALL)
+_SPONSOR_STEPS = (SponsorBlockPP, ModifyChaptersPP)
+_CLAIMED = "Another copy of the app is already downloading this video."
+_LIST_BROKE_OFF = "YouTube stopped listing early, so videos may be missing. Retry to get the rest."
 _LIST_WITH_PLAYLISTS_OFF = (
     'This link leads to a playlist or channel. Turn on "Download Playlist" (--playlist) '
     "to download its videos."
@@ -300,14 +354,31 @@ class _Problem(NamedTuple):
     unavailable: bool
 
 
+# What EngineYDL replaces in yt-dlp. A method that yt-dlp renames would never be
+# called again, without any error, so self_test() looks for each of them.
+_REPLACED = (
+    "dl",
+    "process_ie_result",
+    "process_info",
+    "process_subtitles",
+    "report_warning",
+    "run_pp",
+    "trouble",
+    "urlopen",
+)
+
+
 class EngineYDL(yt_dlp.YoutubeDL):
     """yt-dlp, reporting on every video instead of on the run as a whole.
 
-    All of it runs inside one ``extract_info()``, because that is where
-    yt-dlp's own recovery lives: it starts a video over when its addresses
-    have expired. With ``ignoreerrors`` it also carries on after an error, as
-    a playlist needs, but without telling anyone. So errors are picked up in
-    ``trouble()``, which all of them pass through.
+    All of it runs inside one ``extract_info()``, because only there can yt-dlp
+    look a video up again in the middle of it, which ``dl()`` asks for when an
+    address has expired. With ``ignoreerrors`` it also carries on after an
+    error, as a playlist needs, but without telling anyone. So errors are
+    picked up in ``trouble()``, which all of them pass through.
+
+    The methods of yt-dlp replaced here (``_REPLACED``) pass on arguments they
+    do not know: the app updates yt-dlp by itself.
     """
 
     def __init__(
@@ -322,7 +393,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
         self._list_title: str | None = None  # None: not a list
         self._problems: list[_Problem] = []  # with the current target
         self._warnings: list[str] = []  # about the current video
-        self._only_warn = False
+        self._present = False  # the current video was there before
+        self._new_subtitles = False  # were saved for it
+        self._release: Callable[[], None] | None = None  # the claim on it
+        self._broke_off = False  # the list, before its end
+        self._looked_up_again: set[str] = set()  # videos whose address had expired
         self._in_pieces: set[str] = set()  # files that cannot be resumed
         self._to_mp3 = options.format_preset == "audio"
         self._limit = MIX_LIMIT if options.playlist and is_mix_url(url) else None
@@ -348,7 +423,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
             self._problems.clear()
             _forget_missing_ffmpeg()
         self._settle()
-        self._drop_pieces()
+        self._let_go()
+        if self._broke_off and not cancelled:
+            self._target = _Target(self._list_title or self._link.title, self._link.url)
+            self.add_problem(_LIST_BROKE_OFF)
+            self._settle()
         if not self.items and not cancelled:
             self.add_problem(
                 "There are no videos at this link."
@@ -403,9 +482,9 @@ class EngineYDL(yt_dlp.YoutubeDL):
             self._stop_if_cancelled()
             time.sleep(min(left, 0.1))
 
-    def urlopen(self, req: Any) -> Any:
+    def urlopen(self, req: Any, *args: Any, **kwargs: Any) -> Any:
         self._stop_if_cancelled()
-        return super().urlopen(req)
+        return super().urlopen(req, *args, **kwargs)
 
     def _on_progress(self, data: dict[str, Any]) -> None:
         # Not once the file is complete: then it is better kept than lost.
@@ -423,100 +502,172 @@ class EngineYDL(yt_dlp.YoutubeDL):
 
     # -- errors -------------------------------------------------------------
 
-    def trouble(self, message: Any = None, tb: Any = None, is_error: bool = True) -> None:
+    def trouble(
+        self,
+        message: Any = None,
+        tb: Any = None,
+        is_error: bool = True,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         if is_error:
             # What fails after a cancel fails because of it, like an ffmpeg
             # that was ended halfway.
             self._stop_if_cancelled()
-            if self._only_warn:
-                self._warnings.append(_plain(message))
-                is_error = False
-            else:
-                self.add_problem(message, isinstance(sys.exception(), GeoRestrictedError))
-        super().trouble(message, tb, is_error)
+            self.add_problem(message, isinstance(sys.exception(), GeoRestrictedError))
+        super().trouble(message, tb, is_error, *args, **kwargs)
 
-    def report_warning(self, message: Any, only_once: bool = False) -> None:
-        if self._only_warn:
-            self._warnings.append(_plain(message))
-        super().report_warning(message, only_once)
+    def report_warning(self, message: Any, *args: Any, **kwargs: Any) -> None:
+        # The only sign that a page of the list did not come: yt-dlp gives up on
+        # it and takes the list for finished. Before the list has begun it is
+        # about something else, that yt-dlp can do without.
+        if self._list_title is not None and _BROKE_OFF_RE.search(str(message)):
+            self._broke_off = True
+        super().report_warning(message, *args, **kwargs)
 
     # -- one video after the other ------------------------------------------
 
     def process_ie_result(
-        self, ie_result: Any, download: bool = True, extra_info: Any = None
+        self,
+        ie_result: Any,
+        download: bool = True,
+        extra_info: Any = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         """Keep track of which video of a list the errors are about."""
         kind = ie_result.get("_type", "video")
         if kind in ("playlist", "multi_video") and self._list_title is None:
             self._list_title = str(ie_result.get("title") or self._link.title)
         if kind not in ("url", "url_transparent"):
-            return super().process_ie_result(ie_result, download, extra_info)
+            return super().process_ie_result(ie_result, download, extra_info, *args, **kwargs)
         self._settle()
         url = str(ie_result.get("url") or self._link.url)
         listed = "playlist" in (extra_info or {})
         self._target = _Target(str(ie_result.get("title") or url), url, listed)
-        result = super().process_ie_result(ie_result, download, extra_info)
+        result = super().process_ie_result(ie_result, download, extra_info, *args, **kwargs)
         self._settle()
         self._target = self._link
         return result
 
-    def process_info(self, info_dict: Any) -> None:
+    def process_info(self, info_dict: Any, *args: Any, **kwargs: Any) -> None:
         """Download one video, then look for the file."""
         self._stop_if_cancelled()
         url = str(info_dict.get("webpage_url") or self._target.url)
         title = str(info_dict.get("title") or url)
         self._target = _Target(title, url, self._target.listed)
         self._warnings.clear()
+        self._new_subtitles = False
         self._events.video(title, str(info_dict.get("thumbnail") or ""))
         if self._options.subtitles:
             self._name_missing_subtitles(info_dict)
 
         info_dict["quality_tag"] = quality_tag(info_dict)
         planned = self.prepare_filename(info_dict) or ""
+        final = _mp3_from(planned) if self._to_mp3 else planned
+        self._let_go()  # of the video before this one
+        self._release = _claim(final)
+        if self._release is None:
+            self.add_problem(_CLAIMED)
+            self._settle()
+            return
+        self._present = _has_content(final)
         if os.path.isfile(planned) and not _has_content(planned):
             _remove(planned)  # yt-dlp would take it for the finished video
-        present = _is_converted(planned) if self._to_mp3 else _has_content(planned)
-        if present and self._to_mp3:
+        if self._present and self._to_mp3:
             # yt-dlp looks for the file it downloads, which is gone once it has
             # been converted, and would do both again.
             self.params["skip_download"] = True  # type: ignore[typeddict-item]
         try:
-            super().process_info(info_dict)
+            super().process_info(info_dict, *args, **kwargs)
         finally:
             self.params.pop("skip_download", None)
 
-        path = _mp3_beside(planned) if self._to_mp3 else str(info_dict.get("filepath") or planned)
-        if not self._problems and not _has_content(path):
+        made = str(info_dict.get("filepath") or planned)
+        if self._to_mp3 and not (self._present or self._problems) and _has_content(made):
+            _patiently(lambda: os.replace(made, final))
+        if not self._problems and not _has_content(final):
             self.add_problem("The download ended without a file.")
         if self._problems:
             self._settle()
         else:
-            status = ItemStatus.PRESENT if present else ItemStatus.SAVED
-            self.items.append(ItemResult(status, title, url, path, warnings=tuple(self._warnings)))
+            if self._present and self._options.sponsorblock:
+                self._warnings.append(
+                    "Sponsor segments are only cut out of new downloads"
+                    + (", so the new subtitles may not match" if self._new_subtitles else "")
+                )
+            status = ItemStatus.PRESENT if self._present else ItemStatus.SAVED
+            self.items.append(ItemResult(status, title, url, final, warnings=tuple(self._warnings)))
+        self._let_go()
+
+    def _let_go(self) -> None:
+        """Finish with the files of the current video, however it went."""
         self._drop_pieces()
+        if self._release is not None:
+            self._release()
+            self._release = None
 
-    # -- files that cannot be resumed ---------------------------------------
+    # -- fetching a file ----------------------------------------------------
 
-    def dl(self, name: str, info: Any, subtitle: bool = False, test: bool = False) -> Any:
-        """Never resume a segmented download, only a plain one.
+    def dl(self, name: str, info: Any, subtitle: bool = False, *args: Any, **kwargs: Any) -> Any:
+        """Fetch one file, and tell an error that costs the video from the rest.
 
-        yt-dlp notes how far it got before the data is certain to be on disk,
-        so a resumed file can lack a segment and still count as complete.
+        A segmented download is never resumed, only a plain one. yt-dlp notes
+        how far it got before the data is certain to be on disk, so a resumed
+        file can lack a segment and still count as complete.
         """
-        downloader: Any = get_suitable_downloader(info, self.params)
-        in_pieces = subtitle or (downloader is not None and issubclass(downloader, FragmentFD))
         formats = info.get("requested_formats") or [info]
         self._wait_for_youtube(formats)
         names = [fmt["filepath"] for fmt in formats if fmt.get("filepath")] or [name]
+        downloader: Any = get_suitable_downloader(info, self.params)
+        in_pieces = subtitle or (downloader is not None and issubclass(downloader, FragmentFD))
         for each in names:
             if in_pieces or os.path.exists(f"{each}.ytdl"):
                 _remove_pieces(each)
         if in_pieces:
             self._in_pieces.update(names)
-        result: Any = super().dl(name, info, subtitle, test)
-        if result[0]:
+
+        before = len(self._problems)
+        try:
+            result: Any = super().dl(name, info, subtitle, *args, **kwargs)
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            if subtitle:
+                self.add_problem(exc)
+                result = (False, True)
+            elif self._may_have_expired(exc):
+                raise ReExtractInfo("The address of the video has expired", expected=True) from exc
+            else:
+                raise
+
+        reported = [problem.message for problem in self._problems[before:]]
+        if subtitle:
+            # An extra: without them the video is still worth having.
+            del self._problems[before:]
+            if result[0]:
+                self._new_subtitles = True
+            else:
+                self._warn_of_subtitles(name, reported)
+        elif result[0] and all(map(os.path.isfile, names)):
+            # Say, a segment that a virus scanner kept from being deleted.
+            del self._problems[before:]
+            self._warnings += reported
+        if result[0] and not reported:
             self._in_pieces.difference_update(names)
         return result
+
+    def _may_have_expired(self, exc: Exception) -> bool:
+        """YouTube's addresses are good for some hours, and then answer 403.
+
+        So can a video that is refused for good: it is looked up again once.
+        yt-dlp then resumes the file, as it does when the user tries again.
+        """
+        if not isinstance(exc, HTTPError) or exc.status != 403:
+            return False
+        first = self._target.url not in self._looked_up_again
+        self._looked_up_again.add(self._target.url)
+        return first
 
     def _drop_pieces(self) -> None:
         if not self._in_pieces:
@@ -529,32 +680,39 @@ class EngineYDL(yt_dlp.YoutubeDL):
                 _remove_pieces(name)
         self._in_pieces.clear()
 
-    # -- steps that may fail without losing the video -----------------------
+    # -- extras: subtitles and SponsorBlock ---------------------------------
 
     def process_subtitles(
-        self, video_id: str, normal_subtitles: Any, automatic_captions: Any
+        self,
+        video_id: str,
+        normal_subtitles: Any,
+        automatic_captions: Any,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
-        """No automatic captions in a language that has real subtitles."""
-        real = {_language(key) for key in normal_subtitles or ()}
-        automatic = {
-            key: tracks
-            for key, tracks in (automatic_captions or {}).items()
-            if _language(key) not in real
-        }
-        return super().process_subtitles(video_id, normal_subtitles, automatic)
+        """Choose one source for each language.
 
-    def _write_subtitles(self, info_dict: Any, filename: str) -> list[Any]:
-        """Subtitles are an extra: without them the video is still worth having."""
-        ignore_errors = self.params["ignoreerrors"]
-        # True, not "only_download", is what makes yt-dlp go on without them.
-        self.params["ignoreerrors"] = True
-        self._only_warn = True
-        try:
-            written: Any = super()._write_subtitles(info_dict, filename)  # type: ignore[misc]
-        finally:
-            self._only_warn = False
-            self.params["ignoreerrors"] = ignore_errors
-        return list(written or [])
+        Real subtitles, or else the automatic captions, or else a translation
+        by YouTube of the real ones in another language. That is listed as
+        "ar-en", Arabic from English, and is given the plain code here.
+        """
+        real = list(normal_subtitles or ())
+        spoken = {_language(track) for track in real}
+        captions = dict(automatic_captions or {})
+        automatic = {key: value for key, value in captions.items() if _language(key) not in spoken}
+        # From English if possible, as most translations are made from it.
+        sources = sorted(real, key=lambda track: _language(track) != "en")
+        for code in SUBTITLE_LANGUAGES:
+            translated = [f"{code}-{track}" for track in sources if f"{code}-{track}" in captions]
+            if code not in spoken and translated:
+                automatic.setdefault(code, captions[translated[0]])
+        return super().process_subtitles(video_id, normal_subtitles, automatic, *args, **kwargs)
+
+    def _warn_of_subtitles(self, name: str, reported: list[str]) -> None:
+        code = _language(name.split(".")[-2])  # "Title [id].en-US.srt"
+        why = f" ({reported[0]})" if reported else ""
+        language = SUBTITLE_LANGUAGES.get(code, code)
+        self._warnings.append(f"The {language} subtitles could not be downloaded{why}")
 
     def _name_missing_subtitles(self, info_dict: Any) -> None:
         found = {_language(key) for key in info_dict.get("requested_subtitles") or ()}
@@ -562,16 +720,19 @@ class EngineYDL(yt_dlp.YoutubeDL):
             if code not in found:
                 self._warnings.append(f"There are no {name} subtitles")
 
-    def run_pp(self, pp: Any, infodict: Any) -> Any:
+    def run_pp(self, pp: Any, infodict: Any, *args: Any, **kwargs: Any) -> Any:
+        if self._present and isinstance(pp, _SPONSOR_STEPS):
+            # The file may be cut already, or be just as the user wants it.
+            return infodict
         path = str(infodict.get("filepath") or "")
         try:
-            return super().run_pp(pp, infodict)
+            return super().run_pp(pp, infodict, *args, **kwargs)
         except BaseException as exc:
             if path:
                 with contextlib.suppress(OSError):
                     _undo(pp, path)
             if (
-                isinstance(pp, (SponsorBlockPP, ModifyChaptersPP))
+                isinstance(pp, _SPONSOR_STEPS)
                 and isinstance(exc, Exception)
                 and not isinstance(exc, DownloadCancelled)
             ):
@@ -592,7 +753,9 @@ def _undo(pp: Any, path: str) -> None:
     _remove(unfinished)
     _remove(f"{unfinished}.concat")
     if isinstance(pp, FFmpegExtractAudioPP):
-        _remove(_mp3_beside(path))
+        base, ext = os.path.splitext(path)
+        if ext != ".mp3":  # or it is the source itself
+            _remove(f"{base}.mp3")
     elif isinstance(pp, FFmpegFixupPostProcessor):
         # yt-dlp repairs only what it has just downloaded. If the file stayed,
         # a retry would find it and leave it as it is.
@@ -612,7 +775,7 @@ def _forget_missing_ffmpeg() -> None:
     Cancelling ends whatever ffmpeg is doing. If that was telling yt-dlp its
     version, yt-dlp has noted that there is none, for as long as the app runs.
     """
-    versions: dict[Any, Any] = FFmpegPostProcessor._version_cache
+    versions: dict[Any, Any] = getattr(FFmpegPostProcessor, "_version_cache", {})
     for path in [path for path, version in versions.items() if path and not version]:
         del versions[path]
 
@@ -646,9 +809,104 @@ def download_url(
     # Only out here, with the exception gone, can its files be closed.
     if ydl is None:
         return UrlReport(url, url, (), cancelled=True)
-    return ydl.finish(cancelled)
+    try:
+        return ydl.finish(cancelled)
+    except Exception as exc:
+        failed = _nothing_but(url, _plain(exc) or type(exc).__name__)
+        return UrlReport(url, url, (*ydl.items, *failed.items), cancelled)
 
 
 def _nothing_but(url: str, reason: str) -> UrlReport:
     reason = friendly_error(reason)[:_MAX_MESSAGE_LEN]
     return UrlReport(url, url, (ItemResult(ItemStatus.FAILED, url, url, reason=reason),))
+
+
+# ---------------------------------------------------------------------------
+# After an update of yt-dlp
+# ---------------------------------------------------------------------------
+
+
+class _Nobody:
+    """Events for nobody to hear."""
+
+    def video(self, title: str, thumbnail: str) -> None:
+        del title, thumbnail
+
+    def progress(self, data: dict[str, Any]) -> None:
+        del data
+
+    def postprocessing(self, name: str) -> None:
+        del name
+
+
+@contextlib.contextmanager
+def _serving(body: bytes) -> Iterator[str]:
+    """Serve *body* as /video.mp4, and nothing else, to this machine only."""
+    import socketserver
+    from http.server import BaseHTTPRequestHandler
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            found = self.path == "/video.mp4"
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body) if found else 0))
+            self.end_headers()
+            self.wfile.write(body if found else b"")
+
+        def log_message(self, *args: Any) -> None:
+            del args
+
+    # Not HTTPServer, which looks up the machine's name and can wait for that.
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+
+
+def self_test() -> None:
+    """Raise RuntimeError unless this yt-dlp does what is asked of it above.
+
+    updater.py runs it in a new interpreter after every update, and undoes an
+    update that fails. It downloads a small file from this machine to itself,
+    which goes through nearly all of it, and then one that is not there, whose
+    error has to arrive. Nothing leaves the machine. Where not even plain
+    Python can do that (a firewall, a full disk) yt-dlp is not to blame, and
+    the test is left out.
+    """
+    import urllib.request
+
+    gone = [name for name in _REPLACED if not callable(getattr(yt_dlp.YoutubeDL, name, None))]
+    if gone:
+        raise RuntimeError(f"yt-dlp no longer has {', '.join(gone)}")
+
+    # For yt-dlp: a proxy could not reach this machine. The process that runs
+    # this does nothing else.
+    os.environ["no_proxy"] = "127.0.0.1"
+    body = bytes(range(256)) * 64
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    said = io.StringIO()  # yt-dlp's own words, only of use in a failure
+    try:
+        with (
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder,
+            _serving(body) as address,
+        ):
+            with direct.open(f"{address}/video.mp4", timeout=10) as answer:
+                pathlib.Path(folder, "without yt-dlp").write_bytes(answer.read())
+            options, never = DownloadOptions(folder), threading.Event()
+            with contextlib.redirect_stderr(said):
+                saved, missing = (
+                    download_url(f"{address}/{name}.mp4", options, _Nobody(), never).items[0]
+                    for name in ("video", "missing")
+                )
+            content = pathlib.Path(saved.path).read_bytes() if saved.path else b""
+    except OSError as exc:
+        print(f"download not checked: {exc!r}", file=sys.stderr)
+        return
+    if saved.status is not ItemStatus.SAVED or content != body:
+        raise RuntimeError(f"A download failed: {saved}\n{said.getvalue()}")
+    if missing.status is not ItemStatus.FAILED or "404" not in missing.reason:
+        raise RuntimeError(f"The error 404 did not arrive: {missing}\n{said.getvalue()}")

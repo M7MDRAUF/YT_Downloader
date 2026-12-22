@@ -278,6 +278,10 @@ def classify_stream_type(info: Mapping[str, Any]) -> str:
 # 200 bytes leave a title of 100 Arabic letters whole, and the name with
 # yt-dlp's own additions below the 255 bytes that Linux allows.
 _FILE_NAME = "%(title).200B [%(id)s]%(quality_tag& {}|)s.%(ext)s"
+# What an MP3 is made from, and from there on the MP3 until it is finished. Not
+# just "Title [id].m4a": yt-dlp's own name for it, so that file can be the user's.
+MP3_SOURCE = ".source"
+_MP3_SOURCE_NAME = f"%(title).200B [%(id)s]{MP3_SOURCE}.%(ext)s"
 
 # The languages to get subtitles in, by the code YouTube uses.
 SUBTITLE_LANGUAGES = {"en": "English", "ar": "Arabic"}
@@ -408,6 +412,10 @@ def build_ydl_opts(
 
     # Audio-only: FFmpegExtractAudio must be LAST postprocessor
     if is_audio:
+        opts["outtmpl"] = {
+            "default": os.path.join(output_dir, _MP3_SOURCE_NAME),
+            "subtitle": os.path.join(output_dir, _FILE_NAME),
+        }
         opts.setdefault("postprocessors", []).append(
             {
                 "key": "FFmpegExtractAudio",
