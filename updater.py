@@ -80,10 +80,13 @@ INSTALL_TIMEOUT = 900.0
 # synced folder (OneDrive) or a cold disk.
 SELF_TEST_TIMEOUT = 120.0
 
-# The app's own releases (see newer_app_release).
+# The app's own releases (see newer_app_release). What was last heard of them is
+# kept with the user's data, not in STATE_FILE: the app also runs from a Python
+# shared with other programs, which it has no business writing in.
+RELEASE_FILE = os.path.join(DATA_DIR, "app-release.json")
 _RELEASE_API = "https://api.github.com/repos/M7MDRAUF/YT_Downloader/releases/latest"
 _RELEASE_PAGE_RE = re.compile(r"https://github\.com/M7MDRAUF/YT_Downloader/[\w./+-]*", re.ASCII)
-_RELEASE_CHECK_SECONDS = 24 * 60 * 60.0
+_DAY_SECONDS = 24 * 60 * 60.0
 
 _POLL_SECONDS = 0.1
 
@@ -155,9 +158,9 @@ def _self_test_script(app_dir: str) -> str:
     Nor is building them: player_js_variant=['main'] was accepted, and then
     every download failed with KeyError('main') while yt-dlp worked out the
     address of YouTube's player. So that address is built too, for every player
-    yt-dlp knows. The method is private; where it does not work without the
-    app's options either, yt-dlp has changed inside, which says nothing about
-    them.
+    yt-dlp knows. The names used for that are private, so a yt-dlp that lacks
+    one or changed its arguments is not at fault, and the step is left out. Any
+    other error is one, also without the app's options.
     """
     return (
         "import sys\n"
@@ -189,7 +192,7 @@ def _self_test_script(app_dir: str) -> str:
         "            ie._construct_player_url(player_id='0123abcd', variant=variant)\n"
         "try:\n"
         "    build_player_urls({'quiet': True, 'no_warnings': True})\n"
-        "except Exception as exc:\n"
+        "except (AttributeError, TypeError) as exc:\n"
         "    print(f'player URLs not checked: {exc!r}', file=sys.stderr)\n"
         "else:\n"
         "    build_player_urls(opts)\n"
@@ -615,7 +618,7 @@ def read_state(path: str) -> dict[str, Any]:
 
 
 class _State:
-    """The state file's contents (see STATE_FILE), written back on save()."""
+    """The contents of STATE_FILE (or RELEASE_FILE), written back on save()."""
 
     def __init__(self, path: str | None) -> None:
         self.path = path
@@ -974,7 +977,7 @@ def _fetch_latest_release() -> Any:
 
 
 def newer_app_release(
-    state_path: str | None = _DEFAULT_PATH,
+    record_path: str = _DEFAULT_PATH,
     *,
     fetch: Callable[[], Any] = _fetch_latest_release,
     now: Callable[[], float] = time.time,
@@ -982,35 +985,34 @@ def newer_app_release(
     """(version, page address) of a release newer than this one, else None.
 
     Asks GitHub at most once a day, failures included, and remembers the answer
-    in the state file. Never raises, but may take seconds: call it from a
-    worker thread, after the update, and not when updates are switched off.
+    in *record_path* (default: RELEASE_FILE). Never raises, but may take
+    seconds: call it from a worker thread, and not when updates are switched off.
     """
-    state = _State(STATE_FILE if state_path is _DEFAULT_PATH else state_path)
+    record = _State(RELEASE_FILE if record_path is _DEFAULT_PATH else record_path)
     try:
-        known = state.data.get("app_release")
-        if not isinstance(known, dict) or not isinstance(known.get("checked"), int | float):
-            known = {"checked": float("-inf")}
-        if not 0 <= now() - known["checked"] < _RELEASE_CHECK_SECONDS:
+        if not _within_a_day(record.data.get("checked"), now()):
             # On record before asking: without a file to remember it in, the
             # app would ask at every start.
-            state.data["app_release"] = known = {**known, "checked": now()}
-            if not state.save():
+            record.data["checked"] = now()
+            if not record.save():
                 return None
             release = fetch()
-            version = str(release["tag_name"]).removeprefix("v")
-            state.data["app_release"] = known = {
-                **known,
-                "version": version,
-                "url": str(release["html_url"]),
-            }
-            state.save()
-        version, url = known["version"], known["url"]
+            record.data["version"] = str(release["tag_name"]).removeprefix("v")
+            record.data["url"] = str(release["html_url"])
+            record.save()
+        version, url = record.data["version"], record.data["url"]
         newer = _release_number(version) > _release_number(__version__)
         # The app opens this address: only ever a page of its own project.
         ours = _RELEASE_PAGE_RE.fullmatch(url) is not None and ".." not in url
         return (version, url) if newer and ours else None
     except Exception:  # no news: offline, an answer or a record that makes no sense
         return None
+
+
+def _within_a_day(then: object, now: float) -> bool:
+    """Whether *then*, a recorded time, is less than a day before *now*. Not if
+    it makes no sense, nor if the clock has been set back since."""
+    return isinstance(then, int | float) and 0 <= now - then < _DAY_SECONDS
 
 
 def _release_number(version: str) -> tuple[int, ...]:

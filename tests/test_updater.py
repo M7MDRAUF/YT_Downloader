@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+import config
 import updater
 from tests.helpers import (
     CONNECT_TIMEOUT,
@@ -1305,6 +1306,18 @@ class TestSelfTest:
         assert "player URLs not checked" in result.stderr
         assert result.stdout.strip()  # still reports the yt-dlp version
 
+    def test_a_failure_with_yt_dlp_s_own_defaults_is_one(self, tmp_path: pathlib.Path) -> None:
+        # yt-dlp cannot place its own player: every download fails, whatever
+        # the app passes.
+        setup = (
+            "from yt_dlp.extractor.youtube import YoutubeIE\n"
+            "YoutubeIE._PLAYER_JS_VARIANT_MAP_STS_V8 = {'tcl_renamed': 'x'}\n"
+            "YoutubeIE._PLAYER_JS_VARIANT_MAP_STS_V5 = {'tv_renamed': 'x', 'main': 'y'}\n"
+        )
+        result = self._run_with_variant(tmp_path, "recommended", setup)
+        assert not result.ok
+        assert "KeyError: 'tv'" in result.stderr
+
     def test_failing_app_options_roll_the_update_back(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1370,7 +1383,7 @@ class TestNewerAppRelease:
     @pytest.fixture(autouse=True)
     def _version(self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
         monkeypatch.setattr(updater, "__version__", "1.2.0")
-        self.state = tmp_path / "state.json"
+        self.record = tmp_path / "app-release.json"
         self.asked = 0
 
     def ask(self, answer: Any = None, now: float = 1_000_000.0) -> tuple[str, str] | None:
@@ -1385,7 +1398,7 @@ class TestNewerAppRelease:
                 return {"tag_name": answer, "html_url": self.PAGE + answer}
             return answer
 
-        return updater.newer_app_release(str(self.state), fetch=fetch, now=lambda: now)
+        return updater.newer_app_release(str(self.record), fetch=fetch, now=lambda: now)
 
     @pytest.mark.parametrize(
         ("tag", "newer"),
@@ -1423,9 +1436,9 @@ class TestNewerAppRelease:
     def test_only_a_page_of_this_project(self, url: str | None) -> None:
         # The app opens this address in the browser.
         assert self.ask({"tag_name": "v9", "html_url": url}) is None
-        # Nor from the state file, which anything on this machine can edit.
+        # Nor from the record, which anything on this machine can edit.
         record = {"checked": 1_000_000.0, "version": "9", "url": url}
-        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        self.record.write_text(json.dumps(record), encoding="utf-8")
         assert self.ask() is None
 
     def test_asks_once_a_day_and_remembers_the_answer(self) -> None:
@@ -1457,28 +1470,32 @@ class TestNewerAppRelease:
         assert self.asked == 1
 
     @pytest.mark.parametrize(
-        "record", ["x", {"checked": "yesterday"}, {"version": 1}, {"checked": None}]
+        "record", ["x", [], {"checked": "yesterday"}, {"version": 1}, {"checked": None}]
     )
     def test_a_damaged_record_is_replaced(self, record: Any) -> None:
-        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        self.record.write_text(json.dumps(record), encoding="utf-8")
         assert self.ask("v1.3.0") is not None
 
     def test_does_not_ask_when_it_cannot_remember_having_asked(
         self, tmp_path: pathlib.Path
     ) -> None:
-        # Otherwise a read-only environment would ask at every start.
-        self.state = tmp_path / "missing" / "state.json"
+        # Otherwise a read-only data folder would ask at every start.
+        self.record = tmp_path / "missing" / "app-release.json"
         assert self.ask("v1.3.0") is None
         assert self.asked == 0
 
-    def test_leaves_the_updater_s_own_records_alone(self) -> None:
-        self.state.write_text('{"nightly_holdover": "2026.9.20"}', encoding="utf-8")
-        self.ask("v1.3.0")
-        assert updater.read_state(str(self.state))["nightly_holdover"] == "2026.9.20"
-        # And the update leaves this one alone.
-        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
-        run_update(pip, state_path=str(self.state))
-        assert self.ask() == ("1.3.0", self.PAGE + "v1.3.0")
+    def test_writes_nothing_into_this_python(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It also runs from a Python shared with other programs, where the
+        # update itself never does. That one is not the app's to write in.
+        monkeypatch.setattr(updater, "RELEASE_FILE", str(self.record))
+        assert updater.newer_app_release(fetch=lambda: None) is None
+        assert updater.read_state(str(self.record)).keys() == {"checked"}
+        assert not os.path.exists(updater.STATE_FILE)
+
+    def test_the_record_lives_in_the_data_folder(self) -> None:
+        assert os.path.dirname(updater.RELEASE_FILE) == os.path.dirname(config.CONFIG_FILE)
 
     def test_the_request_says_nothing_about_the_user(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[tuple[Any, float]] = []
