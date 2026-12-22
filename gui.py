@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from tkinter import filedialog, messagebox, ttk
@@ -57,12 +57,13 @@ from engine import (
 )
 from theme import (
     ACCENT,
+    ACCENT_BUTTON,
     ACCENT_DARK,
-    ACCENT_GLOW,
     BG,
     BG_CARD,
     BG_INPUT,
     BORDER,
+    BORDER_FIELD,
     FONT_BTN,
     FONT_HIST,
     FONT_INPUT,
@@ -76,6 +77,7 @@ from theme import (
     TXT_SUCCESS,
     TXT_WARN,
     apply_icon,
+    scaler,
 )
 from updater import UpdateResult
 
@@ -368,14 +370,6 @@ def startup_status(
     return f"{update_result.message}\n{ejs_status}", update_result.severity
 
 
-def _make_card(parent: tk.Misc) -> tuple[tk.Frame, tk.Frame]:
-    """Bordered card: returns (outer_border_frame, inner_content_frame)."""
-    outer = tk.Frame(parent, bg=BORDER, bd=0)
-    inner = tk.Frame(outer, bg=BG_CARD, bd=0)
-    inner.pack(padx=1, pady=1, fill="both", expand=True)
-    return outer, inner
-
-
 def _terminate(proc: Any) -> None:
     with contextlib.suppress(OSError):
         proc.terminate()
@@ -475,11 +469,11 @@ class _WindowEvents:
 class App(tk.Tk):
     def __init__(self, update_result: UpdateResult | None = None) -> None:
         super().__init__()
+        self.withdraw()  # until it has its size and its place
         self.title("YouTube Downloader")
         apply_icon(self)
         self.configure(bg=BG)
-        self.resizable(True, True)
-        self.minsize(600, 500)
+        self._px = scaler(self)
         self._download_active = False
         self._cancel_event = threading.Event()
         self._history: list[dict[str, str]] = load_history()
@@ -503,10 +497,10 @@ class App(tk.Tk):
         self._apply_styles()
         self._build_ui()
         self._populate_from_config()
+        self._fit_window()
         self._set_status(*startup_status(update_result, describe_ejs_status(), missing_tools()))
-        self._center()
-
         self._bind_keys()
+        self.deiconify()
         self.url_text.focus_set()
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
         threading.Thread(target=self._fetch_version, daemon=True).start()
@@ -557,14 +551,19 @@ class App(tk.Tk):
             bordercolor=BG_INPUT,
             lightcolor=ACCENT,
             darkcolor=ACCENT_DARK,
-            thickness=6,
+            thickness=self._px(6),
         )
         style.configure(
             "Dark.TCombobox",
             fieldbackground=BG_INPUT,
             background=BG_INPUT,
             foreground=TXT_PRIMARY,
-            arrowcolor=TXT_MUTED,
+            arrowcolor=TXT_PRIMARY,
+            bordercolor=BORDER_FIELD,
+            lightcolor=BORDER_FIELD,
+            darkcolor=BORDER_FIELD,
+            arrowsize=self._px(12),
+            padding=self._px(3),
             selectbackground=BG_INPUT,
             selectforeground=TXT_PRIMARY,
         )
@@ -573,284 +572,196 @@ class App(tk.Tk):
             fieldbackground=[("readonly", BG_INPUT)],
             selectbackground=[("readonly", BG_INPUT)],
             selectforeground=[("readonly", TXT_PRIMARY)],
+            bordercolor=[("focus", TXT_PRIMARY)],
+            lightcolor=[("focus", TXT_PRIMARY)],
+            darkcolor=[("focus", TXT_PRIMARY)],
         )
+
+    def _card(self) -> tk.Frame:
+        """A bordered box as wide as the window, to put widgets in."""
+        outer = tk.Frame(self, bg=BORDER, bd=0)
+        outer.pack(fill="x", padx=self._pad, pady=(self._px(8), 0))
+        inner = tk.Frame(outer, bg=BG_CARD, bd=0)
+        inner.pack(padx=1, pady=1, fill="both", expand=True)
+        content = tk.Frame(inner, bg=BG_CARD)
+        content.pack(fill="both", expand=True, padx=self._px(14), pady=self._px(8))
+        return content
+
+    def _field_look(self) -> dict[str, Any]:
+        """What the text fields share. Their edge has to be seen, and be another
+        colour on the one that has the keyboard."""
+        return {
+            "bg": BG_INPUT,
+            "fg": TXT_PRIMARY,
+            "insertbackground": TXT_PRIMARY,
+            "relief": "flat",
+            "font": FONT_INPUT,
+            "bd": self._px(4),
+            "highlightthickness": 1,
+            "highlightbackground": BORDER_FIELD,
+            "highlightcolor": TXT_PRIMARY,
+        }
+
+    def _button(
+        self, parent: tk.Misc, text: str, command: Callable[[], None], **look: Any
+    ) -> tk.Button:
+        """A flat button. *look* is what is different about this one."""
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            **{
+                "bg": BG_INPUT,
+                "fg": TXT_PRIMARY,
+                "activebackground": BORDER,
+                "activeforeground": TXT_PRIMARY,
+                "relief": "flat",
+                "font": FONT_SMALL,
+                "cursor": "hand2",
+                "bd": 0,
+                "padx": self._px(12),
+                "pady": self._px(5),
+                "highlightthickness": 1,
+                "highlightbackground": BORDER_FIELD,
+                "highlightcolor": TXT_PRIMARY,
+                **look,
+            },
+        )
+
+    def _checkbox(
+        self, grid: tk.Frame, text: str, on: bool, command: Callable[[], None] | None = None
+    ) -> tk.BooleanVar:
+        """Add an option to *grid*, which has two in a row."""
+        variable = tk.BooleanVar(value=on)
+        row, column = divmod(len(grid.winfo_children()), 2)
+        tk.Checkbutton(
+            grid,
+            text=text,
+            variable=variable,
+            command=command or (lambda: None),
+            bg=BG_CARD,
+            fg=TXT_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TXT_PRIMARY,
+            font=FONT_SMALL,
+            pady=0,
+            highlightthickness=1,
+            highlightbackground=BG_CARD,
+            highlightcolor=TXT_PRIMARY,
+        ).grid(row=row, column=column, sticky="w", padx=(0, self._px(16)))
+        return variable
 
     # ------------------------------------------------------------------
     # Layout
     # ------------------------------------------------------------------
-    def _build_ui(self) -> None:  # pragma: no cover — 385 lines of pack() calls
-        pad = 20
+    def _build_ui(self) -> None:
+        """From top to bottom, and the most important first: when the window is
+        too small, what is packed last has to do with the room that is left."""
+        self._pad = self._px(20)
+        self._build_header()
+        self._build_links()
+        self._build_folder()
+        self._build_options()
+        self._build_progress()
+        self._build_buttons()
+        self._build_history()
+        self._build_thumbnail()
 
-        # ── Header ────────────────────────────────────────────────────
-        hdr = tk.Frame(self, bg=BG)
-        hdr.pack(fill="x", padx=pad, pady=(pad, 6))
-
-        tk.Frame(hdr, bg=ACCENT, width=4).pack(side="left", fill="y", padx=(0, 10))
-
-        title_col = tk.Frame(hdr, bg=BG)
-        title_col.pack(side="left")
-        tk.Label(title_col, text="YouTube Downloader", bg=BG, fg=TXT_PRIMARY, font=FONT_TITLE).pack(
+    def _build_header(self) -> None:
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x", padx=self._pad, pady=(self._px(14), 0))
+        tk.Frame(header, bg=ACCENT, width=self._px(4)).pack(
+            side="left", fill="y", padx=(0, self._px(10))
+        )
+        titles = tk.Frame(header, bg=BG)
+        titles.pack(side="left")
+        tk.Label(titles, text="YouTube Downloader", bg=BG, fg=TXT_PRIMARY, font=FONT_TITLE).pack(
             anchor="w"
         )
-        self.subtitle_var = tk.StringVar(value="Paste a URL, press Enter or click Download")
-        tk.Label(
-            title_col,
-            textvariable=self.subtitle_var,
-            bg=BG,
-            fg=TXT_MUTED,
-            font=FONT_SUB,
-        ).pack(anchor="w")
+        self.subtitle_var = tk.StringVar(value="Paste a link, then press Enter or click Download")
+        tk.Label(titles, textvariable=self.subtitle_var, bg=BG, fg=TXT_MUTED, font=FONT_SUB).pack(
+            anchor="w"
+        )
 
-        # ── URL card (multi-line Text) ────────────────────────────────
-        outer, card = _make_card(self)
-        outer.pack(fill="x", padx=pad, pady=(10, 0))
-
+    def _build_links(self) -> None:
+        card = self._card()
         tk.Label(
             card,
             text="YouTube links \u2014 Shift+Enter for a new line",
             bg=BG_CARD,
             fg=TXT_MUTED,
             font=FONT_LABEL,
-        ).pack(anchor="w", padx=14, pady=(12, 2))
-
-        url_row = tk.Frame(card, bg=BG_CARD)
-        url_row.pack(fill="x", padx=14, pady=(0, 12))
-
+        ).pack(anchor="w", pady=(0, self._px(4)))
         self.url_text = tk.Text(
-            url_row,
-            bg=BG_INPUT,
-            fg=TXT_PRIMARY,
-            insertbackground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_INPUT,
-            bd=0,
-            height=3,
-            wrap="word",
-            undo=True,
+            card, height=3, width=40, wrap="word", undo=True, **self._field_look()
         )
-        self.url_text.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
         self.url_text.bind("<FocusIn>", self._auto_paste)
+        self._pack_field(self.url_text, self._button(card, "Paste", self._paste_url))
 
-        tk.Button(
-            url_row,
-            text="Paste",
-            bg=BG_INPUT,
-            fg=TXT_MUTED,
-            activebackground=BORDER,
-            activeforeground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_SMALL,
-            cursor="hand2",
-            command=self._paste_url,
-            padx=10,
-        ).pack(side="left", ipady=8, anchor="n")
+    def _pack_field(self, field: tk.Text | tk.Entry, button: tk.Button) -> None:
+        """Put *button* to the right of *field*. It was made after it, as Tab
+        goes from one widget to the next in the order they were made, but it is
+        packed before it: the field takes all the width there is."""
+        button.pack(side="right", anchor="n", padx=(self._px(8), 0))
+        field.pack(side="left", fill="x", expand=True)
 
-        # ── Save folder card ──────────────────────────────────────────
-        outer2, card2 = _make_card(self)
-        outer2.pack(fill="x", padx=pad, pady=(10, 0))
-
-        tk.Label(card2, text="Save Folder", bg=BG_CARD, fg=TXT_MUTED, font=FONT_LABEL).pack(
-            anchor="w", padx=14, pady=(12, 2)
+    def _build_folder(self) -> None:
+        card = self._card()
+        tk.Label(card, text="Save Folder", bg=BG_CARD, fg=TXT_MUTED, font=FONT_LABEL).pack(
+            side="left", padx=(0, self._px(10))
         )
-
-        dir_row = tk.Frame(card2, bg=BG_CARD)
-        dir_row.pack(fill="x", padx=14, pady=(0, 12))
-
         self.dir_var = tk.StringVar(value=DEFAULT_FOLDER)
-        tk.Entry(
-            dir_row,
-            textvariable=self.dir_var,
-            bg=BG_INPUT,
-            fg=TXT_PRIMARY,
-            insertbackground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_INPUT,
-            bd=0,
-        ).pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 8))
+        field = tk.Entry(card, textvariable=self.dir_var, **self._field_look())
+        self._pack_field(field, self._button(card, "Browse", self._browse_folder))
 
-        tk.Button(
-            dir_row,
-            text="Browse",
-            bg=BG_INPUT,
-            fg=TXT_MUTED,
-            activebackground=BORDER,
-            activeforeground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_SMALL,
-            cursor="hand2",
-            command=self._browse_folder,
-            padx=10,
-        ).pack(side="left", ipady=7)
-
-        # ── Options card ──────────────────────────────────────────────
-        outer_opt, card_opt = _make_card(self)
-        outer_opt.pack(fill="x", padx=pad, pady=(10, 0))
-
-        tk.Label(card_opt, text="Options", bg=BG_CARD, fg=TXT_MUTED, font=FONT_LABEL).pack(
-            anchor="w", padx=14, pady=(12, 2)
+    def _build_options(self) -> None:
+        card = self._card()
+        row = tk.Frame(card, bg=BG_CARD)
+        row.pack(fill="x", pady=(0, self._px(4)))
+        tk.Label(row, text="Format", bg=BG_CARD, fg=TXT_MUTED, font=FONT_LABEL).pack(
+            side="left", padx=(0, self._px(10))
         )
-
-        opts_inner = tk.Frame(card_opt, bg=BG_CARD)
-        opts_inner.pack(fill="x", padx=14, pady=(0, 12))
-
-        # Format selector
-        fmt_row = tk.Frame(opts_inner, bg=BG_CARD)
-        fmt_row.pack(fill="x", pady=(0, 6))
-
-        tk.Label(fmt_row, text="Format:", bg=BG_CARD, fg=TXT_MUTED, font=FONT_SMALL).pack(
-            side="left", padx=(0, 8)
-        )
-
-        self.format_var = tk.StringVar(value="Best Quality")
+        self.format_var = tk.StringVar(value=FORMAT_LABELS["best"])
         self.format_combo = ttk.Combobox(
-            fmt_row,
+            row,
             textvariable=self.format_var,
             values=list(FORMAT_LABELS.values()),
             state="readonly",
             width=20,
+            font=FONT_SMALL,
             style="Dark.TCombobox",
         )
         self.format_combo.pack(side="left")
 
-        # Checkboxes
-        chk_row = tk.Frame(opts_inner, bg=BG_CARD)
-        chk_row.pack(fill="x")
-
-        self.sub_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            chk_row,
-            text="Download Subtitles (en, ar)",
-            variable=self.sub_var,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left", padx=(0, 16))
-
-        self.sponsor_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            chk_row,
-            text="Remove Sponsors (SponsorBlock)",
-            variable=self.sponsor_var,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left", padx=(0, 16))
-
-        self.playlist_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            chk_row,
-            text="Download Playlist",
-            variable=self.playlist_var,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left")
-
-        perf_row = tk.Frame(opts_inner, bg=BG_CARD)
-        perf_row.pack(fill="x", pady=(6, 0))
-
-        self.prefer_direct_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            perf_row,
-            text="Prefer direct HTTP formats",
-            variable=self.prefer_direct_var,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left", padx=(0, 16))
-
-        # Saved on toggle, not just on download: the launcher reads it at the
-        # next start, before this window exists.
-        self.auto_update_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            perf_row,
-            text="Update yt-dlp & dependencies at startup",
-            variable=self.auto_update_var,
-            command=self._save_current_config,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left")
-
-        cookies_row = tk.Frame(opts_inner, bg=BG_CARD)
-        cookies_row.pack(fill="x", pady=(6, 0))
-
-        # Saved on toggle: someone who switches it off means now.
-        self.cookies_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            cookies_row,
-            text=f"{SIGN_IN_OPTION} (cookies)",
-            variable=self.cookies_var,
-            command=self._save_current_config,
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TXT_PRIMARY,
-            font=FONT_SMALL,
-        ).pack(side="left")
-
-        # ── Thumbnail preview (hidden initially) ──────────────────────
-        self.thumb_frame = tk.Frame(self, bg=BG)
-        self.thumb_label = tk.Label(self.thumb_frame, bg=BG)
-        self.thumb_label.pack(side="left", padx=(0, 12))
-        self.thumb_title_lbl = tk.Label(
-            self.thumb_frame,
-            bg=BG,
-            fg=TXT_PRIMARY,
-            font=FONT_SMALL,
-            wraplength=350,
-            anchor="w",
-            justify="left",
+        grid = tk.Frame(card, bg=BG_CARD)
+        grid.pack(fill="x")
+        self.sub_var = self._checkbox(grid, "Download Subtitles (en, ar)", False)
+        self.sponsor_var = self._checkbox(grid, "Remove Sponsors (SponsorBlock)", False)
+        self.playlist_var = self._checkbox(grid, "Download Playlist", False)
+        self.prefer_direct_var = self._checkbox(grid, "Prefer direct HTTP formats", False)
+        # These two are saved on toggle, not just on download. The launcher
+        # reads the first at the next start, before this window exists, and
+        # someone who switches the second off means now.
+        save = self._save_current_config
+        self.auto_update_var = self._checkbox(
+            grid, "Update yt-dlp & dependencies at startup", True, save
         )
-        self.thumb_title_lbl.pack(side="left", fill="x", expand=True, anchor="w")
+        self.cookies_var = self._checkbox(grid, f"{SIGN_IN_OPTION} (cookies)", False, save)
 
-        # ── Progress bar ──────────────────────────────────────────────
+    def _build_progress(self) -> None:
         self.progress = ttk.Progressbar(
-            self,
-            style="Accent.Horizontal.TProgressbar",
-            mode="indeterminate",
+            self, style="Accent.Horizontal.TProgressbar", mode="determinate"
         )
-        self.progress.pack(fill="x", padx=pad, pady=(14, 0))
+        self.progress.pack(fill="x", padx=self._pad, pady=(self._px(12), 0))
 
-        # ── Speed / ETA row (hidden initially) ────────────────────────
+        # Only there during a download.
         self.speed_eta_frame = tk.Frame(self, bg=BG)
-        self.speed_lbl = tk.Label(
-            self.speed_eta_frame,
-            text="",
-            bg=BG,
-            fg=TXT_MUTED,
-            font=FONT_SMALL,
-            anchor="w",
-        )
+        self.speed_lbl = tk.Label(self.speed_eta_frame, bg=BG, fg=TXT_MUTED, font=FONT_SMALL)
         self.speed_lbl.pack(side="left")
-        self.eta_lbl = tk.Label(
-            self.speed_eta_frame,
-            text="",
-            bg=BG,
-            fg=TXT_MUTED,
-            font=FONT_SMALL,
-            anchor="e",
-        )
+        self.eta_lbl = tk.Label(self.speed_eta_frame, bg=BG, fg=TXT_MUTED, font=FONT_SMALL)
         self.eta_lbl.pack(side="right")
 
-        # ── Status label ──────────────────────────────────────────────
-        # Filled in by __init__ via startup_status(); overwritten on first action.
         self.status_var = tk.StringVar()
         self.status_lbl = tk.Label(
             self,
@@ -858,156 +769,148 @@ class App(tk.Tk):
             bg=BG,
             fg=TXT_MUTED,
             font=FONT_SMALL,
-            wraplength=580,
             anchor="w",
             justify="left",
         )
-        self.status_lbl.pack(fill="x", padx=pad, pady=(6, 0))
-
-        # ── Buttons row ───────────────────────────────────────────────
-        btn_row = tk.Frame(self, bg=BG)
-        btn_row.pack(fill="x", padx=pad, pady=(12, 0))
-
-        self.btn = tk.Button(
-            btn_row,
-            text="Download",
-            bg=ACCENT,
-            fg="white",
-            activebackground=ACCENT_DARK,
-            activeforeground="white",
-            relief="flat",
-            font=FONT_BTN,
-            cursor="hand2",
-            bd=0,
-            command=self._start_download,
-        )
-        self.btn.pack(side="left", ipadx=24, ipady=10)
-        self.btn.bind(
-            "<Enter>",
-            lambda e: (
-                self.btn.config(bg=ACCENT_GLOW) if str(self.btn["state"]) != "disabled" else None
-            ),
-        )
-        self.btn.bind(
-            "<Leave>",
-            lambda e: self.btn.config(bg=ACCENT) if str(self.btn["state"]) != "disabled" else None,
+        self.status_lbl.pack(fill="x", padx=self._pad, pady=(self._px(4), 0))
+        self.status_lbl.bind(
+            "<Configure>", lambda event: self.status_lbl.configure(wraplength=event.width)
         )
 
-        self.open_btn = tk.Button(
-            btn_row,
-            text="Open Folder",
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            activebackground=BORDER,
-            activeforeground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_BTN,
-            cursor="hand2",
-            bd=0,
-            command=self._open_folder,
+    def _build_buttons(self) -> None:
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", padx=self._pad, pady=(self._px(10), 0))
+        large: dict[str, Any] = {
+            "font": FONT_BTN,
+            "bg": BG_CARD,
+            "padx": self._px(18),
+            "pady": self._px(7),
+        }
+        self.btn = self._button(
+            row,
+            "Download",
+            self._start_download,
+            **{
+                **large,
+                "bg": ACCENT_BUTTON,
+                "fg": "white",
+                "activebackground": ACCENT_DARK,
+                "activeforeground": "white",
+                "disabledforeground": TXT_MUTED,
+                "highlightbackground": BG,
+            },
+        )
+        self.btn.pack(side="left")
+        self.btn.bind("<Enter>", lambda _event: self._colour_download_button(ACCENT_DARK))
+        self.btn.bind("<Leave>", lambda _event: self._colour_download_button(ACCENT_BUTTON))
+        # These come and go: see _show_buttons().
+        self.retry_btn = self._button(
+            row, "Retry failed", self._retry_failed, **{**large, "fg": TXT_WARN}
+        )
+        self.open_btn = self._button(row, "Open Folder", self._open_folder, **large)
+        self.copy_title_btn = self._button(row, "Copy Title", self._copy_title, **large)
+        self.cancel_btn = self._button(
+            row, "Cancel", self._cancel_download, **{**large, "fg": TXT_ERROR}
         )
 
-        self.retry_btn = tk.Button(
-            btn_row,
-            text="Retry failed",
-            bg=BG_CARD,
-            fg=TXT_WARN,
-            activebackground=BORDER,
-            activeforeground=TXT_WARN,
-            relief="flat",
-            font=FONT_BTN,
-            cursor="hand2",
-            bd=0,
-            command=self._retry_failed,
-        )
+    def _colour_download_button(self, colour: str) -> None:
+        if str(self.btn["state"]) != "disabled":
+            self.btn.configure(bg=colour)
 
-        self.copy_title_btn = tk.Button(
-            btn_row,
-            text="Copy Title",
-            bg=BG_CARD,
-            fg=TXT_MUTED,
-            activebackground=BORDER,
-            activeforeground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_BTN,
-            cursor="hand2",
-            bd=0,
-            command=self._copy_title,
-        )
+    def _show_buttons(self, *buttons: tk.Button) -> None:
+        """Have these beside "Download", and no others."""
+        for button in (self.retry_btn, self.open_btn, self.copy_title_btn, self.cancel_btn):
+            button.pack_forget()
+        for button in buttons:
+            button.pack(side="left", padx=(self._px(10), 0))
 
-        self.cancel_btn = tk.Button(
-            btn_row,
-            text="Cancel",
-            bg=BG_CARD,
-            fg=TXT_ERROR,
-            activebackground=BORDER,
-            activeforeground=TXT_ERROR,
-            relief="flat",
-            font=FONT_BTN,
-            cursor="hand2",
-            bd=0,
-            command=self._cancel_download,
+    def _build_history(self) -> None:
+        panel = tk.Frame(self, bg=BG)
+        # From the bottom, so that the thumbnail gets the room in between, and
+        # only what this leaves of it.
+        panel.pack(
+            side="bottom",
+            fill="both",
+            expand=True,
+            padx=self._pad,
+            pady=(self._px(12), self._px(14)),
         )
-
-        # ── History panel ─────────────────────────────────────────────
-        hist_hdr = tk.Frame(self, bg=BG)
-        hist_hdr.pack(fill="x", padx=pad, pady=(18, 4))
-        tk.Label(hist_hdr, text="Recent Downloads", bg=BG, fg=TXT_MUTED, font=FONT_LABEL).pack(
+        header = tk.Frame(panel, bg=BG)
+        header.pack(fill="x", pady=(0, self._px(4)))
+        tk.Label(header, text="Recent Downloads", bg=BG, fg=TXT_MUTED, font=FONT_LABEL).pack(
             side="left"
         )
+        plain: dict[str, Any] = {"bg": BG, "highlightbackground": BG, "pady": 0}
+        clear = self._button(header, "Clear", self._clear_history, **plain)
+        self._button(header, "Export", self._export_history, **plain).pack(side="right")
+        clear.pack(side="right")
 
-        tk.Button(
-            hist_hdr,
-            text="Export",
-            bg=BG,
-            fg=TXT_MUTED,
-            activebackground=BG,
-            activeforeground=TXT_PRIMARY,
-            relief="flat",
-            font=FONT_SMALL,
-            cursor="hand2",
-            command=self._export_history,
-            bd=0,
-        ).pack(side="right", padx=(8, 0))
-
-        tk.Button(
-            hist_hdr,
-            text="Clear",
-            bg=BG,
-            fg=TXT_MUTED,
-            activebackground=BG,
-            activeforeground=TXT_ERROR,
-            relief="flat",
-            font=FONT_SMALL,
-            cursor="hand2",
-            command=self._clear_history,
-            bd=0,
-        ).pack(side="right")
-
-        outer3, card3 = _make_card(self)
-        outer3.pack(fill="both", padx=pad, pady=(0, pad), expand=True)
-
-        scrollbar = tk.Scrollbar(
-            card3, bg=BG_CARD, troughcolor=BG_INPUT, relief="flat", bd=0, width=8
-        )
+        box = tk.Frame(panel, bg=BG_CARD)
+        box.pack(fill="both", expand=True)
+        scrollbar = tk.Scrollbar(box, bg=BG_CARD, troughcolor=BG_INPUT, relief="flat", bd=0)
         self.hist_list = tk.Listbox(
-            card3,
+            box,
             bg=BG_CARD,
             fg=TXT_MUTED,
             selectbackground=BG_INPUT,
             selectforeground=TXT_PRIMARY,
             relief="flat",
-            bd=0,
+            bd=self._px(4),
+            highlightthickness=1,
+            highlightbackground=BORDER_FIELD,
+            highlightcolor=TXT_PRIMARY,
             font=FONT_HIST,
             activestyle="none",
             yscrollcommand=scrollbar.set,
-            height=6,
+            height=3,  # at least; it grows with the window
         )
         scrollbar.config(command=self.hist_list.yview)  # type: ignore[arg-type]
-        self.hist_list.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        scrollbar.pack(side="right", fill="y", pady=6)
-
+        scrollbar.pack(side="right", fill="y")
+        self.hist_list.pack(side="left", fill="both", expand=True)
         self._refresh_history_ui()
+
+    def _build_thumbnail(self) -> None:
+        """Shown once a video has one: see _display_thumbnail()."""
+        self.thumb_frame = tk.Frame(self, bg=BG)
+        self.thumb_label = tk.Label(self.thumb_frame, bg=BG)
+        self.thumb_label.pack(side="left", padx=(0, self._px(12)))
+        self.thumb_title_lbl = tk.Label(
+            self.thumb_frame,
+            bg=BG,
+            fg=TXT_PRIMARY,
+            font=FONT_SMALL,
+            anchor="w",
+            justify="left",
+        )
+        self.thumb_title_lbl.pack(side="left", fill="x", expand=True, anchor="w")
+        self.thumb_title_lbl.bind(
+            "<Configure>", lambda event: self.thumb_title_lbl.configure(wraplength=event.width)
+        )
+
+    def _fit_window(self) -> None:
+        """Give the window its size and its place, so that no button is out of sight.
+
+        It can be made no smaller than what its widgets ask for, with every row
+        there that comes and goes. From then on it keeps the size the user gave
+        it: such a row takes its room from the history.
+        """
+        self._show_buttons(self.retry_btn, self.open_btn, self.copy_title_btn)
+        self._show_speed_eta()
+        self.status_var.set("\n\n")
+        self.update_idletasks()
+        # Of the screen, the taskbar and the title bar need some.
+        room = self.winfo_screenheight() * 88 // 100
+        width, height = self.winfo_reqwidth(), min(self.winfo_reqheight(), room)
+        self.minsize(width, height)
+        self._show_buttons()
+        self._hide_speed_eta()
+        self.status_var.set("")
+
+        width = max(width, self._px(780))
+        height = min(height + self._px(120), room)  # a thumbnail, or more of the history
+        x = max(0, (self.winfo_screenwidth() - width) // 2)
+        y = max(0, (room - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     # ------------------------------------------------------------------
     # Config persistence
@@ -1067,13 +970,6 @@ class App(tk.Tk):
             return
         with contextlib.suppress(RuntimeError, tk.TclError):
             self.after(ms, func, *args)
-
-    def _center(self) -> None:
-        self.update_idletasks()
-        w, h = self.winfo_width(), self.winfo_height()
-        x = (self.winfo_screenwidth() - w) // 2
-        y = (self.winfo_screenheight() - h) // 2
-        self.geometry(f"+{x}+{y}")
 
     def _on_closing(self) -> None:
         """Handle window close: cancel active download first, then destroy.
@@ -1279,14 +1175,17 @@ class App(tk.Tk):
             return
         try:
             img = _Image.open(io.BytesIO(data), formats=_THUMB_FORMATS)
-            w, h = img.size
-            if w > 200:
-                ratio = 200 / w
-                img = img.resize((200, int(h * ratio)), _Image.LANCZOS)
+            # A Short is upright, and would push the history out of the window.
+            img.thumbnail((self._px(200), self._px(112)), _Image.LANCZOS)
             self._thumb_photo = _ImageTk.PhotoImage(img)
             self.thumb_label.configure(image=self._thumb_photo)
             self.thumb_title_lbl.configure(text=title)
-            self.thumb_frame.pack(fill="x", padx=20, pady=(10, 0), before=self.progress)
+            self.thumb_frame.pack_forget()
+            self.update_idletasks()
+            # A strip of it would only look like a mistake.
+            needed = self.thumb_frame.winfo_reqheight() + self._px(10)
+            if self.winfo_height() - self.winfo_reqheight() >= needed:
+                self.thumb_frame.pack(fill="x", padx=self._pad, pady=(self._px(10), 0))
         except Exception:  # noqa: S110
             pass
 
@@ -1298,7 +1197,9 @@ class App(tk.Tk):
     # Speed / ETA helpers
     # ------------------------------------------------------------------
     def _show_speed_eta(self) -> None:
-        self.speed_eta_frame.pack(fill="x", padx=20, pady=(4, 0), after=self.progress)
+        self.speed_eta_frame.pack(
+            fill="x", padx=self._pad, pady=(self._px(4), 0), after=self.progress
+        )
 
     def _hide_speed_eta(self) -> None:
         self.speed_eta_frame.pack_forget()
@@ -1443,10 +1344,8 @@ class App(tk.Tk):
         )
 
         # UI state
-        self.btn.configure(state="disabled", bg="#444455")
-        for button in (self.retry_btn, self.open_btn, self.copy_title_btn):
-            button.pack_forget()
-        self.cancel_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+        self.btn.configure(state="disabled", bg=BG_INPUT)
+        self._show_buttons(self.cancel_btn)
         self.progress.configure(mode="indeterminate", value=0)
         self.progress.start(10)
         self._show_speed_eta()
@@ -1535,17 +1434,7 @@ class App(tk.Tk):
         self._download_active = False
         self._close_retries = 0
         self.progress.stop()
-        self.btn.configure(state="normal", bg=ACCENT, text="Download")
-        self.btn.bind(
-            "<Enter>",
-            lambda e: (
-                self.btn.config(bg=ACCENT_GLOW) if str(self.btn["state"]) != "disabled" else None
-            ),
-        )
-        self.btn.bind(
-            "<Leave>",
-            lambda e: self.btn.config(bg=ACCENT) if str(self.btn["state"]) != "disabled" else None,
-        )
+        self.btn.configure(state="normal", bg=ACCENT_BUTTON)
         self.cancel_btn.pack_forget()
         self._hide_speed_eta()
 
@@ -1563,8 +1452,7 @@ class App(tk.Tk):
         if on_disk:
             self._last_title = on_disk[-1].title
             shown += [self.open_btn, self.copy_title_btn]
-        for button in shown:
-            button.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+        self._show_buttons(*shown)
         value = 0 if not on_disk else 100 if clean else 50
         self.progress.configure(mode="determinate", value=value)
 

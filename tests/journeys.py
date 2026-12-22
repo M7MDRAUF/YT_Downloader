@@ -171,6 +171,8 @@ class _HeadlessApp(gui.App):
         self._retry = []
         self._links_seen = set()
         self._closing = False
+        self._px = round
+        self._pad = 20
         self._progress_determinate = False
         self._close_retries = 0
         self._child_procs = set()
