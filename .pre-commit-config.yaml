@@ -1,6 +1,5 @@
-# Mirrors the CI `quality` job. ruff and mypy already pass on this repo, so
-# wiring them locally costs nothing and prevents the drift that let a wrong
-# README default and a dead code branch survive several releases.
+# The quick part of the CI `quality` job: ruff on everything, mypy on the app's
+# modules. CI also type-checks the tests and runs bandit and vulture.
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.16.9
