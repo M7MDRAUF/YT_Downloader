@@ -10,6 +10,7 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+from urllib.parse import unquote
 from urllib.request import Request
 
 import pytest
@@ -195,13 +196,15 @@ class TestThumbnails:
 
     @pytest.fixture
     def server(self) -> Iterator[str]:
-        """Serves "picture", and sends "/to/<path>" on to "/<path>"."""
+        """Serves "picture", except where it sends on to somewhere else."""
+        sent_on = {"/moved": "/public", "/trap": "/private", "/far trap": "/trap"}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if self.path.startswith("/to/"):
+                target = sent_on.get(unquote(self.path))
+                if target is not None:
                     self.send_response(302)
-                    self.send_header("Location", self.path.removeprefix("/to"))
+                    self.send_header("Location", target)
                     self.end_headers()
                     return
                 self.send_response(200)
@@ -223,12 +226,12 @@ class TestThumbnails:
         monkeypatch.setattr(gui, "_is_safe_url", lambda url: "private" not in url)
 
     def test_a_redirect_is_followed(self, server: str) -> None:
-        assert gui._fetch_thumbnail(f"{server}/to/public") == b"picture"
+        assert gui._fetch_thumbnail(f"{server}/moved") == b"picture"
 
     def test_but_not_to_an_address_that_is_refused(self, server: str) -> None:
         assert gui._fetch_thumbnail(f"{server}/private") is None
-        assert gui._fetch_thumbnail(f"{server}/to/private") is None
-        assert gui._fetch_thumbnail(f"{server}/to/to/private") is None
+        assert gui._fetch_thumbnail(f"{server}/trap") is None
+        assert gui._fetch_thumbnail(f"{server}/far%20trap") is None
 
     def test_the_real_rule_is_the_one_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.undo()
