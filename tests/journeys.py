@@ -55,6 +55,7 @@ class GuiRun(Run):
     history: list[dict[str, str]]  # entries added by this run, oldest first
     urls_left: list[str]  # still in the URL box, so one press starts them again
     can_retry: bool  # "Retry failed" is on offer
+    questions: list[str]  # that the window asked before it began
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,7 @@ class _HeadlessApp(gui.App):
     ) -> None:
         self.said: list[tuple[str, str]] = []  # every (status line, state)
         self.on_history: Callable[[], object] | None = None
+        self.on_status: Callable[[str], object] | None = None
 
         self._download_active = False
         self._destroyed = False
@@ -211,6 +213,8 @@ class _HeadlessApp(gui.App):
     def _set_status(self, msg: str, state: str = "idle") -> None:
         super()._set_status(msg, state)
         self.said.append((msg, state))
+        if self.on_status is not None:
+            self.on_status(msg)
 
     def _add_history(self, *args: Any, **kwargs: Any) -> None:
         super()._add_history(*args, **kwargs)
@@ -226,9 +230,10 @@ def _is_shown(button: Any) -> bool:
 class Window:
     """The open window. ``open_window`` makes one."""
 
-    def __init__(self, app: _HeadlessApp, output_dir: pathlib.Path) -> None:
+    def __init__(self, app: _HeadlessApp, output_dir: pathlib.Path, ask: mock.MagicMock) -> None:
         self._app = app
         self._output_dir = output_dir
+        self._ask = ask
 
     def type(self, text: str) -> None:
         """Add a line to the URL box, at any moment."""
@@ -254,10 +259,12 @@ class Window:
         *,
         cancel: Cancel | None = None,
         on_history: Callable[[], object] | None = None,
+        on_status: Callable[[str], object] | None = None,
     ) -> GuiRun:
         app = self._app
         app.said.clear()
-        app.on_history = on_history
+        app.on_history, app.on_status = on_history, on_status
+        self._ask.reset_mock()
         before = len(app._history)
         connected = cancel._connected_to(app._cancel_download) if cancel else None
         with connected or contextlib.nullcontext():
@@ -277,6 +284,7 @@ class Window:
             history=history,
             urls_left=app._get_urls(),
             can_retry=_is_shown(app.retry_btn),
+            questions=[call.args[1] for call in self._ask.call_args_list],
         )
 
 
@@ -290,8 +298,12 @@ def open_window(
     sponsorblock: bool = False,
     playlist: bool = False,
     prefer_direct_formats: bool = False,
+    answer: bool = False,
 ) -> Iterator[Window]:
-    """Open the window with *urls* in the box and the options set."""
+    """Open the window with *urls* in the box and the options set.
+
+    *answer* is what the user says to every question.
+    """
     options = {
         "format_preset": format_preset,
         "subtitles": subtitles,
@@ -308,8 +320,9 @@ def open_window(
         mock.patch.object(gui, "HISTORY_FILE", os.path.join(user_data, "history.json")),
         mock.patch.object(gui, "has_ffmpeg", return_value=True),
         mock.patch.object(gui, "threading", inline),
+        mock.patch.object(gui.messagebox, "askyesno", return_value=answer) as ask,
     ):
-        yield Window(app, output_dir)
+        yield Window(app, output_dir, ask)
 
 
 def run_gui(
@@ -318,16 +331,17 @@ def run_gui(
     *,
     cancel: Cancel | None = None,
     on_history: Callable[[], object] | None = None,
+    on_status: Callable[[str], object] | None = None,
     **options: Any,
 ) -> GuiRun:
     """Put *urls* in the window, press Download and wait until it is done.
 
     *on_history* is called after every entry added to the history, which is
-    the moment between one URL of a queue and the next. For the other options
-    see ``open_window``.
+    the moment between one URL of a queue and the next. *on_status* gets every
+    status line. For the other options see ``open_window``.
     """
     with open_window(urls, output_dir, **options) as window:
-        return window.download(cancel=cancel, on_history=on_history)
+        return window.download(cancel=cancel, on_history=on_history, on_status=on_status)
 
 
 # ---------------------------------------------------------------------------

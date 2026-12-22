@@ -39,6 +39,7 @@ from download import (
     describe_ejs_status,
     get_ydl_version,
     has_ffmpeg,
+    is_playlist_url,
     is_valid_url,
 )
 from engine import (
@@ -298,14 +299,23 @@ def _make_card(parent: tk.Misc) -> tuple[tk.Frame, tk.Frame]:
     return outer, inner
 
 
+def _terminate(proc: Any) -> None:
+    with contextlib.suppress(OSError):
+        proc.terminate()
+
+
 @contextlib.contextmanager
 def _track_child_processes(
-    sink: set[Any], lock: AbstractContextManager[Any] | None = None
+    sink: set[Any],
+    lock: AbstractContextManager[Any] | None = None,
+    stop: threading.Event | None = None,
 ) -> Iterator[None]:
     """Register every ``Popen`` created inside the block into *sink*.
 
     yt-dlp spawns ffmpeg via :class:`subprocess.Popen`; tracking those handles
-    lets the app terminate them on window close instead of orphaning them.
+    lets the app terminate them on Cancel, and on window close instead of
+    orphaning them. A process that starts once *stop* is set is ended at once:
+    whoever set it has already been through *sink*.
 
     Binding and restoring the patch inside a single context manager keeps the
     two structurally inseparable — an earlier version bound the original inside
@@ -322,6 +332,8 @@ def _track_child_processes(
                 sink.add(popen_self)
         else:
             sink.add(popen_self)
+        if stop is not None and stop.is_set():
+            _terminate(popen_self)
 
     subprocess.Popen.__init__ = tracking  # type: ignore[assignment]
     try:
@@ -946,22 +958,28 @@ class App(tk.Tk):
         from staying open indefinitely if the download thread blocks.
         """
         if self._download_active:
-            self._cancel_event.set()
-            # Terminate tracked ffmpeg subprocesses to avoid orphans.  Drain
-            # under the lock: a plain list()+clear() loses any process the
-            # worker thread registers between the two statements.
-            with self._procs_lock:
-                pending = list(self._child_procs)
-                self._child_procs.clear()
-            for proc in pending:
-                with contextlib.suppress(OSError):
-                    proc.terminate()
+            self._stop_worker()
             self._close_retries += 1
             if self._close_retries < 25:
                 self.after(200, self._on_closing)
                 return
         self._destroyed = True
         self.destroy()
+
+    def _stop_worker(self) -> None:
+        """Make the download end soon, whatever it is doing.
+
+        The event stops it at the next request or block of data. ffmpeg, or the
+        Deno that solves YouTube's challenges, would first run to its end.
+        """
+        self._cancel_event.set()
+        # Drain under the lock: a plain list()+clear() loses any process the
+        # worker thread registers between the two statements.
+        with self._procs_lock:
+            pending = list(self._child_procs)
+            self._child_procs.clear()
+        for proc in pending:
+            _terminate(proc)
 
     def _set_status(self, msg: str, state: str = "idle") -> None:
         colors = {
@@ -1220,7 +1238,25 @@ class App(tk.Tk):
             return
 
         playlist = self.playlist_var.get()
-        self._start([_Job(url, playlist, url) for url in urls])
+        lists = [] if playlist else [url for url in urls if is_playlist_url(url)]
+        if lists and not self._wants_all_videos(lists):
+            urls = [url for url in urls if url not in lists]
+            lists = []
+            if not urls:
+                self._set_status("Nothing was downloaded. The link is still in the box.", "idle")
+        self._start([_Job(url, playlist or url in lists, url) for url in urls])
+
+    @staticmethod
+    def _wants_all_videos(lists: list[str]) -> bool:
+        """Ask: a link to one video and a link to thousands look much the same."""
+        shown = "\n".join(lists[:5])
+        if len(lists) > 5:
+            shown += f"\nand {len(lists) - 5} more"
+        return messagebox.askyesno(
+            "Download Playlist?",
+            f"This leads to a playlist or channel, not to one video:\n\n{shown}\n\n"
+            "Download every video in it?",
+        )
 
     def _retry_failed(self) -> None:
         # With the settings as they are now: the folder may have been the reason.
@@ -1270,14 +1306,13 @@ class App(tk.Tk):
         threading.Thread(target=self._download_thread, args=(jobs, options), daemon=True).start()
 
     def _cancel_download(self) -> None:
-        self._cancel_event.set()
         self._set_status("Cancelling\u2026", "idle")
+        self._stop_worker()
 
     def _download_thread(self, jobs: list[_Job], options: DownloadOptions) -> None:
         reports: list[UrlReport] = []
         try:
-            # Track ffmpeg subprocesses so we can terminate them on window close.
-            with _track_child_processes(self._child_procs, self._procs_lock):
+            with _track_child_processes(self._child_procs, self._procs_lock, self._cancel_event):
                 for i, job in enumerate(jobs, 1):
                     position = f" \u2014 URL {i} / {len(jobs)}" if len(jobs) > 1 else ""
                     self._safe_after(0, self._reset_progress_for_url)

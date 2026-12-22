@@ -157,6 +157,9 @@ class TestBuildYdlOpts:
         opts = download.build_ydl_opts(subtitles=True)
         assert opts["writesubtitles"] is True
         assert opts["writeautomaticsub"] is True
+        # Neither the video nor its subtitles are fetched again when they are
+        # there: yt-dlp would delete them first.
+        assert opts["overwrites"] is False
 
     def test_no_subtitles_by_default(self) -> None:
         opts = download.build_ydl_opts()
@@ -175,6 +178,8 @@ class TestBuildYdlOpts:
         opts = download.build_ydl_opts(playlist=True)
         assert "playlistend" not in opts
         assert opts["lazy_playlist"] is True
+        # What is known about a finished video is not kept until the end.
+        assert opts["extract_flat"] == "discard_in_playlist"
 
     def test_a_playlist_can_be_limited(self) -> None:
         opts = download.build_ydl_opts(playlist=True, playlist_limit=200)
@@ -627,6 +632,17 @@ class TestMain:
             download.main(["https://example.com/video"])
         assert exc.value.code == 1
         assert "doesn't look like a YouTube URL" in capsys.readouterr().out
+
+    def test_exits_1_on_a_playlist_without_the_option(
+        self, fake_engine: FakeEngine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as exc:
+            download.main(["https://www.youtube.com/@studio"])
+        assert exc.value.code == 1
+        assert "--playlist" in capsys.readouterr().out
+        assert fake_engine.url == ""
+        download.main(["https://www.youtube.com/@studio", "--playlist"])
+        assert fake_engine.options.playlist
 
     def test_exits_1_when_ffmpeg_missing(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

@@ -252,6 +252,44 @@ class TestTrackChildProcesses:
             proc.wait()
         assert proc in sink
 
+    def test_a_process_that_starts_after_the_cancel_is_ended(self) -> None:
+        """Cancel can come between the check for it and the start of ffmpeg."""
+        stop = threading.Event()
+        with gui._track_child_processes(set(), None, stop):
+            before = subprocess.Popen(_SLEEP)
+            stop.set()
+            after = subprocess.Popen(_SLEEP)
+            try:
+                assert after.wait(10) != 0
+                assert before.poll() is None  # whoever cancels ends this one
+            finally:
+                before.kill()
+                before.wait()
+
+
+_SLEEP = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+
+class TestEndingChildProcesses:
+    @pytest.mark.parametrize("button", ["_cancel_download", "_on_closing"])
+    def test_cancel_and_close_end_what_is_running(self, button: str) -> None:
+        app = gui.App.__new__(gui.App)
+        app._download_active = True
+        app._cancel_event = threading.Event()
+        app._close_retries = 0
+        app._procs_lock = threading.Lock()
+        app._child_procs = {subprocess.Popen(_SLEEP)}
+        app._set_status = lambda *_args: None  # type: ignore[method-assign]
+        app.after = lambda *_args: ""  # type: ignore[method-assign, assignment]
+        (proc,) = app._child_procs
+        try:
+            getattr(app, button)()
+            assert proc.wait(10) != 0
+        finally:
+            proc.kill()
+        assert app._cancel_event.is_set()
+        assert app._child_procs == set()
+
 
 class TestStartupStatus:
     """The status line the window opens with, before any user action."""

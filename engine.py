@@ -392,6 +392,17 @@ class EngineYDL(yt_dlp.YoutubeDL):
         if self._cancel.is_set():
             raise DownloadCancelled("Cancelled by user")
 
+    def _wait_for_youtube(self, formats: Sequence[Any]) -> None:
+        """Wait until YouTube lets the video be fetched, some seconds after its page.
+
+        yt-dlp does this too, but it sleeps through a cancel. After this it has
+        nothing left to wait for.
+        """
+        start = max(fmt.get("available_at") or 0 for fmt in formats)
+        while (left := start - time.time()) > 0:
+            self._stop_if_cancelled()
+            time.sleep(min(left, 0.1))
+
     def urlopen(self, req: Any) -> Any:
         self._stop_if_cancelled()
         return super().urlopen(req)
@@ -494,7 +505,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
         """
         downloader: Any = get_suitable_downloader(info, self.params)
         in_pieces = subtitle or (downloader is not None and issubclass(downloader, FragmentFD))
-        formats = info.get("requested_formats") or []
+        formats = info.get("requested_formats") or [info]
+        self._wait_for_youtube(formats)
         names = [fmt["filepath"] for fmt in formats if fmt.get("filepath")] or [name]
         for each in names:
             if in_pieces or os.path.exists(f"{each}.ytdl"):
@@ -519,6 +531,18 @@ class EngineYDL(yt_dlp.YoutubeDL):
 
     # -- steps that may fail without losing the video -----------------------
 
+    def process_subtitles(
+        self, video_id: str, normal_subtitles: Any, automatic_captions: Any
+    ) -> Any:
+        """No automatic captions in a language that has real subtitles."""
+        real = {_language(key) for key in normal_subtitles or ()}
+        automatic = {
+            key: tracks
+            for key, tracks in (automatic_captions or {}).items()
+            if _language(key) not in real
+        }
+        return super().process_subtitles(video_id, normal_subtitles, automatic)
+
     def _write_subtitles(self, info_dict: Any, filename: str) -> list[Any]:
         """Subtitles are an extra: without them the video is still worth having."""
         ignore_errors = self.params["ignoreerrors"]
@@ -533,12 +557,10 @@ class EngineYDL(yt_dlp.YoutubeDL):
         return list(written or [])
 
     def _name_missing_subtitles(self, info_dict: Any) -> None:
-        found = {
-            str(key).split("-")[0].lower() for key in info_dict.get("requested_subtitles") or ()
-        }
-        missing = [name for code, name in SUBTITLE_LANGUAGES.items() if code not in found]
-        if missing:
-            self._warnings.append(f"There are no {' or '.join(missing)} subtitles")
+        found = {_language(key) for key in info_dict.get("requested_subtitles") or ()}
+        for code, name in SUBTITLE_LANGUAGES.items():
+            if code not in found:
+                self._warnings.append(f"There are no {name} subtitles")
 
     def run_pp(self, pp: Any, infodict: Any) -> Any:
         path = str(infodict.get("filepath") or "")
@@ -557,6 +579,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
                 self._warnings.append(f"The sponsor segments were not removed: {_plain(exc)}")
                 return infodict
             raise
+
+
+def _language(key: str) -> str:
+    """The language of a subtitle track: "en" for "en-US"."""
+    return key.split("-")[0].lower()
 
 
 def _undo(pp: Any, path: str) -> None:

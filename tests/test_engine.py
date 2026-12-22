@@ -7,6 +7,7 @@ What the window and the command make of it is in tests/test_journeys.py.
 import os
 import pathlib
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.error import URLError
@@ -15,6 +16,7 @@ import pytest
 import yt_dlp
 from yt_dlp.downloader.fragment import FragmentFD
 from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP, FFmpegPostProcessor
+from yt_dlp.postprocessor.modify_chapters import ModifyChaptersPP
 from yt_dlp.utils import PostProcessingError, ThrottledDownload
 
 import download
@@ -373,6 +375,15 @@ class TestMp3:
         assert statuses(report) == [SAVED]
         assert len(mp3.read_bytes()) == len(whole)
 
+    def test_subtitles_can_still_be_fetched_for_one(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Song", audio_only("sound", b"sound"), subtitles={"en": "english"})
+        out.mkdir()
+        (out / f"Song [{video.id}].mp3").write_bytes(b"converted")
+        report = fetch(video.url, out, format_preset="audio", subtitles=True)
+        assert statuses(report) == [PRESENT]
+        assert files(out) == [f"Song [{video.id}].en.srt", f"Song [{video.id}].mp3"]
+        assert video.media[0].path not in tube.requests
+
     @pytest.mark.parametrize("ending", [PostProcessingError("disk full"), KeyboardInterrupt()])
     def test_a_conversion_that_ends_early_leaves_none(
         self,
@@ -565,6 +576,26 @@ class TestCancel:
         assert report.items == ()
         assert tube.requests == []
 
+    def test_while_youtube_makes_it_wait(self, tube: Tube, out: pathlib.Path) -> None:
+        # The seconds an advertisement would take, which yt-dlp sleeps through.
+        video, cancel = tube.video("Intro", progressive("first")), threading.Event()
+        video.formats[0]["available_at"] = int(time.time()) + 30
+        timer = threading.Timer(0.3, cancel.set)
+        timer.start()
+        began = time.monotonic()
+        report = fetch(video.url, out, cancel=cancel)
+        timer.join()
+        assert report.cancelled
+        assert time.monotonic() - began < 10
+
+    def test_control_it_does_wait(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        video.formats[0]["available_at"] = available_at = int(time.time()) + 2
+        asked_at: list[float] = []
+        video.media[0].hold(lambda: asked_at.append(time.time()))
+        assert statuses(fetch(video.url, out)) == [SAVED]
+        assert asked_at[0] >= available_at
+
     def test_what_was_finished_is_in_the_report(self, tube: Tube, out: pathlib.Path) -> None:
         videos = [tube.video(f"Lesson {n}", progressive(f"{n}")) for n in range(3)]
         cancel = threading.Event()
@@ -653,6 +684,86 @@ class TestRepairs:
         report = fetch(video.url, out)
         assert statuses(report) == [SAVED]
         assert pathlib.Path(report.items[0].path).read_bytes() == b"repaired"
+
+
+class TestSponsorBlock:
+    def test_a_cut_that_fails_halfway_gives_the_video_back(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp moves the original aside before it puts the shorter one in
+        # its place, and a virus scanner can be reading that one.
+        def run(_self: Any, info: dict[str, Any]) -> None:
+            path = pathlib.Path(info["filepath"])
+            path.with_suffix(".temp.mp4").write_bytes(b"shorter")
+            path.rename(path.with_suffix(".uncut.mp4"))
+            raise PermissionError(13, "in use")
+
+        monkeypatch.setattr(ModifyChaptersPP, "run", run)
+        video = tube.video("Intro", progressive("first"))
+        tube.sponsors(video)
+        report = fetch(video.url, out, sponsorblock=True)
+        assert statuses(report) == [SAVED]
+        assert "in use" in report.items[0].warnings[0]
+        assert files(out) == [f"Intro [{video.id}] 360p.mp4"]
+        assert tube.names({"": pathlib.Path(report.items[0].path).read_bytes()}) == ["first"]
+
+
+class TestSubtitles:
+    @pytest.mark.parametrize("status", [404, 429, 503])
+    def test_one_that_cannot_be_fetched_is_a_warning(
+        self, tube: Tube, out: pathlib.Path, status: int
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "a", "ar": "b"})
+        video.subtitles["en"].status = status
+        report = fetch(video.url, out, subtitles=True)
+        assert statuses(report) == [SAVED]
+        (warning,) = report.items[0].warnings
+        assert str(status) in warning
+        name = f"Intro [{video.id}] 360p"
+        assert files(out) == [f"{name}.ar.srt", f"{name}.mp4"]
+
+    def test_an_error_after_them_is_still_a_failure(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "a", "ar": "b"})
+        video.media[0].status = 403
+        report = fetch(video.url, out, subtitles=True)
+        assert statuses(report) == [FAILED]
+
+    def test_each_missing_language_is_named(self, tube: Tube, out: pathlib.Path) -> None:
+        report = fetch(tube.video("Intro", progressive("first")).url, out, subtitles=True)
+        assert report.items[0].warnings == (
+            "There are no English subtitles",
+            "There are no Arabic subtitles",
+        )
+
+
+class TestSubtitleLanguages:
+    # As YouTube lists them: a translation into every language, of the
+    # automatic captions ("ar") and of every real track ("ar-en-US").
+    AUTOMATIC = (
+        *("en", "en-orig", "ar", "fr", "de"),
+        *(f"{into}-{track}" for into in ("en", "ar", "fr") for track in ("en-US", "fr", "de")),
+    )
+
+    @pytest.mark.parametrize(
+        ("real", "expected"),
+        [
+            ((), ["en", "ar"]),
+            (("fr", "de"), ["en", "ar"]),
+            # No automatic captions in a language that has real ones.
+            (("en-US", "en-GB", "fr"), ["en-US", "en-GB", "ar"]),
+            (("en", "ar-EG", "ar-001"), ["en", "ar-EG", "ar-001"]),
+        ],
+    )
+    def test_which_are_fetched(
+        self, out: pathlib.Path, real: tuple[str, ...], expected: list[str]
+    ) -> None:
+        options = DownloadOptions(str(out), subtitles=True)
+        ydl = engine.EngineYDL("https://youtu.be/x", options, Listener(), threading.Event())
+        tracks = [{"ext": "srt", "url": "u"}]
+        chosen = ydl.process_subtitles(
+            "id", dict.fromkeys(real, tracks), dict.fromkeys(self.AUTOMATIC, tracks)
+        )
+        assert list(chosen or {}) == expected
 
 
 class TestOptions:

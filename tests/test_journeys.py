@@ -8,8 +8,14 @@ Each test of something that once went wrong has a control beside it: the same
 journey without the trigger.
 """
 
+import io
 import pathlib
+import shutil
 import socket
+import subprocess
+import threading
+import time
+import wave
 from collections.abc import Iterator
 
 import pytest
@@ -245,6 +251,57 @@ class TestChannelLink:
         get(self._url(tube), out)
         assert len(tube.extracted) <= 1
 
+    def test_the_window_asks_and_no_leaves_the_link(self, tube: Tube, out: pathlib.Path) -> None:
+        url = self._url(tube)
+        other = tube.video("Intro", progressive("first"))
+        run = run_gui([url, other.url], out, answer=False)
+        assert len(run.questions) == 1
+        assert url in run.questions[0]
+        assert other.url not in run.questions[0]
+        assert tube.names(run.files) == ["first"]
+        assert run.urls_left == [url]
+
+    def test_no_to_the_only_link_downloads_nothing(self, tube: Tube, out: pathlib.Path) -> None:
+        url = self._url(tube)
+        run = run_gui(url, out, answer=False)
+        assert run.state == "idle"
+        assert run.history == []
+        assert run.urls_left == [url]
+        assert tube.requests == []
+
+    def test_the_window_asks_and_yes_downloads_it(self, tube: Tube, out: pathlib.Path) -> None:
+        run = run_gui(self._url(tube), out, answer=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["clip-0", "clip-1", "clip-2", "clip-3"]
+        assert run.urls_left == []
+
+    def test_the_window_does_not_ask_twice(self, tube: Tube, out: pathlib.Path) -> None:
+        # Neither with the option on, nor when it failed and is run again.
+        url = self._url(tube)
+        assert run_gui(url, out, playlist=True).questions == []
+        listings, tube.listings = tube.listings, {}
+        with open_window(url, out, answer=True) as window:
+            assert window.download().can_retry
+            tube.listings = listings
+            run = window.retry()
+        assert run.ok, run.text
+        assert run.questions == []
+
+    def test_the_command_names_the_option(self, tube: Tube, out: pathlib.Path) -> None:
+        run = run_cli([self._url(tube)], out)
+        assert run.exit_code == 1
+        assert "--playlist" in run.text
+        assert tube.requests == []
+
+    def test_a_video_opened_from_a_playlist_is_no_question(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(2)]
+        listing = tube.playlist("Course", videos)
+        run = run_gui(f"{videos[1].url}&list={listing.id}", out)
+        assert run.questions == []
+        assert tube.names(run.files) == ["lesson-1"]
+
     def test_control_the_playlist_option_downloads_it(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -298,6 +355,43 @@ class TestSubtitles:
         assert "subtitle" in run.text.lower()
         assert "429" in run.text
 
+    def test_a_retry_gets_them_for_a_video_that_is_there(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "english"})
+        video.subtitles["en"].status = 429
+        run_gui(video.url, out, subtitles=True)
+        video.subtitles["en"].status = 200
+        run = run_gui(video.url, out, subtitles=True)
+        assert tube.names(run.files) == ["english", "first"]
+        assert tube.requests.count(video.media[0].path) == 1
+
+    def test_the_ones_that_are_there_are_not_lost(self, tube: Tube, out: pathlib.Path) -> None:
+        # yt-dlp deletes them before it asks for new ones.
+        video = tube.video("Intro", progressive("first"), subtitles={"en": "english"})
+        run_gui(video.url, out, subtitles=True)
+        video.subtitles["en"].status = 429
+        run = run_gui(video.url, out, subtitles=True)
+        assert tube.names(run.files) == ["english", "first"]
+
+    def test_regional_ones_are_saved_too(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        languages = {"en-US": "american", "en-GB": "british", "ar-EG": "egyptian", "fr": "french"}
+        video = tube.video("Intro", progressive("first"), subtitles=languages)
+        run = get(video.url, out, subtitles=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["american", "british", "egyptian", "first"]
+        assert "no english" not in run.text.lower()
+
+    def test_a_language_there_is_none_in_is_named(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), subtitles={"en-US": "american"})
+        run = get(video.url, out, subtitles=True)
+        assert run.ok, run.text
+        assert "There are no Arabic subtitles" in run.text
+
     def test_control_they_are_saved_beside_the_video(
         self, tube: Tube, out: pathlib.Path, get: FrontEnd
     ) -> None:
@@ -305,6 +399,58 @@ class TestSubtitles:
         run = get(video.url, out, subtitles=True)
         assert run.ok, run.text
         assert tube.names(run.files) == ["english", "first"]
+
+
+class TestSponsorBlock:
+    def test_the_video_is_saved_when_it_is_down(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        tube.sponsors(video, (10, 20)).status = 500
+        run = run_gui(video.url, out, sponsorblock=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["first"]
+        assert "sponsor segments were not removed" in run.status
+
+    def test_the_video_is_saved_when_its_answer_is_no_json(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        video = tube.video("Intro", progressive("first"))
+        tube.sponsors(video).body = b"<html>down for maintenance</html>"
+        run = run_gui(video.url, out, sponsorblock=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["first"]
+        assert "sponsor segments were not removed" in run.status
+
+    def test_the_video_is_saved_when_it_cannot_be_cut(self, tube: Tube, out: pathlib.Path) -> None:
+        # Random bytes are no video to ffprobe.
+        video = tube.video("Intro", progressive("first"))
+        tube.sponsors(video, (10, 20))
+        run = run_gui(video.url, out, sponsorblock=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["first"]
+        assert "sponsor segments were not removed" in run.status
+
+    @needs_ffmpeg
+    def test_control_the_segment_is_cut_out(
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path
+    ) -> None:
+        video = tube.video(
+            "Intro",
+            video_only("picture", real_picture(tmp_path, seconds=8)),
+            audio_only("sound", real_sound(tmp_path, 440, seconds=8)),
+        )
+        tube.sponsors(video, (2, 6))
+        run = run_gui(video.url, out, sponsorblock=True)
+        assert run.ok, run.text
+        assert "not removed" not in run.status
+        assert len(run.files) == 1
+        assert _seconds(out / next(iter(run.files))) == pytest.approx(4, abs=1)
+
+
+def _seconds(video: pathlib.Path) -> float:
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    command = [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
+    result = subprocess.run([*command, str(video)], check=True, capture_output=True, text=True)
+    return float(result.stdout)
 
 
 class TestStatusLine:
@@ -564,6 +710,62 @@ class TestCancel:
         video, cancel = tube.video("Intro", progressive("first", size=1_000_000)), Cancel()
         video.media[0].hold(cancel, after=600_000)
         assert run_cli([video.url], out, cancel=cancel).exit_code == 130
+
+    @needs_ffmpeg
+    @pytest.mark.parametrize("step", ["Merger", "ExtractAudio"])
+    def test_as_ffmpeg_starts(
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path, step: str
+    ) -> None:
+        video = tube.video(
+            "Intro",
+            video_only("picture", real_picture(tmp_path)),
+            audio_only("sound", real_sound(tmp_path, 440)),
+        )
+        preset, cancel = "best" if step == "Merger" else "audio", Cancel()
+        run = run_gui(
+            video.url,
+            out,
+            format_preset=preset,
+            cancel=cancel,
+            on_status=lambda text: cancel() if f"Post-processing: {step}" in text else None,
+        )
+        assert run.status == "Download cancelled."
+        assert run.state == "idle"
+        assert not any(name.endswith((".mp3", "360p.mp4", ".temp.mp4")) for name in run.files)
+        run = run_gui(video.url, out, format_preset=preset)
+        assert run.ok, run.text
+        assert len(run.files) == 1
+
+    @needs_ffmpeg
+    def test_while_ffmpeg_works(self, tube: Tube, out: pathlib.Path) -> None:
+        # Half an hour of silence, which takes ffmpeg some seconds.
+        sound = io.BytesIO()
+        with wave.open(sound, "wb") as file:
+            file.setnchannels(1)
+            file.setsampwidth(2)
+            file.setframerate(8000)
+            file.writeframes(bytes(2 * 8000 * 1800))
+        video = tube.video("Song", audio_only("sound", sound.getvalue()))
+        cancel = Cancel()
+        waiting: list[threading.Thread] = []
+
+        def cancel_once_it_writes() -> None:
+            deadline = time.monotonic() + 20
+            while not any(path.stat().st_size for path in out.glob("*.mp3")):
+                if time.monotonic() > deadline:
+                    return  # the run then complains that nobody cancelled
+                time.sleep(0.01)
+            cancel()
+
+        def on_status(text: str) -> None:
+            if "ExtractAudio" in text and not waiting:
+                waiting.append(threading.Thread(target=cancel_once_it_writes))
+                waiting[0].start()
+
+        run = run_gui(video.url, out, format_preset="audio", cancel=cancel, on_status=on_status)
+        waiting[0].join()
+        assert run.status == "Download cancelled."
+        assert not any(name.endswith(".mp3") for name in run.files)
 
     def test_between_two_urls(self, tube: Tube, out: pathlib.Path) -> None:
         first = tube.video("One", progressive("first"))

@@ -281,6 +281,10 @@ _FILE_NAME = "%(title).200B [%(id)s]%(quality_tag& {}|)s.%(ext)s"
 
 # The languages to get subtitles in, by the code YouTube uses.
 SUBTITLE_LANGUAGES = {"en": "English", "ar": "Arabic"}
+# Matches "en-US" and "ar-001" too, but not "en-fr": that is how YouTube lists
+# its own translation from French, and there is one of those for every track.
+# yt-dlp ignores case unless told not to.
+_REGION = "(-(?-i:[A-Z]{2}|[0-9]{3}))?"
 
 
 def build_ydl_opts(
@@ -312,6 +316,9 @@ def build_ydl_opts(
         # A missing video must not end the rest of a playlist. engine.py picks
         # the errors up: nothing else would mention them.
         "ignoreerrors": "only_download",
+        # Subtitles too: yt-dlp deletes the ones that are there before it asks
+        # for them again, and may then be refused.
+        "overwrites": False,
         "progress_hooks": progress_hooks or [],
         "postprocessor_hooks": postprocessor_hooks or [],
         # No "extractor_args": yt-dlp picks the YouTube player JS variant and
@@ -385,7 +392,7 @@ def build_ydl_opts(
     if subtitles:
         opts["writesubtitles"] = True
         opts["writeautomaticsub"] = True
-        opts["subtitleslangs"] = ["en", "ar"]
+        opts["subtitleslangs"] = [code + _REGION for code in SUBTITLE_LANGUAGES]
         opts["subtitlesformat"] = "srt/best"
 
     # SponsorBlock must run BEFORE FFmpegExtractAudio so chapters exist in the video stream
@@ -451,14 +458,11 @@ class _TerminalEvents:
             eta: str = str(data.get("_eta_str", "?")).strip()
             print(f"\r  {percent}  |  Speed: {speed}  |  ETA: {eta}   ", end="", flush=True)
         elif data["status"] == "finished":
-            print(
-                "\r  Download complete \u2014 processing\u2026                  ",
-                end="",
-                flush=True,
-            )
+            # Not "complete" yet. The spaces cover what is left of the line above.
+            print("\r" + "  Downloaded, processing\u2026".ljust(60))
 
     def postprocessing(self, name: str) -> None:
-        print(f"\n  Post-processing: {name}\u2026", end="", flush=True)
+        print(f"  Post-processing: {name}\u2026")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -566,6 +570,13 @@ def _run(args: argparse.Namespace) -> int:
         print("Error: That doesn't look like a YouTube URL.")
         return 1
 
+    if is_playlist_url(url) and not args.playlist:
+        print(
+            "Error: This link leads to a playlist or channel.\n"
+            "Add --playlist to download all of its videos."
+        )
+        return 1
+
     if not has_ffmpeg():
         print(
             "Error: ffmpeg was not found on PATH.\n"
@@ -596,7 +607,7 @@ def _run(args: argparse.Namespace) -> int:
     print(f"Saving to: {os.path.abspath(output_dir)}")
     report = download_url(url, options, _TerminalEvents(), threading.Event())
 
-    print(f"\n\n{summarise([report])}")
+    print(f"\n{summarise([report])}")
     if len(report.items) > 1:  # otherwise the line above says it all
         for item in report.items:
             if item.reason:
