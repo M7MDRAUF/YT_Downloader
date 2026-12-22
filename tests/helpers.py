@@ -94,6 +94,10 @@ def wheel_name(name: str, version: str) -> str:
     return f"{canonical(name).replace('-', '_')}-{version}-py3-none-any.whl"
 
 
+# Part of no yt-dlp install unless its extra, or the package itself, is asked for.
+_OPTIONAL = {"curl-cffi", "deno", "secretstorage", "pillow"}
+
+
 def _names_prerelease(requirement: str) -> bool:
     """True if the requirement's *specifier* names a pre-release, which is the
     one case where pip considers pre-releases without ``--pre``. Only the
@@ -154,7 +158,7 @@ def pip_report(pins: Sequence[tuple[str, str]], requested: Sequence[str] = ()) -
 
 @dataclass
 class PipCall:
-    kind: str  # "check" | "download" | "install" | "self-test"
+    kind: str  # "check" | "ask" (is there a newer yt-dlp?) | "download" | "install" | "self-test"
     cmd: list[str]
     timeout: float | None
     cancel: threading.Event | None
@@ -178,10 +182,12 @@ class FakePip:
       ``--only-binary=:all:`` pip picks it when it is newest and runs its
       build code to get its metadata (recorded in ``builds``). Without
       ``--dry-run`` a resolve also installs, exactly like pip.
-    - yt-dlp's ``pin`` extra holds the packages in ``pins`` at exactly those
-      versions. When a yt-dlp's pins cannot be met (``unpinnable``), pip goes
-      back to an older one (``older``) as far as the specifier allows, and
-      reports ResolutionImpossible when that leaves none.
+    - yt-dlp's ``pin`` extra holds dependencies at exactly the versions that
+      ``pins`` lists for the chosen yt-dlp. When a yt-dlp's pins cannot be met
+      (``unpinnable``), pip takes an older one as far as the specifier allows:
+      one from ``older``, or without a word the installed one. It reports
+      ResolutionImpossible only when that leaves none. ``--no-deps`` ignores
+      all of that and looks at the named packages alone.
     - a download puts the pinned wheels into ``--dest`` and installs nothing.
     - a pinned install refuses a version in ``sdist_only`` under
       ``--only-binary=:all:`` (no wheel to take), and otherwise
@@ -189,11 +195,13 @@ class FakePip:
       the order given: unrelated requirements go in reverse name order
       (seen in a real run: yt-dlp, websockets, urllib3, ...) — and stops at
       the first pin listed in ``failing_pins``, keeping what it already
-      applied. ``--no-index`` leaves it only the wheels in the
-      ``--find-links`` folders; one missing wheel stops it before it changes
-      anything.
+      applied. A version that is already there is left as it is, also when
+      its files are ``damaged``. ``--no-index`` leaves it only the wheels in
+      the ``--find-links`` folders; one missing wheel stops it before it
+      changes anything.
     - the self-test (``python -c``) fails while any ``broken`` version is
-      installed.
+      installed or yt-dlp is ``damaged``.
+    - it also plays updater.InstalledFiles: ``intact`` and ``forget``.
     - with ``redirect_installs`` (pip configured with ``target``/``prefix``),
       installs report success but land outside the environment.
 
@@ -207,12 +215,13 @@ class FakePip:
     installed: dict[str, str]
     latest: dict[str, str]
     prereleases: dict[str, str] = field(default_factory=dict)
-    pins: dict[str, str] = field(default_factory=dict)
+    pins: dict[str, dict[str, str]] = field(default_factory=dict)
     unpinnable: set[str] = field(default_factory=set)
     older: tuple[str, ...] = ()
     sdist_only: dict[str, str] = field(default_factory=dict)
     redirect_installs: bool = False
     broken: set[tuple[str, str]] = field(default_factory=set)
+    damaged: set[str] = field(default_factory=set)
     failing_pins: set[str] = field(default_factory=set)
     offline: str = ""
     dropped_checks: int = 0
@@ -225,6 +234,12 @@ class FakePip:
 
     def version_of(self, name: str) -> str | None:
         return self.installed.get(canonical(name))
+
+    def intact(self, name: str) -> bool:
+        return canonical(name) in self.installed and canonical(name) not in self.damaged
+
+    def forget(self, name: str) -> None:
+        self.installed.pop(canonical(name), None)  # its files stay as they are
 
     def kinds(self) -> list[str]:
         return [call.kind for call in self.calls]
@@ -240,11 +255,11 @@ class FakePip:
         if "-c" in args[1:3]:
             kind = "self-test"
         elif "--report" in args:
-            kind = "check"
+            kind = "ask" if "--no-deps" in args else "check"
         else:
             kind = args[args.index("pip") + 1]
         self.calls.append(PipCall(kind, args, timeout, cancel, stop_when))
-        if kind == "check":
+        if kind in ("check", "ask"):
             return self._resolve(args, cancel, stop_when)
         if kind == "self-test":
             return self._self_test()
@@ -295,10 +310,16 @@ class FakePip:
         )
         global_pre = "--pre" in args
         wheels_only = "--only-binary=:all:" in args
+        alone = "--no-deps" in args
+        chosen = self.installed.get("yt-dlp", "")
 
         pins: list[tuple[str, str]] = []
-        for name, stable in self.latest.items():
-            installed = self.installed.get(name)
+        for name in sorted(self.latest, key=lambda name: name != "yt-dlp"):
+            stable, installed = self.latest[name], self.installed.get(name)
+            if alone and name not in requested:
+                continue
+            if name in _OPTIONAL and not {name} & (requested.keys() | yt_dlp.extras):
+                continue
             if installed is not None and (not upgrade or (not eager and name not in requested)):
                 continue  # already satisfied and pip was not asked to upgrade it
             wants_pre = global_pre or _names_prerelease(requested.get(name, ""))
@@ -316,7 +337,7 @@ class FakePip:
                     version
                     for version in candidates
                     if yt_dlp.specifier.contains(version, prereleases=True)
-                    and not (pinned and version in self.unpinnable)
+                    and not (pinned and not alone and version in self.unpinnable)
                 ]
                 if not candidates:
                     # Copied from a real run.
@@ -329,9 +350,11 @@ class FakePip:
                             "ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/\n"
                         ),
                     )
-            elif pinned and name in self.pins:
-                candidates = [self.pins[name]]  # exactly this one, even if it is older
+            elif pinned and name in self.pins.get(chosen, {}):
+                candidates = [self.pins[chosen][name]]  # exactly this one, even if it is older
             target = max(candidates, key=Version)
+            if name == "yt-dlp":
+                chosen = target
             if self.sdist_only.get(name) == target:
                 self.builds.append(f"{name}=={target}")  # setup code ran
             if installed != target:
@@ -384,6 +407,9 @@ class FakePip:
             if not has_index or (source_only and "--only-binary=:all:" in args):
                 return self._no_matching_distribution(pin)
         for pin in sorted(pins, key=lambda pin: canonical(pin.split("==")[0]), reverse=True):
+            name, _, version = pin.partition("==")
+            if self.installed.get(canonical(name)) == version:
+                continue  # "Requirement already satisfied"
             if pin in self.failing_pins:
                 return CommandResult(
                     returncode=1,
@@ -394,13 +420,13 @@ class FakePip:
                         f"another process: '{pin.split('==')[0]}'\n"
                     ),
                 )
-            name, _, version = pin.partition("==")
             if not self.redirect_installs:
                 self.installed[canonical(name)] = version
+                self.damaged.discard(canonical(name))
         return CommandResult(returncode=0, stdout="", stderr="")
 
     def _self_test(self) -> CommandResult:
-        if any((name, version) in self.broken for name, version in self.installed.items()):
+        if "yt-dlp" in self.damaged or self.broken & self.installed.items():
             return CommandResult(
                 returncode=1,
                 stdout="",

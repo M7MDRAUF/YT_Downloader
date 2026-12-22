@@ -15,14 +15,14 @@ import sys
 import threading
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 import launcher
 import updater
-from tests.helpers import FakePip
-from updater import CommandResult, Outcome
+from tests.helpers import NO_DNS, FakePip, wheel_name
+from updater import CommandResult, Outcome, UpdateResult
 from version import __version__
 from windows import bootstrap
 
@@ -391,33 +391,6 @@ class TestSetup:
         assert result.outcome is Outcome.UPDATED
         assert not (venv / updater.STATE_NAME).exists()
 
-    def test_a_bad_update_does_not_rebuild_the_venv_on_every_start(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        # A release that breaks yt-dlp and cannot be rolled back: the launcher
-        # removes the marker, and the next start rebuilds the venv with the
-        # bundled versions, which the same release would then break again.
-        def bundled() -> FakePip:
-            return FakePip(
-                installed={"yt-dlp": "2026.6.9"},
-                latest={"yt-dlp": "2026.8.19"},
-                broken={("yt-dlp", "2026.8.19")},
-                failing_pins={"yt-dlp==2026.6.9"},
-            )
-
-        state = str(make_venv(tmp_path, EXPECTED) / updater.STATE_NAME)
-
-        def start(pip: FakePip) -> Outcome:
-            return updater.update_dependencies(
-                runner=pip, version_of=pip.version_of, log_path=None, state_path=state
-            ).outcome
-
-        assert start(bundled()) is Outcome.BROKEN
-        self.run(tmp_path, FakeRuntime())
-        pip = bundled()
-        assert start(pip) is Outcome.HELD_BACK
-        assert pip.installed == {"yt-dlp": "2026.6.9"}
-
     def test_reports_each_step(self, tmp_path: pathlib.Path) -> None:
         seen: list[tuple[str, bool]] = []
         self.run(
@@ -434,6 +407,118 @@ class TestSetup:
         text = log.read_text(encoding="utf-8")
         assert "--no-index" in text
         assert "Could not find a version" in text
+
+
+class _App:
+    """The Windows app from one start to the next: setup when the venv is not
+    trusted, then launcher.main() with the real update on a fake pip."""
+
+    BUNDLED: ClassVar[dict[str, str]] = {"yt-dlp": "2026.6.9", "idna": "3.19", "pillow": "12.0.0"}
+
+    def __init__(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.venv = tmp_path / "venv"
+        self.wheels = make_wheels(tmp_path)
+        for name, version in self.BUNDLED.items():
+            (self.wheels / wheel_name(name, version)).write_bytes(b"PK")
+        self.setups = 0
+        self.pip = FakePip(
+            installed={},
+            latest={"yt-dlp": "2026.8.19", "idna": "3.20", "pillow": "12.1.0"},
+            pins={
+                "2026.6.9": {"idna": "3.19"},
+                "2026.8.19": {"idna": "3.20"},
+                "2026.9.20": {"idna": "3.21"},
+            },
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        self._monkeypatch = monkeypatch
+        monkeypatch.setattr(launcher, "_environment_dir", lambda: str(self.venv))
+        monkeypatch.setenv(updater.BUNDLED_WHEELS_ENV, str(self.wheels))
+
+    def start(self, runner: updater.Runner | None = None) -> Outcome:
+        marker = self.venv / bootstrap.MARKER
+        if not marker.exists():
+            bootstrap.setup(
+                str(self.venv),
+                lambda *_: None,
+                runner=FakeRuntime(),
+                wheels=str(self.wheels),
+                marker=EXPECTED,
+            )
+            self.setups += 1
+            self.pip.installed = dict(self.BUNDLED)
+            self.pip.damaged = set()
+        self._monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
+        shown: list[UpdateResult | None] = []
+        launcher.main(
+            [],
+            update=lambda _argv: updater.update_dependencies(
+                runner=runner or self.pip,
+                version_of=self.pip.version_of,
+                files=self.pip,
+                log_path=None,
+                state_path=str(self.venv / updater.STATE_NAME),
+            ),
+            load_app=lambda: shown.append,
+        )
+        [result] = shown
+        assert result is not None
+        return result.outcome
+
+
+class TestStartsAfterABrokenUpdate:
+    @pytest.fixture
+    def app(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> _App:
+        return _App(tmp_path, monkeypatch)
+
+    def test_a_bad_release_is_not_installed_again_after_the_rebuild(self, app: _App) -> None:
+        # It fails beside idna 3.21, and cannot be undone. The rebuilt venv has
+        # the bundled versions, so what pip offers now is another set.
+        assert app.start() is Outcome.UPDATED
+        app.pip.latest.update({"yt-dlp": "2026.9.20", "idna": "3.21"})
+        app.pip.failing_pins = {"yt-dlp==2026.8.19"}  # a file in use, say
+        assert app.start() is Outcome.BROKEN
+        app.pip.calls.clear()
+        app.pip.offline = NO_DNS
+        assert app.start() is Outcome.CHECK_FAILED
+        assert app.pip.installed == app.BUNDLED
+        app.pip.offline = ""
+        assert app.start() is Outcome.UPDATED  # Pillow is no part of it
+        assert app.pip.installed == {"yt-dlp": "2026.6.9", "idna": "3.19", "pillow": "12.1.0"}
+        assert not any("yt-dlp==2026.9.20" in call.cmd for call in app.pip.calls)
+        assert [app.start() for _ in range(2)] == [Outcome.HELD_BACK, Outcome.HELD_BACK]
+        assert app.setups == 2  # the first start, and the repair
+
+        app.pip.latest["yt-dlp"] = "2026.9.21"  # the fix
+        assert app.start() is Outcome.UPDATED
+        assert app.pip.installed["yt-dlp"] == "2026.9.21"
+
+    def test_an_interrupted_one_is_undone_without_a_network_or_a_rebuild(self, app: _App) -> None:
+        app.pip.latest.update({"yt-dlp": "2026.9.20", "idna": "3.21"})
+
+        class PowerCutError(BaseException):
+            pass
+
+        def cut_after_the_install(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = app.pip(cmd, timeout, cancel, stop_when)
+            if app.pip.kinds()[-1] == "install":
+                raise PowerCutError
+            return result
+
+        with pytest.raises(PowerCutError):
+            app.start(cut_after_the_install)
+        app.pip.offline = NO_DNS
+        assert app.start() is Outcome.CHECK_FAILED
+        assert app.pip.installed == app.BUNDLED
+        app.pip.offline = ""
+        assert app.start() is Outcome.ROLLED_BACK  # only now is it known to be bad
+        assert [app.start() for _ in range(2)] == [Outcome.UPDATED, Outcome.HELD_BACK]
+        assert app.setups == 1
 
 
 class TestAppCommand:
