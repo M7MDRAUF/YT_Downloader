@@ -42,6 +42,7 @@ from download import (
     has_ffmpeg,
     is_playlist_url,
     is_valid_url,
+    missing_tools,
     read_sign_in,
     resolve_folder,
 )
@@ -347,13 +348,20 @@ def _left_over(jobs: Sequence[_Job], reports: Sequence[UrlReport]) -> tuple[list
     return retry, {job.typed for job in jobs} - keep
 
 
-def startup_status(update_result: UpdateResult | None, ejs_status: str) -> tuple[str, str]:
+def startup_status(
+    update_result: UpdateResult | None, ejs_status: str, missing: Sequence[str] = ()
+) -> tuple[str, str]:
     """The (message, state) the status line opens with.
 
     Shows the startup dependency update's outcome, when one ran, beside the
     EJS solver readiness, so users see at a glance whether YouTube downloads
-    are likely to work. Overwritten on the first action.
+    are likely to work. If tools are *missing* it says that instead: "Ready"
+    has to be true. Overwritten on the first action.
     """
+    if missing:
+        if update_result is None or update_result.severity in ("idle", "success"):
+            return "\n".join(missing), "warn"
+        return "\n".join([update_result.message, *missing]), update_result.severity
     if update_result is None:
         return f"Ready \u2014 {ejs_status}", "idle"
     # Two lines: at the window's wrap width one line breaks mid-phrase.
@@ -495,7 +503,7 @@ class App(tk.Tk):
         self._apply_styles()
         self._build_ui()
         self._populate_from_config()
-        self._set_status(*startup_status(update_result, describe_ejs_status()))
+        self._set_status(*startup_status(update_result, describe_ejs_status(), missing_tools()))
         self._center()
 
         self._bind_keys()
@@ -1411,11 +1419,7 @@ class App(tk.Tk):
         # ffmpeg is required for video formats (merge video+audio streams)
         # and for audio extraction (FFmpegExtractAudio postprocessor)
         if not has_ffmpeg():
-            messagebox.showwarning(
-                "ffmpeg Not Found",
-                "ffmpeg is required but was not found on your PATH.\n"
-                "Install it from https://ffmpeg.org and restart the app.",
-            )
+            messagebox.showwarning("ffmpeg Is Missing", missing_tools()[0])
             return
 
         self._download_active = True

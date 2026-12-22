@@ -470,6 +470,19 @@ class TestStartupStatus:
         result = UpdateResult(Outcome.CHECK_FAILED, "Could not check for updates: timed out")
         assert gui.startup_status(result, self.EJS)[1] == "warn"
 
+    def test_ready_is_not_said_when_something_is_missing(self) -> None:
+        missing = ["ffmpeg is missing. Get it.", "Deno is missing. Get it."]
+        updated = UpdateResult(Outcome.UPDATED, "Updated yt-dlp")
+        for result in (None, updated):
+            assert gui.startup_status(result, self.EJS, missing) == ("\n".join(missing), "warn")
+
+    def test_nor_is_an_update_that_failed_forgotten(self) -> None:
+        broken = UpdateResult(Outcome.BROKEN, "The update broke yt-dlp")
+        assert gui.startup_status(broken, self.EJS, ["ffmpeg is missing."]) == (
+            "The update broke yt-dlp\nffmpeg is missing.",
+            "error",
+        )
+
 
 class TestEntryPoints:
     def test_run_app_opens_the_window_with_the_update_result(

@@ -6,6 +6,7 @@
 
 import io
 import os
+import sys
 import threading
 from typing import Any
 
@@ -614,6 +615,23 @@ class TestEjsHelpers:
         monkeypatch.setattr(download, "_find_deno", lambda: None)
         msg = download.describe_ejs_status()
         assert "deno" in msg.lower()
+
+
+class TestMissingTools:
+    @pytest.mark.parametrize("ffmpeg", [False, True])
+    @pytest.mark.parametrize("deno", [None, "/fake/deno"])
+    def test_each_one_is_named_with_how_to_get_it(
+        self, monkeypatch: pytest.MonkeyPatch, ffmpeg: bool, deno: str | None
+    ) -> None:
+        monkeypatch.setattr(download, "has_ffmpeg", lambda: ffmpeg)
+        monkeypatch.setattr(download, "_find_deno", lambda: deno)
+        missing = download.missing_tools()
+        expected = [] if ffmpeg else [("ffmpeg", "winget install Gyan.FFmpeg", "ffmpeg.org")]
+        expected += [] if deno else [("Deno", "winget install DenoLand.Deno", "deno.com")]
+        assert len(missing) == len(expected)
+        for text, (name, winget, site) in zip(missing, expected, strict=True):
+            assert text.startswith(f"{name} is missing")
+            assert (winget if sys.platform == "win32" else site) in text
 
 
 class TestGetYdlVersion:

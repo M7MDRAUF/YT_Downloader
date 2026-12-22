@@ -41,6 +41,16 @@ class TestStatusLineAtStartup:
         assert app.status_var.get().startswith("Ready \u2014 EJS solver:")
         assert str(app.status_lbl.cget("fg")) == TXT_MUTED
 
+    def test_with_a_tool_missing(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(gui, "missing_tools", lambda: ["ffmpeg is missing."])
+        app = make_app(None)
+        assert app.status_var.get() == "ffmpeg is missing."
+        assert str(app.status_lbl.cget("fg")) == TXT_WARN
+
     def test_after_an_update(self, make_app: Callable[[UpdateResult | None], gui.App]) -> None:
         app = make_app(UpdateResult(Outcome.UPDATED, "Updated yt-dlp 2026.9.16.232951.dev0"))
         assert app.status_var.get().startswith("Updated yt-dlp 2026.9.16.232951.dev0\nEJS solver:")

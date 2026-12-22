@@ -111,6 +111,29 @@ def _default_remote_components() -> list[str]:
     return components
 
 
+def _to_get(name: str, package: str, site: str) -> str:
+    """How to install a tool that is missing."""
+    how = f'run "winget install {package}"' if sys.platform == "win32" else f"get it from {site}"
+    return f"To install {name}, {how}, then start the app again."
+
+
+_GET_DENO = _to_get("Deno", "DenoLand.Deno", "https://deno.com")
+_GET_FFMPEG = _to_get("ffmpeg", "Gyan.FFmpeg", "https://ffmpeg.org")
+
+
+def missing_tools() -> list[str]:
+    """What downloads need and this computer lacks, for the user to read."""
+    missing = []
+    if not has_ffmpeg():
+        missing.append(f"ffmpeg is missing, which every download needs. {_GET_FFMPEG}")
+    if not _find_deno():
+        missing.append(
+            "Deno is missing, which yt-dlp needs to run YouTube's JavaScript: downloads may "
+            f"fail or be of low quality. {_GET_DENO}"
+        )
+    return missing
+
+
 def describe_ejs_status() -> str:
     """Return a single human-readable line describing the EJS solver setup.
 
@@ -124,10 +147,7 @@ def describe_ejs_status() -> str:
     if _find_deno():
         return f"EJS solver: {solver} | JS runtime: deno"
     # Bundled or not, the solver is JavaScript: without a runtime it cannot run.
-    return (
-        f"EJS solver: {solver} | JS runtime: none — YouTube downloads may fail. "
-        "Install Deno from https://deno.com, then start the app again."
-    )
+    return f"EJS solver: {solver} | JS runtime: none — YouTube downloads may fail. {_GET_DENO}"
 
 
 # ---------------------------------------------------------------------------
@@ -172,9 +192,7 @@ _NO_SIGN_IN = (
     "No browser on this computer gave a YouTube sign-in, so the download went on without one. "
     "Sign in to YouTube in Firefox, then retry."
 )
-_NO_RUNTIME = (
-    "Downloads with a sign-in need Deno, which was not found. Get it from https://deno.com."
-)
+_NO_RUNTIME = f"Downloads with a sign-in need Deno, which is missing. {_GET_DENO}"
 
 
 class SignIn(NamedTuple):
@@ -670,7 +688,7 @@ def _run(args: argparse.Namespace) -> int:
         print(
             "Error: ffmpeg was not found on PATH.\n"
             "It is required to merge video+audio, extract MP3, and strip sponsor\n"
-            "segments. Install it from https://ffmpeg.org/download.html and retry."
+            f"segments. {_GET_FFMPEG}"
         )
         return 1
 
