@@ -919,6 +919,19 @@ class TestLiveStream:
         assert seconds >= 5
         assert codecs == ["aac", "h264"]
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="how Chocolatey and Scoop install it")
+    def test_the_ffmpeg_behind_a_stand_in_is_ended_too(self, tmp_path: pathlib.Path) -> None:
+        # Theirs on PATH only starts the real one. That went on recording, and as
+        # it had the file open the recording was reported as lost.
+        recording = tmp_path / "Show.mp4.part"
+        real = f"import time; f = open({str(recording)!r}, 'w'); print(flush=True); time.sleep(60)"
+        starts_it = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {real!r}])"
+        with subprocess.Popen([sys.executable, "-c", starts_it], stdout=subprocess.PIPE) as process:
+            assert process.stdout is not None
+            process.stdout.readline()  # it has the file open
+            engine._end(process)
+        engine._patiently(recording.unlink)
+
     def test_what_a_crash_left_of_one_is_not_touched(self, tube: Tube, out: pathlib.Path) -> None:
         video, kept = tube.live("Show"), {}
         for _ in range(2):  # within the minute that yt-dlp puts into the title
@@ -1199,6 +1212,7 @@ class TestMerge:
             assert statuses(report) == [expected], report.items[0].reason
             assert files(out) == [f"Intro [{video.id}] 360p.mkv"]
 
+    @needs_ffmpeg
     @pytest.mark.parametrize(("codec", "made"), [("avc1.4d401f", "mp4"), ("vp09.00.40.08", "mkv")])
     def test_the_codec_of_the_sound_may_be_unknown(
         self, tube: Tube, out: pathlib.Path, tmp_path: pathlib.Path, codec: str, made: str

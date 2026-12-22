@@ -451,6 +451,23 @@ def _ask_to_stop(process: Any) -> None:
         os.write(process.stdin.fileno(), b"q")
 
 
+def _end(process: Any) -> None:
+    """Kill ffmpeg, and what it started: the one that Chocolatey and Scoop put on
+    PATH only starts the real one, which would go on recording."""
+    if sys.platform == "win32":
+        taskkill = os.path.join(
+            os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "taskkill.exe"
+        )
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [taskkill, "/T", "/F", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+    process.kill()
+
+
 def _has_fragment(path: str) -> bool:
     try:
         with open(path, "rb") as file:
@@ -859,7 +876,7 @@ class EngineYDL(yt_dlp.YoutubeDL):
                             _ask_to_stop(self)
                             patience = time.monotonic() + _STOP_SECONDS
                         elif patience is not None and time.monotonic() > patience:
-                            self.kill()  # it hangs on a connection, say
+                            _end(self)  # it hangs on a connection, say
                             killed.append(name)
                         code = int(super().wait(0.2))
                         break
@@ -867,6 +884,9 @@ class EngineYDL(yt_dlp.YoutubeDL):
                         pass
                     except KeyboardInterrupt:  # Ctrl+C, which ends the command otherwise
                         engine._cancel.set()
+                if killed:  # Windows takes a moment to close what it had open
+                    with contextlib.suppress(OSError):
+                        _patiently(lambda: os.rename(part, part))
                 if not _has_fragment(part):
                     return code or 1
                 if not engine._recorded:
