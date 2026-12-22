@@ -127,10 +127,16 @@ def _self_test_script(app_dir: str) -> str:
     """The self-test run in a fresh interpreter after an install.
 
     Importing yt-dlp is not enough: an option the app passes can stop being
-    accepted while yt-dlp itself still imports (a pinned player_js_variant
-    once broke every download that way). So it also builds the app's real
-    options and the YouTube extractor with them. Offline: no browser cookie
-    probing, no network request.
+    accepted while yt-dlp itself still imports. So it also builds the app's
+    real options and the YouTube extractor with them. Offline: no browser
+    cookie probing, no network request.
+
+    Nor is building them: player_js_variant=['main'] was accepted, and then
+    every download failed with KeyError('main') while yt-dlp worked out the
+    address of YouTube's player. So that address is built too, for every player
+    yt-dlp knows. The method is private; where it does not work without the
+    app's options either, yt-dlp has changed inside, which says nothing about
+    them.
     """
     return (
         "import sys\n"
@@ -155,6 +161,17 @@ def _self_test_script(app_dir: str) -> str:
         "    ie = ydl.get_info_extractor('Youtube')\n"
         "    if not ie.suitable('https://www.youtube.com/watch?v=jNQXAC9IVRw'):\n"
         "        sys.exit('the YouTube extractor does not accept a watch URL')\n"
+        "def build_player_urls(options):\n"
+        "    with yt_dlp.YoutubeDL(options) as ydl:\n"
+        "        ie = ydl.get_info_extractor('Youtube')\n"
+        "        for variant in ie._PLAYER_JS_VARIANT_MAP:\n"
+        "            ie._construct_player_url(player_id='0123abcd', variant=variant)\n"
+        "try:\n"
+        "    build_player_urls({'quiet': True, 'no_warnings': True})\n"
+        "except Exception as exc:\n"
+        "    print(f'player URLs not checked: {exc!r}', file=sys.stderr)\n"
+        "else:\n"
+        "    build_player_urls(opts)\n"
         "print(yt_dlp.version.__version__)\n"
     )
 

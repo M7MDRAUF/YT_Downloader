@@ -908,10 +908,10 @@ _BROKEN_APP_OPTIONS = {
 }
 
 
-def _fake_app(root: pathlib.Path, options: str) -> str:
-    """An app directory whose download.py builds *options*."""
+def _fake_app(root: pathlib.Path, options: str, setup: str = "") -> str:
+    """An app directory whose download.py builds *options*, after running *setup*."""
     (root / "download.py").write_text(
-        f"def get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
+        f"{setup}\ndef get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
         f"def build_ydl_opts(quiet=False):\n"
         f"    assert get_cookies_browser() is None\n"
         f"    return {options}\n",
@@ -960,6 +960,53 @@ class TestSelfTest:
             timeout=updater.SELF_TEST_TIMEOUT,
         )
         assert not result.ok
+
+    @staticmethod
+    def _run_with_variant(
+        root: pathlib.Path, variant: str, setup: str = ""
+    ) -> updater.CommandResult:
+        options = f"{{'extractor_args': {{'youtube': {{'player_js_variant': ['{variant}']}}}}}}"
+        script = updater._self_test_script(_fake_app(root, options, setup))
+        return updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+
+    @pytest.mark.parametrize("variant", ["main", "tcl"])
+    def test_a_player_variant_that_breaks_every_download_fails(
+        self, tmp_path: pathlib.Path, variant: str
+    ) -> None:
+        # The original incident: 'main' was a valid name that built fine, and
+        # then raised KeyError for the one player yt-dlp wants as "tcl" (its
+        # signature timestamps have 8 digits, not 5). 'tcl' fails the other way.
+        result = self._run_with_variant(tmp_path, variant)
+        assert not result.ok
+        assert f"KeyError: '{variant}'" in result.stderr
+
+    @pytest.mark.parametrize("variant", ["recommended", "actual"])
+    def test_a_player_variant_that_works_passes(self, tmp_path: pathlib.Path, variant: str) -> None:
+        result = self._run_with_variant(tmp_path, variant)
+        assert result.ok, result.stderr
+        assert "not checked" not in result.stderr
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "del YoutubeIE._construct_player_url",
+            "YoutubeIE._construct_player_url = lambda self, url: url",
+            "del YoutubeIE._PLAYER_JS_VARIANT_MAP",
+        ],
+        ids=["method gone", "signature changed", "variant names gone"],
+    )
+    def test_a_yt_dlp_changed_inside_is_no_failure(
+        self, tmp_path: pathlib.Path, change: str
+    ) -> None:
+        # The player URL is built by a private method: a yt-dlp that renamed it
+        # is not broken, and must not be held back. ('main' would fail above.)
+        setup = f"from yt_dlp.extractor.youtube import YoutubeIE\n{change}\n"
+        result = self._run_with_variant(tmp_path, "main", setup)
+        assert result.ok, result.stderr
+        assert "player URLs not checked" in result.stderr
+        assert result.stdout.strip()  # still reports the yt-dlp version
 
     def test_failing_app_options_roll_the_update_back(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
