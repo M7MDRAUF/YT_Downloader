@@ -230,6 +230,28 @@ class TestAtomicWriteJsonAtomicity:
 
         assert [p.name for p in tmp_path.iterdir()] == ["cfg.json"]
 
+    def test_the_content_is_on_disk_before_it_replaces_the_old(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A power cut soon after a rename can leave the new name on a file
+        # whose content never got further than memory: empty, or all zeros.
+        target = tmp_path / "cfg.json"
+        real_fsync, real_replace = os.fsync, os.replace
+        steps: list[str] = []
+
+        def fsync(fd: int) -> None:
+            steps.append(f"fsync {os.fstat(fd).st_size > 0}")  # flushed out of Python, too
+            real_fsync(fd)
+
+        def replace(src: str, dst: str) -> None:
+            steps.append("replace")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(config.os, "fsync", fsync)
+        monkeypatch.setattr(config.os, "replace", replace)
+        config.atomic_write_json(str(target), {"a": 1})
+        assert steps == ["fsync True", "replace"]
+
     def test_target_is_never_a_partial_file(self, tmp_path: pathlib.Path) -> None:
         """Concurrent readers must see either the old or new content, never half."""
         target = tmp_path / "cfg.json"

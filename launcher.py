@@ -366,16 +366,18 @@ def _repair(marker: str | None) -> str | None:
     )
 
 
-def _load_failure_advice(marker: str | None) -> str:
+def _load_failure_advice(marker: str | None, update: UpdateResult | None) -> str:
     advice = _repair(marker)
     if advice:
         return (
             f"A dependency failed to load. {advice} If this keeps happening, "
             "extract a fresh copy of the app."
         )
+    if update is not None and update.outcome is Outcome.BROKEN:
+        return f"A dependency failed to load. {update.message}"  # which says what to run
     return (
         "A dependency failed to load. Reinstall the dependencies with:\n\n"
-        '    python -m pip install -U "yt-dlp[default,pin]"'
+        f"    {updater.repair_command()}"
     )
 
 
@@ -428,7 +430,7 @@ def main(
         except Exception as exc:
             show_message(
                 "YouTube Downloader could not start",
-                f"{exc}\n\n{_load_failure_advice(repair_marker)}\n\n"
+                f"{exc}\n\n{_load_failure_advice(repair_marker, result)}\n\n"
                 f"The last update's log is at:\n{updater.LOG_FILE}",
                 error=True,
             )

@@ -389,7 +389,21 @@ class TestMain:
         _title, text, error = messages[0]
         assert error is True
         assert "No module named 'yt_dlp'" in text
-        assert 'pip install -U "yt-dlp[default,pin]"' in text
+        # With this Python: "python" may well be another one.
+        assert os.path.dirname(sys.executable) in text
+        assert '-m pip install --force-reinstall "yt-dlp[default,pin]"' in text
+
+    def test_app_that_a_broken_update_keeps_from_loading(
+        self, lock_path: pathlib.Path, messages: list[tuple[str, str, bool]]
+    ) -> None:
+        # The newest release is the one that broke it; only the update knows
+        # the version to go back to.
+        advice = 'Run: python -m pip install --force-reinstall "yt-dlp[default,pin]==2026.6.9"'
+        broken = UpdateResult(Outcome.BROKEN, f"The update broke yt-dlp. {advice}")
+        assert launcher.main([], update=lambda _argv: broken, load_app=failing_load) == 1
+        [(_title, text, _error)] = messages
+        assert advice in text
+        assert text.count("pip install") == 1
 
     def test_windows_app_that_cannot_load_repairs_itself_next_start(
         self,
@@ -408,7 +422,7 @@ class TestMain:
     def test_windows_app_broken_by_an_update_repairs_itself_next_start(
         self, windows_app: pathlib.Path, lock_path: pathlib.Path
     ) -> None:
-        broken = UpdateResult(Outcome.BROKEN, 'Run: python -m pip install -U "yt-dlp[default]"')
+        broken = UpdateResult(Outcome.BROKEN, "Run: python -m pip install yt-dlp==2026.6.9")
         shown: list[UpdateResult | None] = []
         launcher.main([], update=lambda _argv: broken, load_app=lambda: shown.append)
         assert not windows_app.exists()
