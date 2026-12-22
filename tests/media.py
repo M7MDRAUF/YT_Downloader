@@ -273,6 +273,12 @@ def real_picture(folder: pathlib.Path, seconds: int = 1) -> bytes:
     )
 
 
+def real_vp9(folder: pathlib.Path) -> bytes:
+    return _made_by_ffmpeg(
+        folder / "picture.webm", "color=size=64x36:rate=5:duration=1", "-c:v", "libvpx-vp9"
+    )
+
+
 def _made_by_ffmpeg(target: pathlib.Path, source: str, *args: str) -> bytes:
     command = ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, *args]
     subprocess.run([*command, str(target)], check=True, timeout=30)

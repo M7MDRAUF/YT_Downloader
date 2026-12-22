@@ -232,19 +232,53 @@ def _is_signed_in(jar: YoutubeDLCookieJar) -> bool:
 # ---------------------------------------------------------------------------
 # Format presets — maps user-friendly names to yt-dlp format strings
 # ---------------------------------------------------------------------------
+
+# The first picture and the first sound in the order of _format_sort(), or one
+# format with both. The star: the top resolution may only exist with sound.
+_FIRST = "bv*+ba/b"
+# By codec as well: YouTube's segmented VP9 is called mp4 too, and few players
+# that need an MP4 can show it. The question mark lets an unknown codec pass.
+_MP4 = "[ext=mp4][vcodec!^=?vp]"
+
 FORMAT_PRESETS: dict[str, str] = {
-    "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-    "1080p": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-    "720p": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-    "480p": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
-    "audio": "bestaudio[ext=m4a]/bestaudio",
+    "best": _FIRST,
+    "mp4": f"bv*{_MP4}+ba[ext=m4a]/b{_MP4}/{_FIRST}",
+    "1080p": _FIRST,
+    "720p": _FIRST,
+    "480p": _FIRST,
+    "audio": "ba/b",
 }
+
+_RESOLUTIONS = {"1080p": 1080, "720p": 720, "480p": 480}
+
+
+def _format_sort(format_preset: str, prefer_direct: bool) -> list[str]:
+    """What makes one format better than another, most important first.
+
+    yt-dlp adds its own criteria after these, among them HDR and the codec. A
+    resolution is the shorter side of the picture, or an upright 1080x1920 would
+    not count as 1080p. When there is nothing at or below the one asked for, the
+    next above it is taken.
+    """
+    limit = _RESOLUTIONS.get(format_preset)
+    return [
+        f"res:{limit}" if limit else "res",
+        "fps",
+        "+hasaud",  # sound that comes with the picture is of lower quality
+        "lang",  # the original before a dubbed one, and before any codec
+        *(["proto"] if prefer_direct else []),
+        "quality",
+        "proto",  # a plain download can be resumed, a segmented one cannot
+        "ext",  # MP4 and M4A, which make an MP4 together
+    ]
+
 
 # Display names for the presets above.  Kept here rather than in gui.py so the
 # keys have a single source of truth — see test_labels_and_presets_agree.
 # Insertion order drives the order of the GUI's quality dropdown.
 FORMAT_LABELS: dict[str, str] = {
     "best": "Best Quality",
+    "mp4": "Best MP4",
     "1080p": "1080p",
     "720p": "720p",
     "480p": "480p",
@@ -413,13 +447,10 @@ def build_ydl_opts(
     # ignored by yt-dlp with a warning, so this is safe across versions.
     if remote_components:
         opts["remote_components"] = remote_components
-    if prefer_direct_formats:
-        # Prefer direct HTTP(S) delivery when yt-dlp sees equally suitable
-        # formats. This preserves the user's quality choice while nudging
-        # selection away from slower segmented transports when possible.
-        opts["format_sort"] = ["proto"]
+    opts["format_sort"] = _format_sort(format_preset, prefer_direct_formats)
     if not is_audio:
-        opts["merge_output_format"] = "mp4"
+        # MKV for what does not belong in an MP4, such as VP9.
+        opts["merge_output_format"] = "mp4/mkv"
         # Move the MOOV atom (seek index) to the start of the MP4 file.
         # Without this, DASH fragment downloads place it at the end,
         # making seeking impossible in long videos — the player restarts

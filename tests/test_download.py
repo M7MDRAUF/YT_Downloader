@@ -123,16 +123,210 @@ class TestIsMixUrl:
 
 
 class TestFormatPresets:
-    """FORMAT_PRESETS has expected keys and non-empty values."""
+    """What the presets are called. What they choose is in TestWhatIsChosen."""
 
     def test_has_expected_keys(self) -> None:
-        expected = {"best", "1080p", "720p", "480p", "audio"}
+        expected = {"best", "mp4", "1080p", "720p", "480p", "audio"}
         assert set(download.FORMAT_PRESETS.keys()) == expected
 
     def test_values_are_strings(self) -> None:
         for v in download.FORMAT_PRESETS.values():
             assert isinstance(v, str)
             assert len(v) > 0
+
+
+def _picture(
+    name: str, codec: str, size: str, *, segmented: bool = False, **fields: Any
+) -> dict[str, Any]:
+    """One of YouTube's pictures without sound, as yt-dlp describes it."""
+    width, height = (int(side) for side in size.split("x"))
+    return {
+        "format_id": name,
+        "url": f"https://media.example/{name}",
+        # YouTube's segmented formats are all called mp4, whatever is in them.
+        "ext": "mp4" if segmented or not codec.startswith("vp9") else "webm",
+        "protocol": "m3u8_native" if segmented else "https",
+        "width": width,
+        "height": height,
+        "fps": 60,
+        "vcodec": codec,
+        "acodec": "none",
+        "dynamic_range": "SDR",
+        "quality": {2160: 11, 1080: 9, 720: 8, 480: 7, 360: 6}[min(width, height)],
+        "source_preference": -1,
+        **({} if segmented else {"language_preference": -1}),
+        **fields,
+    }
+
+
+def _sound(name: str, codec: str = "mp4a.40.2", **fields: Any) -> dict[str, Any]:
+    return {
+        "format_id": name,
+        "url": f"https://media.example/{name}",
+        "ext": "webm" if codec == "opus" else "m4a",
+        "protocol": "https",
+        "vcodec": "none",
+        "acodec": codec,
+        "audio_channels": 2,
+        "quality": 3,
+        "source_preference": -1,
+        "language_preference": -1,
+        "tbr": 133 if codec == "opus" else 129,
+        **fields,
+    }
+
+
+# Shortened from what YouTube offered in December 2026, sorted as it sorts them.
+_SOUNDS = [
+    _sound("139", tbr=49, quality=2),
+    _sound("140-drc", quality=2.5),
+    _sound("140"),
+    _sound("251", "opus"),
+]
+_UP_TO_1080 = [
+    _picture("134", "avc1.4D401E", "640x360"),
+    _picture("243", "vp9", "640x360"),
+    _picture("135", "avc1.4D401F", "854x480"),
+    _picture("606", "vp09.00.30.08", "854x480", segmented=True),
+    _picture("244", "vp9", "854x480"),
+    _picture("298", "avc1.4D4020", "1280x720"),
+    _picture("612", "vp09.00.40.08", "1280x720", segmented=True),
+    _picture("302", "vp9", "1280x720"),
+    _picture("312", "avc1.64002A", "1920x1080", segmented=True),
+    _picture("299", "avc1.64002A", "1920x1080"),
+    _picture("617", "vp09.00.41.08", "1920x1080", segmented=True),
+    _picture("303", "vp9", "1920x1080"),
+    _picture("616", "vp09.00.40.08", "1920x1080", segmented=True, source_preference=99),
+]
+_VP9_4K = [
+    _picture("628", "vp09.00.51.08", "3840x2160", segmented=True),
+    _picture("315", "vp9", "3840x2160"),
+]
+_HDR: dict[str, Any] = {"dynamic_range": "HDR10"}
+
+
+class TestWhatIsChosen:
+    """yt-dlp's own selection, with the app's options, on YouTube's formats."""
+
+    @staticmethod
+    def _choose(formats: list[dict[str, Any]], **options: Any) -> tuple[str, str]:
+        """(the formats that would be downloaded, the ending of the file)"""
+        video = {
+            "id": "dQw4w9WgXcQ",
+            "title": "Intro",
+            "extractor": "youtube",
+            "extractor_key": "Youtube",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "formats": [dict(fmt) for fmt in formats],  # yt-dlp edits them
+            # From the YouTube extractor; yt-dlp puts it after the app's order.
+            "_format_sort_fields": (
+                *("quality", "res", "fps", "hdr:12", "source"),
+                *("vcodec", "channels", "acodec", "lang", "proto"),
+            ),
+        }
+        opts = download.build_ydl_opts(quiet=True, **options)
+        with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+            chosen: Any = ydl.process_ie_result(video, download=False)  # type: ignore[arg-type]
+        return chosen["format_id"], chosen["ext"]
+
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize(
+        ("preset", "chosen"),
+        [
+            ("best", ("315+140", "mkv")),
+            ("mp4", ("299+140", "mp4")),
+            ("1080p", ("299+140", "mp4")),
+            ("720p", ("298+140", "mp4")),
+            ("480p", ("135+140", "mp4")),
+            ("audio", ("140", "m4a")),
+        ],
+    )
+    def test_4k_in_vp9_alone(self, preset: str, chosen: tuple[str, str], direct: bool) -> None:
+        # "Best" used to stop at 1080p, because YouTube has no higher H.264.
+        formats = [*_SOUNDS, *_UP_TO_1080, *_VP9_4K]
+        assert self._choose(formats, format_preset=preset, prefer_direct_formats=direct) == chosen
+
+    @pytest.mark.parametrize("preset", ["best", "mp4"])
+    def test_4k_in_av1_is_an_mp4(self, preset: str) -> None:
+        av1 = _picture("401", "av01.0.13M.08", "3840x2160")
+        formats = [*_SOUNDS, *_UP_TO_1080, *_VP9_4K, av1]
+        assert self._choose(formats, format_preset=preset) == ("401+140", "mp4")
+
+    @pytest.mark.parametrize(
+        ("preset", "chosen"), [("1080p", "299+140"), ("720p", "298+140"), ("480p", "135+140")]
+    )
+    def test_an_upright_video_is_measured_by_its_shorter_side(
+        self, preset: str, chosen: str
+    ) -> None:
+        # By its height, a Short of 1080x1920 was over every limit, and 480p
+        # brought the 480x854 one, but 720p that one as well.
+        upright = [{**fmt, "width": fmt["height"], "height": fmt["width"]} for fmt in _UP_TO_1080]
+        assert self._choose([*_SOUNDS, *upright], format_preset=preset) == (chosen, "mp4")
+
+    def test_a_resolution_that_only_comes_with_sound(self) -> None:
+        # The segmented 1080p of some videos; the separate ones end at 720p.
+        whole = _picture("96", "avc1.640028", "1920x1080", segmented=True, acodec="mp4a.40.2")
+        formats = [*_SOUNDS, *_UP_TO_1080[:8], whole]
+        for direct in (False, True):
+            chosen = self._choose(formats, format_preset="best", prefer_direct_formats=direct)
+            assert chosen == ("96", "mp4")
+        assert self._choose(formats, format_preset="720p") == ("298+140", "mp4")
+
+    def test_but_not_when_the_picture_is_there_without(self) -> None:
+        # Its language is known, which must not count for more than its sound.
+        whole = _picture(
+            *("96", "avc1.640028", "1920x1080"),
+            segmented=True,
+            acodec="mp4a.40.2",
+            language_preference=10,
+        )
+        assert self._choose([*_SOUNDS, *_UP_TO_1080, whole]) == ("299+140", "mp4")
+
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize("preset", ["best", "720p", "audio"])
+    def test_the_original_language_comes_first(self, preset: str, direct: bool) -> None:
+        dubbed = [
+            _sound("140-0", language="ar", audio_channels=6),
+            _sound("140-1", language="es", tbr=200),
+            # Whatever is wrong with the original: it is what was asked for.
+            _sound(
+                *("251-2", "opus"),
+                language="en",
+                language_preference=10,
+                protocol="m3u8_native",
+                quality=2,
+            ),
+        ]
+        chosen, _ext = self._choose(
+            [*dubbed, *_UP_TO_1080], format_preset=preset, prefer_direct_formats=direct
+        )
+        assert chosen.split("+")[-1] == "251-2"
+
+    def test_direct_does_not_come_before_resolution_or_frame_rate(self) -> None:
+        # It used to come before everything, and got the 360p that is direct.
+        formats = [
+            *_SOUNDS,
+            _picture("134", "avc1.4D401E", "640x360"),
+            _picture("137", "avc1.640028", "1920x1080", fps=30),
+            _picture("312", "avc1.64002A", "1920x1080", segmented=True),
+        ]
+        assert self._choose(formats, prefer_direct_formats=True) == ("312+140", "mp4")
+
+    def test_hdr_only_when_it_costs_nothing(self) -> None:
+        formats = [*_SOUNDS, *_UP_TO_1080, _picture("335", "vp9.2", "1920x1080", **_HDR)]
+        assert self._choose(formats) == ("299+140", "mp4")
+        formats.append(_picture("699", "av01.0.09M.10", "1920x1080", **_HDR))
+        assert self._choose(formats) == ("699+140", "mp4")
+
+    @pytest.mark.parametrize("preset", list(download.FORMAT_PRESETS))
+    def test_there_is_always_something(self, preset: str) -> None:
+        only = {
+            "webm": [_picture("303", "vp9", "1920x1080"), _sound("251", "opus")],
+            "higher": [_picture("315", "vp9", "3840x2160"), _sound("140")],
+            "one file": [_picture("18", "avc1.42001E", "640x360", acodec="mp4a.40.2")],
+        }
+        for formats in only.values():
+            assert self._choose(formats, format_preset=preset)[0]
 
 
 class TestBuildYdlOpts:
@@ -224,16 +418,6 @@ class TestBuildYdlOpts:
         assert opts["concurrent_fragment_downloads"] == 8
         # A slow connection is no reason to start over.
         assert "throttledratelimit" not in opts
-        # format_sort is off by default (prefer_direct_formats=False)
-        assert "format_sort" not in opts
-
-    def test_format_sort_when_prefer_direct(self) -> None:
-        opts = download.build_ydl_opts(prefer_direct_formats=True)
-        assert opts["format_sort"] == ["proto"]
-
-    def test_can_disable_direct_format_preference(self) -> None:
-        opts = download.build_ydl_opts(prefer_direct_formats=False)
-        assert "format_sort" not in opts
 
     def test_merger_args_include_faststart_and_threads(self) -> None:
         opts = download.build_ydl_opts(format_preset="best")
@@ -878,9 +1062,10 @@ class TestBundledEjsDetection:
 
 class TestMergeOutputFormat:
     def test_video_presets_merge_to_mp4(self) -> None:
-        for preset in ("best", "1080p", "720p", "480p"):
+        # Or MKV, which yt-dlp takes for codecs that an MP4 cannot hold.
+        for preset in ("best", "mp4", "1080p", "720p", "480p"):
             opts = download.build_ydl_opts(format_preset=preset)
-            assert opts["merge_output_format"] == "mp4", preset
+            assert opts["merge_output_format"] == "mp4/mkv", preset
 
     def test_audio_preset_does_not_merge_video(self) -> None:
         assert "merge_output_format" not in download.build_ydl_opts(format_preset="audio")

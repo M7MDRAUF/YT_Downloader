@@ -4,6 +4,7 @@ yt-dlp is the real one, on the local stand-in for YouTube (tests/media.py).
 What the window and the command make of it is in tests/test_journeys.py.
 """
 
+import dataclasses
 import os
 import pathlib
 import threading
@@ -35,6 +36,7 @@ from tests.media import (
     progressive,
     real_picture,
     real_sound,
+    real_vp9,
     video_only,
 )
 
@@ -662,6 +664,19 @@ class TestMerge:
         # The two halves stay, as a retry can use them. No name looks finished.
         assert [name.split("]")[1] for name in files(out)] == [" 360p.f0.mp4", " 360p.f1.m4a"]
 
+    @needs_ffmpeg
+    def test_vp9_and_aac_become_an_mkv(
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path
+    ) -> None:
+        picture = video_only("picture", real_vp9(tmp_path))
+        sound = audio_only("sound", real_sound(tmp_path, 440))
+        video = tube.video("Intro", dataclasses.replace(picture, ext="webm"), sound)
+        video.formats[0]["vcodec"] = "vp9"
+        for expected in (SAVED, PRESENT):
+            report = fetch(video.url, out)
+            assert statuses(report) == [expected], report.items[0].reason
+            assert files(out) == [f"Intro [{video.id}] 360p.mkv"]
+
 
 class TestRepairs:
     def test_a_failed_repair_is_not_skipped_by_the_retry(
@@ -868,7 +883,7 @@ class TestOptions:
         assert params["writesubtitles"] is True
         assert params["postprocessors"][0]["key"] == "SponsorBlock"
         assert params["noplaylist"] is False
-        assert params["format_sort"] == ["proto"]
+        assert params["format_sort"] == download._format_sort("audio", True)
 
     @pytest.mark.parametrize(
         ("url", "playlist", "limit"),
