@@ -24,8 +24,13 @@ age-restricted ones. The app can use the sign-in from your browser for them.
 It is switched on with **Use my browser's YouTube sign-in (cookies)** in the
 window, with `--use-cookies` on the command line, or by answering yes when the
 window asks after YouTube has refused a video. In the window it stays on until
-you untick it. Closing the browser does not switch it off: its cookies are in a
-file, which can be read either way.
+you untick it, or until no browser is found to be signed in. Closing the browser
+does not switch it off: its cookies are in a file, which can be read either way.
+
+**On Windows this works with Firefox only.** Chrome, Edge and the other browsers
+made from Chrome lock their cookies in a way that other programs cannot undo.
+Sign in to YouTube in Firefox and close Firefox before you use it: while Firefox
+runs, it keeps its newest cookies in a second file, which yt-dlp does not read.
 
 **The account can be banned for this.** yt-dlp
 [warns](https://github.com/yt-dlp/yt-dlp/wiki/Extractors) that YouTube may ban an
@@ -36,7 +41,8 @@ What happens when it is on, once for every batch of downloads
 (`read_sign_in()` in `download.py`):
 
 - Firefox, Chrome, Edge, Brave, Opera, Chromium and Vivaldi are tried in this
-  order until one is found that is signed in to YouTube.
+  order until one is found that is signed in to YouTube. Cancel stops the search
+  before the next one.
 - To read a browser's cookies, yt-dlp copies its **whole cookie database** into
   a temporary folder and deletes the copy straight afterwards. If the app is
   killed in between, the copy stays behind in the system's temporary folder
@@ -45,8 +51,8 @@ What happens when it is on, once for every batch of downloads
   the only ones yt-dlp's YouTube extractor uses. It keeps them in memory until
   the batch is done, does not write them to disk or to a log, and sends them
   only to YouTube. Anyone who had them could use YouTube as you.
-- If no sign-in can be read, the downloads go on without one, and the result
-  says so.
+- If no sign-in can be read, the downloads go on without one, the result says so,
+  and the window switches the option off again.
 
 The test suite never opens a real browser's cookies: a test that tries to fails
 (`tests/conftest.py`).
@@ -145,5 +151,6 @@ executed or written to disk.
 ### Downloaded filenames
 
 Output filenames come from the video title via yt-dlp's `%(title)s` template and
-rely on yt-dlp's own sanitisation. The output directory is taken verbatim from
-the user and is never derived from remote content.
+rely on yt-dlp's own sanitisation. The output directory is what the user typed,
+with `~` and environment variables such as `%USERPROFILE%` expanded once
+(`resolve_folder()` in `download.py`). It is never derived from remote content.
