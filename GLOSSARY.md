@@ -25,6 +25,9 @@ has no end, so the app stops after the first 200 videos.
 **Dependency update**: newer versions of yt-dlp and the other Python packages,
 which the app installs by itself when it starts. The app stays the same.
 
+**Held back**: a dependency update that failed its self-test after installing.
+The app has undone it and waits for a newer one.
+
 **New version**: a newer release of the app itself, to be downloaded by the
 user.
 
