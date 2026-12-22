@@ -7,8 +7,10 @@ under the headless tkinter stub.
 
 # pyright: reportPrivateUsage=false
 
+import errno
 import os
 import pathlib
+import stat
 import sys
 import threading
 import tkinter as tk  # the conftest stub
@@ -86,6 +88,36 @@ class TestInstanceLock:
         second = launcher.acquire_instance_lock()
         assert second is not None
         second.close()
+
+    def test_a_folder_that_cannot_be_written_is_not_another_instance(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / "missing" / ".yt_gui.lock"))
+        with pytest.raises(OSError, match="No such file"):
+            launcher.acquire_instance_lock()
+
+    def test_a_read_only_lock_file_is_not_another_instance(self, lock_path: pathlib.Path) -> None:
+        # The same PermissionError Windows gives for a lock somebody holds.
+        lock_path.write_text("", encoding="utf-8")
+        lock_path.chmod(stat.S_IREAD)
+        if os.access(lock_path, os.W_OK):
+            pytest.skip("root may write to a read-only file")
+        try:
+            with pytest.raises(PermissionError):
+                launcher.acquire_instance_lock()
+        finally:
+            lock_path.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+    def test_a_drive_without_locks_is_not_another_instance(
+        self, monkeypatch: pytest.MonkeyPatch, lock_path: pathlib.Path
+    ) -> None:
+        def no_locks(_file: Any) -> None:
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(launcher, "_lock", no_locks)
+        with pytest.raises(OSError, match="No locks available"):
+            launcher.acquire_instance_lock()
+        os.remove(lock_path)  # Windows refuses if the file was left open
 
 
 class TestStartupUpdate:
@@ -261,6 +293,28 @@ class TestMain:
         assert calls == []
         assert [title for title, _text, _error in messages] == ["Already Running"]
 
+    def test_an_unwritable_data_folder_is_not_called_already_running(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        messages: list[tuple[str, str, bool]],
+    ) -> None:
+        folder = tmp_path / "missing"
+        monkeypatch.setattr(launcher, "_LOCK_FILE", str(folder / ".yt_gui.lock"))
+        calls: list[str] = []
+        code = launcher.main(
+            [],
+            update=recording(calls, "update"),
+            load_app=recording(calls, "load", lambda _result: None),
+        )
+        assert code == 1
+        assert calls == []
+        [(title, text, error)] = messages
+        assert title == "YouTube Downloader could not start"
+        assert error is True
+        assert f"{folder}\n" in text  # the folder, on a line of its own
+        assert "No such file or directory" in text
+
     def test_updates_before_loading_the_app(self, lock_path: pathlib.Path) -> None:
         calls: list[Any] = []
 
@@ -335,7 +389,21 @@ class TestMain:
         _title, text, error = messages[0]
         assert error is True
         assert "No module named 'yt_dlp'" in text
-        assert 'pip install -U "yt-dlp[default]"' in text
+        # With this Python: "python" may well be another one.
+        assert os.path.dirname(sys.executable) in text
+        assert '-m pip install --force-reinstall "yt-dlp[default,pin]"' in text
+
+    def test_app_that_a_broken_update_keeps_from_loading(
+        self, lock_path: pathlib.Path, messages: list[tuple[str, str, bool]]
+    ) -> None:
+        # The newest release is the one that broke it; only the update knows
+        # the version to go back to.
+        advice = 'Run: python -m pip install --force-reinstall "yt-dlp[default,pin]==2026.6.9"'
+        broken = UpdateResult(Outcome.BROKEN, f"The update broke yt-dlp. {advice}")
+        assert launcher.main([], update=lambda _argv: broken, load_app=failing_load) == 1
+        [(_title, text, _error)] = messages
+        assert advice in text
+        assert text.count("pip install") == 1
 
     def test_windows_app_that_cannot_load_repairs_itself_next_start(
         self,
@@ -354,7 +422,7 @@ class TestMain:
     def test_windows_app_broken_by_an_update_repairs_itself_next_start(
         self, windows_app: pathlib.Path, lock_path: pathlib.Path
     ) -> None:
-        broken = UpdateResult(Outcome.BROKEN, 'Run: python -m pip install -U "yt-dlp[default]"')
+        broken = UpdateResult(Outcome.BROKEN, "Run: python -m pip install yt-dlp==2026.6.9")
         shown: list[UpdateResult | None] = []
         launcher.main([], update=lambda _argv: broken, load_app=lambda: shown.append)
         assert not windows_app.exists()

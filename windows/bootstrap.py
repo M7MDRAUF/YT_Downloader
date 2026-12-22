@@ -14,9 +14,9 @@ what it wrote to stderr. The app itself then runs, its output going to
   including somewhere read-only.
 
 The venv is (re)built from the wheels bundled beside the runtime, offline,
-whenever it is missing, half-built, belongs to another runtime folder or
-Python version (the app folder moved, or a new build shipped a new Python),
-or the app asked for it to be (``launcher.REPAIR_MARKER_ENV``).
+whenever it is missing, half-built, belongs to another runtime folder, Python
+version or version of the app (the app folder moved, or a new build shipped
+other wheels), or the app asked for it to be (``launcher.REPAIR_MARKER_ENV``).
 
 Standard library only, like everything that runs before the update.
 """
@@ -38,6 +38,7 @@ import launcher
 import updater
 from config import DATA_DIR, atomic_write_json
 from updater import CommandResult, Outcome, Progress, UpdateResult
+from version import __version__
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(APP_DIR)
@@ -52,15 +53,24 @@ SETUP_TIMEOUT = 600.0
 # How much of pip's error fits in the message box; the setup log keeps it all.
 REASON_CHARS = 300
 
-# Installed by name from the bundled wheels. ">=0.dev0" names a pre-release,
-# so a nightly yt-dlp wheel is accepted (pip refuses pre-releases otherwise).
-SEED_REQUIREMENTS = ("yt-dlp[default]>=0.dev0", "Pillow")
-
 # Failed, and said why in a message box. YT Downloader.exe (launcher.c) shows
 # an error of its own for any exit code but this and 0.
 EXIT_REPORTED = 64
 
 Runner = updater.Runner
+
+
+def seed_requirements(wheels: str) -> list[str]:
+    """What the first start installs, by name, from the bundled *wheels*.
+
+    ">=0.dev0" names a pre-release, so a nightly yt-dlp wheel is accepted (pip
+    refuses pre-releases otherwise). Deno only when it was bundled: it has no
+    wheel for Windows on ARM64.
+    """
+    extras = ["default", "pin"]
+    if glob.glob(os.path.join(glob.escape(wheels), "deno-*.whl")):
+        extras += ["deno", "pin-deno"]
+    return [f"yt-dlp[{','.join(extras)}]>=0.dev0", "Pillow"]
 
 
 def default_venv_dir() -> str:
@@ -74,18 +84,21 @@ def expected_marker(runtime: str = RUNTIME) -> dict[str, str]:
     """What a venv built by this copy of the app records about itself.
 
     The runtime folder as the file system resolves it (reaching it through a
-    junction or a subst drive is not a move), and Python's minor version: a
-    bug-fix release keeps the ABI the venv's compiled packages were built for.
+    junction or a subst drive is not a move), Python's minor version (a bug-fix
+    release keeps the ABI the venv's compiled packages were built for), and the
+    app's version: a new build may bring packages the old one did not have.
     """
     return {
+        "app": __version__,
         "runtime": os.path.normcase(os.path.realpath(runtime)),
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
     }
 
 
 def venv_ready(venv: str, expected: Mapping[str, str]) -> bool:
-    """True if *venv* was fully built for this runtime folder and Python, and
-    the interpreter its pyvenv.cfg names is still there.
+    """True if *venv* was fully built by this version of the app for this
+    runtime folder and Python, and the interpreter its pyvenv.cfg names is
+    still there.
 
     The venv's launcher looks for Python at exactly that path: had the venv
     been built through a junction, subst or mapped drive that has since gone,
@@ -182,11 +195,20 @@ def _build(
         log.extend([outcome.stdout, outcome.stderr])
         return outcome
 
+    # An update that could not be undone is one reason to be here, and the
+    # bundled versions would only be updated to the same release again.
+    state_file = os.path.join(venv, updater.STATE_NAME)
+    held_back = updater.read_state(state_file).get("held_back")
+
     progress("Creating the app's Python environment\u2026", False)
     # From the interpreter's real path, which pyvenv.cfg then records (see
     # venv_ready), and isolated from this machine's PYTHON* settings and user
     # site-packages.
     created = run([os.path.realpath(python), "-I", "-m", "venv", "--clear", "--without-pip", venv])
+    if held_back:
+        # Straight away: a setup that fails from here on starts over next time.
+        with contextlib.suppress(OSError):
+            atomic_write_json(state_file, {"held_back": held_back})
     if not created.ok:
         return _failed(_reason(created))
 
@@ -201,6 +223,7 @@ def _build(
     installed = run(
         [
             os.path.join(venv, "Scripts", "python.exe"),
+            "-P",  # no pip.py from the folder the app was started in
             "-m",
             "pip",
             "install",
@@ -212,7 +235,7 @@ def _build(
             "--no-compile",
             "--disable-pip-version-check",
             "--no-input",
-            *SEED_REQUIREMENTS,
+            *seed_requirements(wheels),
         ]
     )
     if not installed.ok:
@@ -309,7 +332,13 @@ def main(
     if not venv_ready(venv, expected):
         # The app's own lock: setup replaces the venv a running copy of the app
         # has loaded files from, and two setups at once would break it.
-        lock = acquire_lock()
+        try:
+            lock = acquire_lock()
+        except OSError as exc:
+            show_message(
+                "YouTube Downloader could not start", launcher.lock_failure_text(exc), error=True
+            )
+            return EXIT_REPORTED
         if lock is None:
             show_message(
                 "YouTube Downloader",
@@ -346,7 +375,11 @@ def main(
     launch(
         app_command(venv, args, app_dir=app_dir),
         app_dir,
-        {**os.environ, launcher.REPAIR_MARKER_ENV: os.path.join(venv, MARKER)},
+        {
+            **os.environ,
+            launcher.REPAIR_MARKER_ENV: os.path.join(venv, MARKER),
+            updater.BUNDLED_WHEELS_ENV: wheels,
+        },
     )
     return 0
 

@@ -58,7 +58,11 @@ _DEFAULTS: dict[str, Any] = {
 
 
 def atomic_write_json(path: str, data: Any) -> None:
-    """Write JSON to *path* atomically via temp file + os.replace()."""
+    """Write JSON to *path* atomically via temp file + os.replace().
+
+    The content reaches the disk before it takes the old file's place: after a
+    power cut the name must lead to one of the two, not to an empty file.
+    """
     dir_name = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=dir_name, suffix=".tmp")
     fd_closed = False
@@ -66,6 +70,8 @@ def atomic_write_json(path: str, data: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd_closed = True  # os.fdopen took ownership; with-block will close
             json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         if not fd_closed:

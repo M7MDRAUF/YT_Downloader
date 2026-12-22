@@ -5,12 +5,15 @@
 # the bundled package is offline, deterministic, and version-pinned against the
 # installed yt-dlp. See https://github.com/yt-dlp/yt-dlp/wiki/EJS
 #
+# The [pin] extra holds the dependencies at the exact versions the yt-dlp team
+# tested that release with.
+#
 # 2026.12.6 is the first stable release whose [default] extra pins
 # yt-dlp-ejs 0.9.0; 0.8.0 can no longer solve YouTube's current player JS.
 #
 # This is only the floor for a fresh install: the GUI upgrades yt-dlp and every
 # package it depends on each time it starts (see updater.py).
-yt-dlp[default]>=2026.12.6
+yt-dlp[default,pin]>=2026.12.6
 
 # Optional: thumbnail preview support
 # Pillow>=12.3.0

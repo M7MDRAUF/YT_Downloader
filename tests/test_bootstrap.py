@@ -10,16 +10,20 @@ a half-built environment is never mistaken for a ready one.
 import json
 import os
 import pathlib
+import shutil
 import sys
 import threading
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 import launcher
-from updater import CommandResult, Outcome
+import updater
+from tests.helpers import NO_DNS, FakePip, wheel_name
+from updater import CommandResult, Outcome, UpdateResult
+from version import __version__
 from windows import bootstrap
 
 # What setup() is told to record. venv_ready() tests build a real runtime
@@ -76,8 +80,9 @@ def make_wheels(root: pathlib.Path) -> pathlib.Path:
 class FakeRuntime:
     """Plays the bundled Python and the new venv's pip.
 
-    ``venv`` creates the Scripts folder like the real module does; the pip
-    step fails when ``pip_fails`` is set, with *pip_error* if given.
+    ``venv`` creates the Scripts folder like the real module does, and
+    ``--clear`` empties the old one first; the pip step fails when
+    ``pip_fails`` is set, with *pip_error* if given.
     """
 
     def __init__(
@@ -102,6 +107,8 @@ class FakeRuntime:
         if "venv" in args:
             if self.venv_fails:
                 return CommandResult(1, "", "Error: [WinError 5] Access is denied\n")
+            if "--clear" in args:
+                shutil.rmtree(args[-1], ignore_errors=True)
             scripts = pathlib.Path(args[-1]) / "Scripts"
             scripts.mkdir(parents=True, exist_ok=True)
             (scripts / "pythonw.exe").write_bytes(b"MZ")
@@ -219,7 +226,7 @@ class TestSetup:
         assert create[1] == "-I"
         assert create[-4:] == ["venv", "--clear", "--without-pip", str(venv)]
         assert install[0] == str(venv / "Scripts" / "python.exe")
-        assert install[1:4] == ["-m", "pip", "install"]
+        assert install[1:5] == ["-P", "-m", "pip", "install"]
         # Offline and from the bundle only, and never building from source.
         assert "--no-index" in install
         assert install[install.index("--find-links") + 1] == str(wheels)
@@ -321,12 +328,25 @@ class TestSetup:
         assert len(runtime.commands) == 1  # stopped before installing anything
         assert not (venv / bootstrap.MARKER).exists()
 
-    def test_seed_requirements_accept_a_nightly_yt_dlp(self) -> None:
-        # A plain "yt-dlp[default]" would reject a bundled nightly wheel.
-        assert any(
-            req.startswith("yt-dlp[default]>=") and "dev" in req
-            for req in bootstrap.SEED_REQUIREMENTS
-        )
+    @pytest.mark.parametrize(
+        ("deno_wheel", "yt_dlp"),
+        [
+            (None, "yt-dlp[default,pin]>=0.dev0"),  # Windows on ARM64: deno has no wheel
+            ("deno-2.9.9-py3-none-win_amd64.whl", "yt-dlp[default,pin,deno,pin-deno]>=0.dev0"),
+            ("denoiser-1.0-py3-none-any.whl", "yt-dlp[default,pin]>=0.dev0"),
+        ],
+    )
+    def test_installs_what_was_bundled(
+        self, tmp_path: pathlib.Path, deno_wheel: str | None, yt_dlp: str
+    ) -> None:
+        # Offline, asking for deno without its wheel would fail every first
+        # start; and without "dev", a bundled nightly yt-dlp would be refused.
+        wheels = make_wheels(tmp_path / "YT Downloader [portable]")
+        if deno_wheel:
+            (wheels / deno_wheel).write_bytes(b"PK")
+        runtime = FakeRuntime()
+        self.run(tmp_path, runtime, wheels=wheels)
+        assert runtime.commands[-1][-2:] == [yt_dlp, "Pillow"]
 
     def test_marker_is_written_only_after_pip_succeeds(self, tmp_path: pathlib.Path) -> None:
         venv, _wheels, _result = self.run(tmp_path, FakeRuntime())
@@ -345,6 +365,32 @@ class TestSetup:
         assert "Access is denied" in result.message
         assert len(runtime.commands) == 1
 
+    @pytest.mark.parametrize("pip_fails", [False, True])
+    def test_a_rebuild_remembers_the_update_that_broke_the_venv(
+        self, tmp_path: pathlib.Path, pip_fails: bool
+    ) -> None:
+        # Also when this setup fails: the next start tries again from here.
+        venv = make_venv(tmp_path, None)
+        held_back = {"app_version": __version__, "pins": [["yt-dlp", "2026.8.19"]]}
+        (venv / updater.STATE_NAME).write_text(
+            json.dumps({"held_back": held_back, "installing": [["yt-dlp", "1"]]}),
+            encoding="utf-8",
+        )
+        self.run(tmp_path, FakeRuntime(pip_fails=pip_fails))
+        # Only that: the interrupted install went with the old environment.
+        assert updater.read_state(str(venv / updater.STATE_NAME)) == {"held_back": held_back}
+
+    @pytest.mark.parametrize("state", [None, "{corrupt", '{"nightly_holdover": "2026.9.20"}'])
+    def test_a_rebuild_with_nothing_to_remember(
+        self, tmp_path: pathlib.Path, state: str | None
+    ) -> None:
+        venv = make_venv(tmp_path, None)
+        if state is not None:
+            (venv / updater.STATE_NAME).write_text(state, encoding="utf-8")
+        _venv, _wheels, result = self.run(tmp_path, FakeRuntime())
+        assert result.outcome is Outcome.UPDATED
+        assert not (venv / updater.STATE_NAME).exists()
+
     def test_reports_each_step(self, tmp_path: pathlib.Path) -> None:
         seen: list[tuple[str, bool]] = []
         self.run(
@@ -361,6 +407,118 @@ class TestSetup:
         text = log.read_text(encoding="utf-8")
         assert "--no-index" in text
         assert "Could not find a version" in text
+
+
+class _App:
+    """The Windows app from one start to the next: setup when the venv is not
+    trusted, then launcher.main() with the real update on a fake pip."""
+
+    BUNDLED: ClassVar[dict[str, str]] = {"yt-dlp": "2026.6.9", "idna": "3.19", "pillow": "12.0.0"}
+
+    def __init__(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.venv = tmp_path / "venv"
+        self.wheels = make_wheels(tmp_path)
+        for name, version in self.BUNDLED.items():
+            (self.wheels / wheel_name(name, version)).write_bytes(b"PK")
+        self.setups = 0
+        self.pip = FakePip(
+            installed={},
+            latest={"yt-dlp": "2026.8.19", "idna": "3.20", "pillow": "12.1.0"},
+            pins={
+                "2026.6.9": {"idna": "3.19"},
+                "2026.8.19": {"idna": "3.20"},
+                "2026.9.20": {"idna": "3.21"},
+            },
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        self._monkeypatch = monkeypatch
+        monkeypatch.setattr(launcher, "_environment_dir", lambda: str(self.venv))
+        monkeypatch.setenv(updater.BUNDLED_WHEELS_ENV, str(self.wheels))
+
+    def start(self, runner: updater.Runner | None = None) -> Outcome:
+        marker = self.venv / bootstrap.MARKER
+        if not marker.exists():
+            bootstrap.setup(
+                str(self.venv),
+                lambda *_: None,
+                runner=FakeRuntime(),
+                wheels=str(self.wheels),
+                marker=EXPECTED,
+            )
+            self.setups += 1
+            self.pip.installed = dict(self.BUNDLED)
+            self.pip.damaged = set()
+        self._monkeypatch.setenv(launcher.REPAIR_MARKER_ENV, str(marker))
+        shown: list[UpdateResult | None] = []
+        launcher.main(
+            [],
+            update=lambda _argv: updater.update_dependencies(
+                runner=runner or self.pip,
+                version_of=self.pip.version_of,
+                files=self.pip,
+                log_path=None,
+                state_path=str(self.venv / updater.STATE_NAME),
+            ),
+            load_app=lambda: shown.append,
+        )
+        [result] = shown
+        assert result is not None
+        return result.outcome
+
+
+class TestStartsAfterABrokenUpdate:
+    @pytest.fixture
+    def app(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> _App:
+        return _App(tmp_path, monkeypatch)
+
+    def test_a_bad_release_is_not_installed_again_after_the_rebuild(self, app: _App) -> None:
+        # It fails beside idna 3.21, and cannot be undone. The rebuilt venv has
+        # the bundled versions, so what pip offers now is another set.
+        assert app.start() is Outcome.UPDATED
+        app.pip.latest.update({"yt-dlp": "2026.9.20", "idna": "3.21"})
+        app.pip.failing_pins = {"yt-dlp==2026.8.19"}  # a file in use, say
+        assert app.start() is Outcome.BROKEN
+        app.pip.calls.clear()
+        app.pip.offline = NO_DNS
+        assert app.start() is Outcome.CHECK_FAILED
+        assert app.pip.installed == app.BUNDLED
+        app.pip.offline = ""
+        assert app.start() is Outcome.UPDATED  # Pillow is no part of it
+        assert app.pip.installed == {"yt-dlp": "2026.6.9", "idna": "3.19", "pillow": "12.1.0"}
+        assert not any("yt-dlp==2026.9.20" in call.cmd for call in app.pip.calls)
+        assert [app.start() for _ in range(2)] == [Outcome.HELD_BACK, Outcome.HELD_BACK]
+        assert app.setups == 2  # the first start, and the repair
+
+        app.pip.latest["yt-dlp"] = "2026.9.21"  # the fix
+        assert app.start() is Outcome.UPDATED
+        assert app.pip.installed["yt-dlp"] == "2026.9.21"
+
+    def test_an_interrupted_one_is_undone_without_a_network_or_a_rebuild(self, app: _App) -> None:
+        app.pip.latest.update({"yt-dlp": "2026.9.20", "idna": "3.21"})
+
+        class PowerCutError(BaseException):
+            pass
+
+        def cut_after_the_install(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = app.pip(cmd, timeout, cancel, stop_when)
+            if app.pip.kinds()[-1] == "install":
+                raise PowerCutError
+            return result
+
+        with pytest.raises(PowerCutError):
+            app.start(cut_after_the_install)
+        app.pip.offline = NO_DNS
+        assert app.start() is Outcome.CHECK_FAILED
+        assert app.pip.installed == app.BUNDLED
+        app.pip.offline = ""
+        assert app.start() is Outcome.ROLLED_BACK  # only now is it known to be bad
+        assert [app.start() for _ in range(2)] == [Outcome.UPDATED, Outcome.HELD_BACK]
+        assert app.setups == 1
 
 
 class TestAppCommand:
@@ -506,6 +664,27 @@ class TestMain:
             env["venv"], bootstrap.MARKER
         )
 
+    def test_the_app_is_told_where_the_bundled_wheels_are(self, env: dict[str, Any]) -> None:
+        # updater.py rolls back from them when the network is gone.
+        assert bootstrap.main([], runner=FakeRuntime(), **env["kwargs"]) == 0
+        [(_cwd, environment)] = env["contexts"]
+        assert environment[updater.BUNDLED_WHEELS_ENV] == env["kwargs"]["wheels"]
+
+    def test_a_lock_file_that_cannot_be_written_is_explained(self, env: dict[str, Any]) -> None:
+        def denied() -> _Lock:
+            raise PermissionError(13, "Permission denied")
+
+        runtime = FakeRuntime()
+        kwargs = {**env["kwargs"], "acquire_lock": denied}
+        assert bootstrap.main([], runner=runtime, **kwargs) == bootstrap.EXIT_REPORTED
+        assert runtime.commands == []
+        assert env["launched"] == []
+        [(_title, text, error)] = env["messages"]
+        assert error is True
+        assert "Permission denied" in text
+        assert os.path.dirname(launcher._LOCK_FILE) in text
+        assert "already open" not in text
+
     def test_does_not_rebuild_the_venv_of_a_running_app(self, env: dict[str, Any]) -> None:
         # The folder moved while the app was running: rebuilding would
         # delete files the running app has loaded. Its lock says it runs.
@@ -550,6 +729,17 @@ class TestExpectedMarker:
     def test_identifies_the_runtime_folder(self, tmp_path: pathlib.Path) -> None:
         marker = bootstrap.expected_marker(str(tmp_path / "Runtime"))
         assert marker["runtime"] == os.path.normcase(os.path.realpath(tmp_path / "Runtime"))
+
+    def test_a_new_version_of_the_app_refreshes_the_venv(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # Unpacked over the old one, say: same folder, same Python, but newer
+        # wheels, and perhaps ones the old build did not have at all.
+        venv = str(make_venv(tmp_path, make_runtime(tmp_path)))
+        runtime = str(tmp_path / "runtime")
+        assert bootstrap.venv_ready(venv, bootstrap.expected_marker(runtime)) is True
+        monkeypatch.setattr(bootstrap, "__version__", "99.0")
+        assert bootstrap.venv_ready(venv, bootstrap.expected_marker(runtime)) is False
 
     def test_a_python_bug_fix_release_keeps_the_venv(self) -> None:
         # 3.14.7 -> 3.14.8 keeps the ABI the venv's compiled packages were
