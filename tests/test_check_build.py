@@ -7,6 +7,8 @@ cover what surrounds it.
 import os
 import pathlib
 import subprocess
+import sys
+import types
 import zipfile
 from typing import Any
 
@@ -77,6 +79,10 @@ class TestCheck:
         assert probe[0].endswith(os.path.join("YT_Downloader", "venv", "Scripts", "python.exe"))
         assert not probe[0].startswith(str(tmp_path))
         assert "probe" in probe
+        # The setup clears what is in its way: it has to know this is not the
+        # user's own profile (see TestSetupStep).
+        profile = setup[setup.index("--profile") + 1]
+        assert probe[0].startswith(profile)
 
     @pytest.mark.parametrize(("step", "ran"), [("setup", 1), ("probe", 2)])
     def test_a_failed_step_fails_the_check(
@@ -86,3 +92,64 @@ class TestCheck:
         with pytest.raises(SystemExit, match=step):
             check_build.check(str(tmp_path))
         assert len(commands) == ran
+
+
+class TestSetupStep:
+    """``--step setup`` replaces the environment it finds, so it must only
+    ever find the temporary one check() made room for."""
+
+    @pytest.fixture(autouse=True)
+    def _no_setup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def loaded(app: str, name: str) -> Any:
+            raise AssertionError(f"went on to load {name}")
+
+        monkeypatch.setattr(check_build, "_app_module", loaded)
+
+    @staticmethod
+    def use_profile(monkeypatch: pytest.MonkeyPatch, profile: pathlib.Path) -> None:
+        for name, value in check_build.new_pc_environment(str(profile), {}).items():
+            monkeypatch.setenv(name, value)
+
+    def test_refuses_when_run_by_hand(self, tmp_path: pathlib.Path) -> None:
+        with pytest.raises(SystemExit, match="temporary profile"):
+            check_build.main(["--step", "setup", str(tmp_path)])
+
+    def test_refuses_a_profile_that_is_not_in_use(self, tmp_path: pathlib.Path) -> None:
+        # The variables still name the user's own folders.
+        with pytest.raises(SystemExit, match="temporary profile"):
+            check_build.main(["--step", "setup", "--profile", str(tmp_path), str(tmp_path)])
+
+    def test_refuses_a_profile_with_something_in_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # --profile C:\Users\me\AppData names the real folders, and matches.
+        self.use_profile(monkeypatch, tmp_path)
+        (tmp_path / "Local").mkdir()
+        with pytest.raises(SystemExit, match="temporary profile"):
+            check_build.main(["--step", "setup", "--profile", str(tmp_path), str(tmp_path)])
+
+    def test_runs_in_a_new_profile(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.use_profile(monkeypatch, tmp_path)
+        with pytest.raises(AssertionError, match="load bootstrap"):
+            check_build.main(["--step", "setup", "--profile", str(tmp_path), str(tmp_path)])
+
+
+class TestProbeStep:
+    def test_loads_the_apps_own_modules(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp and the tools alone do not make a start: gui.py brings in
+        # everything the window needs, without opening it.
+        loaded: list[str] = []
+
+        def import_module(name: str) -> Any:
+            loaded.append(name)
+            return types.SimpleNamespace(get_ydl_version=lambda: "2026.12.12")
+
+        monkeypatch.setattr(check_build.importlib, "import_module", import_module)
+        monkeypatch.setattr(check_build.sysconfig, "get_platform", lambda: "win-arm64")
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        check_build.main(["--step", "probe", str(tmp_path)])
+        assert {"launcher", "gui", "yt_dlp"} <= set(loaded)

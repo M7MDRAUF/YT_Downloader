@@ -7,8 +7,8 @@ of this machine's is used or changed:
 
 1. ``setup``: the bundled runtime builds the app's environment with
    app/bootstrap.py, exactly as on a first start.
-2. ``probe``: that environment imports yt-dlp, and runs Deno, ffmpeg and
-   ffprobe where the app itself finds them.
+2. ``probe``: that environment loads the app's own modules and yt-dlp, and
+   runs Deno, ffmpeg and ffprobe where the app itself finds them.
 
 LOCALAPPDATA and APPDATA are temporary, so an installed copy of the app is
 left alone, and PATH holds only Windows: a Deno or ffmpeg this machine has
@@ -67,7 +67,7 @@ def check(build: str) -> None:
             flags = ["-E", "-s", "-P", "-B", "-X", "utf8"]
             app = os.path.join(root, "app")
             result = subprocess.run(
-                [python, *flags, os.path.abspath(__file__), "--step", step, app],
+                [python, *flags, os.path.abspath(__file__), "--step", step, "--profile", temp, app],
                 cwd=root,
                 env=env,
                 timeout=_STEP_TIMEOUT,
@@ -77,8 +77,26 @@ def check(build: str) -> None:
     print("The first start works.")
 
 
-def _setup(app: str) -> None:
-    """Runs on the bundled runtime: build the environment."""
+def _in_new_profile(profile: str | None) -> bool:
+    """True if this process runs in *profile* and nothing is in it yet, as
+    check() left it. The user's own AppData always has something in it."""
+    if not profile:
+        return False
+    folders = new_pc_environment(profile, {})
+    return all(
+        os.environ.get(name) == folders[name] and not os.path.exists(folders[name])
+        for name in ("LOCALAPPDATA", "APPDATA")
+    )
+
+
+def _setup(app: str, profile: str | None) -> None:
+    """Runs on the bundled runtime: build the environment.
+
+    bootstrap.setup() replaces whatever environment it finds, so this refuses
+    to run where that could be the one of an installed copy of the app.
+    """
+    if not _in_new_profile(profile):
+        raise SystemExit("--step setup only runs in the temporary profile this script makes")
     bootstrap: Any = _app_module(app, "bootstrap")
     venv = bootstrap.default_venv_dir()
     result = bootstrap.setup(venv, lambda text, *_: print(" ", text), log_path=bootstrap.SETUP_LOG)
@@ -91,7 +109,8 @@ def _setup(app: str) -> None:
 def _probe(app: str) -> None:
     """Runs in the environment the setup built: is everything there, and does it run?"""
     download: Any = _app_module(app, "download")
-    for name in ("yt_dlp", "yt_dlp_ejs", "PIL"):
+    # gui brings in the rest of the app; loading it opens no window.
+    for name in ("launcher", "gui", "yt_dlp", "yt_dlp_ejs", "PIL"):
         importlib.import_module(name)
     print("  yt-dlp", download.get_ydl_version())
     if sysconfig.get_platform() != "win-amd64":
@@ -136,10 +155,17 @@ def _first_line(program: str, flag: str) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("build", help="the zip, or the app folder")
+    # For check() alone: what it runs in the build's own interpreters.
     parser.add_argument("--step", choices=("setup", "probe"), help=argparse.SUPPRESS)
+    parser.add_argument("--profile", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     build = os.path.abspath(args.build)
-    {"setup": _setup, "probe": _probe, None: check}[args.step](build)
+    if args.step == "setup":
+        _setup(build, args.profile)
+    elif args.step == "probe":
+        _probe(build)
+    else:
+        check(build)
 
 
 if __name__ == "__main__":
