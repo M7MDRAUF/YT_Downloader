@@ -1,5 +1,9 @@
 """The main window, built for real, and the launcher handing over to it."""
 
+import gc
+import pathlib
+import threading
+import time
 import tkinter as tk
 from collections.abc import Callable
 
@@ -11,6 +15,7 @@ import launcher
 import updater
 from engine import ItemResult, ItemStatus, UrlReport
 from gui_tests.helpers import find_widget
+from tests.media import hls, local_tube, progressive
 from theme import TXT_ERROR, TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
 
@@ -122,6 +127,67 @@ class TestAfterADownload:
     def test_the_result_is_on_the_status_line(self, app: gui.App) -> None:
         assert app.status_var.get() == "Saved 1 \u00b7 failed 1\nLost"
         assert str(app.status_lbl.cget("fg")) == TXT_ERROR
+
+
+class TestADownload:
+    """The worker on its own thread, handing its news to a running main loop.
+
+    tests/test_journeys.py goes through every case, but runs the worker inline.
+    """
+
+    @staticmethod
+    def _forget_earlier_windows() -> None:
+        """The app only ever has one. Left to be collected on the worker, those
+        of the tests before this one take a second for each of their variables:
+        Tk waits for a main loop that has long ended."""
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread():
+                thread.join(10)  # App._fetch_version holds on to its window
+        gc.collect()
+
+    @staticmethod
+    def _press(app: gui.App, button: Callable[[], None]) -> None:
+        deadline = time.monotonic() + 20
+
+        def leave_when_done() -> None:
+            if app._download_active and time.monotonic() < deadline:
+                app.after(20, leave_when_done)
+            else:
+                app.quit()
+
+        app.after(0, button)
+        app.after(50, leave_when_done)
+        app.mainloop()
+        assert not app._download_active
+
+    def test_cancelled_and_then_finished(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        self._forget_earlier_windows()
+        monkeypatch.setattr(gui, "has_ffmpeg", lambda: True)
+        app, out = make_app(None), tmp_path / "videos"
+        app.dir_var.set(str(out))
+        with local_tube() as tube:
+            good = tube.video("One", progressive("first"))
+            slow = tube.video("Two", hls("second", segments=12))
+            # Pressed from the server's thread, but run by the main loop.
+            slow.segments[6].hold(lambda: app.after(0, app._cancel_download))
+            slow.segments[6].bytes_per_second = 4000
+            app.url_text.insert("1.0", f"{good.url}\n{slow.url}")
+            self._press(app, app._start_download)
+            assert app.status_var.get() == "Cancelled \u2014 saved 1"
+            assert app._get_urls() == [slow.url]
+            assert len(list(out.iterdir())) == 1
+
+            slow.segments[6].bytes_per_second = 0
+            self._press(app, app._start_download)
+            assert app.status_var.get() == "Download complete \u2014 Two"
+            assert app._get_urls() == []
+            files = {path.name: path.read_bytes() for path in out.iterdir()}
+            assert tube.names(files) == ["first", "second"]
 
 
 class TestLauncherHandsOverToTheWindow:
