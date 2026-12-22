@@ -45,8 +45,10 @@ if _SCRIPT_DIR != DATA_DIR and os.path.exists(_LEGACY_CONFIG) and not os.path.ex
     except OSError:
         pass
 
+DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads", "YouTube")
+
 _DEFAULTS: dict[str, Any] = {
-    "output_dir": os.path.join(os.path.expanduser("~"), "Downloads", "YouTube"),
+    "output_dir": DEFAULT_FOLDER,
     "format": "best",
     "subtitles": False,
     "sponsorblock": False,

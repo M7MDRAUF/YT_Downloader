@@ -349,6 +349,16 @@ def classify_stream_type(info: Mapping[str, Any]) -> str:
     return "media"
 
 
+def resolve_folder(text: str) -> str:
+    """The folder that *text* means, which may be typed with ``~`` or a variable
+    such as ``%USERPROFILE%``, or pasted in quotes from "Copy as path".
+
+    Call it once and use the result everywhere: yt-dlp expands these too, so
+    the folder that was made and the one it saved to could differ.
+    """
+    return os.path.expandvars(os.path.expanduser(text.strip().strip('"')))
+
+
 # The ID, because two videos can have one title, and the resolution, because one
 # video can be wanted in two. engine.py sets quality_tag; it is empty for audio.
 # 200 bytes leave a title of 100 Arabic letters whole, and the name with
@@ -387,7 +397,8 @@ def build_ydl_opts(
 
     opts: dict[str, Any] = {
         "format": fmt,
-        "outtmpl": os.path.join(output_dir, _FILE_NAME),
+        # A percent sign in the name of the folder is only that.
+        "outtmpl": os.path.join(output_dir.replace("%", "%%"), _FILE_NAME),
         "noplaylist": not playlist,
         # A missing video must not end the rest of a playlist. engine.py picks
         # the errors up: nothing else would mention them.
@@ -663,8 +674,8 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 1
 
-    output_dir = args.output_dir or _prompt(
-        "Save folder [press Enter for 'downloads']: ", "downloads"
+    output_dir = resolve_folder(
+        args.output_dir or _prompt("Save folder [press Enter for 'downloads']: ", "downloads")
     )
 
     # Not at the top of the file: engine imports the options from here.

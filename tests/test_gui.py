@@ -1,11 +1,16 @@
 """Tests for gui.py — URL safety, history persistence, helpers."""
 
+import csv
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+from urllib.request import Request
 
 import pytest
 
@@ -169,6 +174,93 @@ class TestHistoryCsvRows:
     def test_missing_status_defaults_to_success(self) -> None:
         rows = history_csv_rows([{"time": "T", "title": "V", "path": "/d"}])
         assert rows[1][3] == "success"
+
+    @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r"])
+    def test_a_title_cannot_be_a_formula(self, start: str) -> None:
+        title = f"{start}HYPERLINK(1)"
+        rows = history_csv_rows([{"time": "T", "title": title, "path": "/d"}])
+        assert rows[1] == ["T", f"'{title}", "/d", "success"]
+
+    def test_excel_can_tell_that_it_is_utf_8(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "history.csv"
+        title = "\u0645\u0631\u062d\u0628\u0627, \u4f60\u597d"
+        gui.write_history_csv(str(path), [{"time": "T", "title": title, "path": "/d"}])
+        assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            assert list(csv.reader(f))[1] == ["T", title, "/d", "success"]
+
+
+class TestThumbnails:
+    """What a video names as its thumbnail comes from outside."""
+
+    @pytest.fixture
+    def server(self) -> Iterator[str]:
+        """Serves "picture", and sends "/to/<path>" on to "/<path>"."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/to/"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.removeprefix("/to"))
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"picture")
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+            threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+            yield f"http://127.0.0.1:{httpd.server_port}"
+            httpd.shutdown()
+
+    @pytest.fixture(autouse=True)
+    def _private(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        # The real rule refuses this machine altogether.
+        monkeypatch.setattr(gui, "_is_safe_url", lambda url: "private" not in url)
+
+    def test_a_redirect_is_followed(self, server: str) -> None:
+        assert gui._fetch_thumbnail(f"{server}/to/public") == b"picture"
+
+    def test_but_not_to_an_address_that_is_refused(self, server: str) -> None:
+        assert gui._fetch_thumbnail(f"{server}/private") is None
+        assert gui._fetch_thumbnail(f"{server}/to/private") is None
+        assert gui._fetch_thumbnail(f"{server}/to/to/private") is None
+
+    def test_the_real_rule_is_the_one_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.undo()
+        assert gui._fetch_thumbnail("http://127.0.0.1/x") is None
+        redirects = gui._SafeRedirects()
+        request = Request("https://i.ytimg.com/x.jpg")
+        for url in ("http://192.168.1.1/x", "file:///etc/passwd", "http://localhost/x"):
+            assert redirects.redirect_request(request, None, 302, "", {}, url) is None
+
+
+class TestOpenPath:
+    @pytest.fixture
+    def app(self, monkeypatch: pytest.MonkeyPatch) -> gui.App:
+        app = gui.App.__new__(gui.App)
+        self.opened: list[str] = []
+        self.said: list[str] = []
+        app._set_status = lambda msg, _state="": self.said.append(msg)  # type: ignore[assignment, method-assign, misc]
+        monkeypatch.setattr(gui.sys, "platform", "win32")
+        monkeypatch.setattr(gui.os, "startfile", self.opened.append, raising=False)
+        return app
+
+    def test_it_cannot_be_taken_for_a_program(self, app: gui.App, tmp_path: pathlib.Path) -> None:
+        # Windows starts Videos.exe when asked to open "...\\Videos".
+        (tmp_path / "Videos").mkdir()
+        (tmp_path / "Videos.exe").touch()
+        app._open_path(str(tmp_path / "Videos"))
+        assert self.opened == [str(tmp_path / "Videos") + os.sep]
+
+    def test_a_folder_that_is_gone(self, app: gui.App, tmp_path: pathlib.Path) -> None:
+        app._open_path(str(tmp_path / "Videos"))
+        assert self.opened == []
+        assert "Videos" in self.said[0]
 
 
 class TestHistoryLines:

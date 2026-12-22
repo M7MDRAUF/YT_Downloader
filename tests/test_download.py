@@ -5,6 +5,7 @@
 # _default_remote_components) to lock in behaviour.
 
 import io
+import os
 import threading
 from typing import Any
 
@@ -327,6 +328,37 @@ class TestWhatIsChosen:
         }
         for formats in only.values():
             assert self._choose(formats, format_preset=preset)[0]
+
+
+class TestResolveFolder:
+    @pytest.fixture(autouse=True)
+    def _home(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, os.path.join("c:", "me"))
+        monkeypatch.setenv("YT_TEST_FOLDER", "films")
+
+    @pytest.mark.parametrize(
+        ("typed", "folder"),
+        [
+            ("~", os.path.join("c:", "me")),
+            (" ~/videos ", os.path.join("c:", "me") + "/videos"),
+            ("$YT_TEST_FOLDER/new", "films/new"),
+            ('"d:/my films"', "d:/my films"),  # "Copy as path"
+            ("d:/50% off", "d:/50% off"),
+            ("%NO_SUCH_VARIABLE%/x", "%NO_SUCH_VARIABLE%/x"),
+            ("", ""),
+        ],
+    )
+    def test_what_is_typed(self, typed: str, folder: str) -> None:
+        assert download.resolve_folder(typed) == folder
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows writes variables like this")
+    def test_a_windows_variable(self) -> None:
+        assert download.resolve_folder("%YT_TEST_FOLDER%\\new") == "films\\new"
+
+    def test_the_command_expands_it_too(self, fake_engine: "FakeEngine") -> None:
+        download.main(["https://youtu.be/abc", "-o", "$YT_TEST_FOLDER"])
+        assert fake_engine.options.output_dir == "films"
 
 
 class TestBuildYdlOpts:

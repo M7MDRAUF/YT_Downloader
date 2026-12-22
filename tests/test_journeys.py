@@ -683,6 +683,23 @@ class TestSignIn:
         assert run_cli([video.url, "--use-cookies"], out).ok
 
 
+class TestSaveFolder:
+    def test_a_variable_in_it_is_expanded(
+        self, tube: Tube, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("YT_TEST_FOLDER", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        typed = pathlib.Path("$YT_TEST_FOLDER", "videos")
+        with open_window(tube.video("Intro", progressive("first")).url, typed) as window:
+            run = window.download()
+            assert run.ok, run.text
+            assert run.history[0]["path"] == str(tmp_path / "videos")
+            assert [path.name for path in tmp_path.iterdir()] == ["videos"]
+            # And that is what the button opens, whatever is typed meanwhile.
+            window.set_folder(tmp_path / "elsewhere")
+            assert window.folder_opened() == str(tmp_path / "videos")
+
+
 class TestUrlBox:
     def test_what_is_typed_during_a_download_stays(self, tube: Tube, out: pathlib.Path) -> None:
         first = tube.video("One", progressive("first"))

@@ -165,6 +165,7 @@ class _HeadlessApp(gui.App):
         self._cancel_event = threading.Event()
         self._history = []
         self._last_title = ""
+        self._saved_in = ""
         self._thumb_photo = None
         self._queue_total = 0
         self._retry = []
@@ -247,6 +248,13 @@ class Window:
     def download(self, **moments: Any) -> GuiRun:
         """Press Download and wait until it is done. See ``run_gui``."""
         return self._press(self._app._start_download, **moments)
+
+    def folder_opened(self) -> str:
+        """Press "Open Folder"."""
+        with mock.patch.object(self._app, "_open_path") as opened:
+            self._app._open_folder()
+        folder: str = opened.call_args.args[0]
+        return folder
 
     def settings(self) -> dict[str, Any]:
         """What the next start of the app would find."""

@@ -241,6 +241,17 @@ class TestItNeverRaises:
         assert statuses(report) == [SAVED]
         assert len(files(target)) == 1
 
+    @pytest.mark.parametrize("name", ["50% off", "100%", "%(title)s", "%TEMP%", "~"])
+    def test_the_name_of_the_folder_is_taken_literally(
+        self, tube: Tube, tmp_path: pathlib.Path, name: str
+    ) -> None:
+        # yt-dlp reads it as a part of its template for the file name.
+        target = tmp_path / name
+        report = fetch(tube.video("Intro", progressive("first")).url, target)
+        assert statuses(report) == [SAVED], report.items[0].reason
+        assert pathlib.Path(report.items[0].path).parent == target
+        assert len(files(target)) == 1
+
     def test_options_yt_dlp_refuses(
         self, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -29,9 +29,9 @@ from dataclasses import dataclass, replace
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from config import DATA_DIR, atomic_write_json, load_config, save_config
+from config import DATA_DIR, DEFAULT_FOLDER, atomic_write_json, load_config, save_config
 from download import (
     FORMAT_LABELS,
     SIGN_IN_OPTION,
@@ -43,6 +43,7 @@ from download import (
     is_playlist_url,
     is_valid_url,
     read_sign_in,
+    resolve_folder,
 )
 from engine import (
     DownloadOptions,
@@ -142,6 +143,9 @@ _KEY_BY_LABEL: dict[str, str] = {label: key for key, label in FORMAT_LABELS.item
 
 _MAX_THUMB_BYTES = 5 * 1024 * 1024  # 5 MB safety limit for thumbnail downloads
 _THUMB_TIMEOUT = 5  # seconds; short so Cancel is not blocked for long
+# What YouTube sends. Pillow can read some forty more kinds of file, and each of
+# them is code for the sender of a "thumbnail" to try.
+_THUMB_FORMATS = ("JPEG", "PNG", "WEBP")
 
 _UNSAFE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})  # noqa: S104 — blocklist, not a binding
 
@@ -165,6 +169,34 @@ def _is_safe_url(url: str) -> bool:
         return True
     except Exception:
         return False
+
+
+class _SafeRedirects(HTTPRedirectHandler):
+    """Holds the address a server sends us on to against the same rule."""
+
+    def redirect_request(
+        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Request | None:
+        if not _is_safe_url(newurl):
+            return None  # which ends in an HTTPError
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_thumbnail(url: str) -> bytes | None:
+    """The picture at *url*; None if it must not or cannot be fetched.
+
+    Guarded by _is_safe_url() so a hostile thumbnail URL cannot be used to
+    reach localhost or private ranges, and capped at _MAX_THUMB_BYTES.
+    """
+    if not _is_safe_url(url):
+        return None
+    try:
+        request = Request(url, headers={"User-Agent": "Mozilla/5.0"})  # noqa: S310
+        with build_opener(_SafeRedirects).open(request, timeout=_THUMB_TIMEOUT) as response:
+            data: bytes = response.read(_MAX_THUMB_BYTES)
+        return data
+    except Exception:  # thumbnails are decorative: fail soft
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -207,19 +239,31 @@ def save_history(history: list[dict[str, str]]) -> bool:
 _HISTORY_CSV_HEADER = ["time", "title", "path", "status"]
 
 
+def _csv_cell(text: str) -> str:
+    """*text* as text: a spreadsheet runs a cell that begins like a formula, and
+    whoever uploads a video chooses its title."""
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
 def history_csv_rows(history: list[dict[str, str]]) -> list[list[str]]:
     """Return *history* as CSV rows, header first."""
     rows = [list(_HISTORY_CSV_HEADER)]
     for item in history:
-        rows.append(
-            [
-                item.get("time", ""),
-                item.get("title", ""),
-                item.get("path", ""),
-                item.get("status", "success"),
-            ]
+        cells = (
+            item.get("time", ""),
+            item.get("title", ""),
+            item.get("path", ""),
+            item.get("status", "success"),
         )
+        rows.append([_csv_cell(cell) for cell in cells])
     return rows
+
+
+def write_history_csv(path: str, history: list[dict[str, str]]) -> None:
+    # With a byte order mark: without one Excel takes the file for the
+    # system's old encoding, and Arabic titles turn into garbage.
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        csv.writer(f).writerows(history_csv_rows(history))
 
 
 # Failed videos of one playlist that get a line of their own in the history,
@@ -409,6 +453,7 @@ class App(tk.Tk):
         self._cancel_event = threading.Event()
         self._history: list[dict[str, str]] = load_history()
         self._last_title: str = ""
+        self._saved_in: str = ""  # the folder of the last run
         self._thumb_photo: Any = None  # prevent GC of PhotoImage
 
         self._queue_total: int = 0
@@ -551,9 +596,7 @@ class App(tk.Tk):
         dir_row = tk.Frame(card2, bg=BG_CARD)
         dir_row.pack(fill="x", padx=14, pady=(0, 12))
 
-        self.dir_var = tk.StringVar(
-            value=os.path.join(os.path.expanduser("~"), "Downloads", "YouTube")
-        )
+        self.dir_var = tk.StringVar(value=DEFAULT_FOLDER)
         tk.Entry(
             dir_row,
             textvariable=self.dir_var,
@@ -1041,18 +1084,24 @@ class App(tk.Tk):
             pass
 
     def _browse_folder(self) -> None:
-        folder = filedialog.askdirectory(initialdir=self.dir_var.get())
+        folder = filedialog.askdirectory(initialdir=resolve_folder(self.dir_var.get()))
         if folder:
             self.dir_var.set(folder)
 
     def _open_folder(self) -> None:
-        folder = self.dir_var.get().strip()
-        self._open_path(folder)
+        # Not what the box says now: that may have been changed since.
+        self._open_path(self._saved_in)
 
     def _open_path(self, folder: str) -> None:
         """Open a folder in the system file manager, with error handling."""
-        if not folder or not os.path.isdir(folder):
+        if not folder:
             return
+        if not os.path.isdir(folder):
+            self._set_status(f"This folder is not there any more: {folder}", "error")
+            return
+        # The separator at the end: without it, Windows runs "Videos.exe" when
+        # there is one beside the folder "Videos".
+        folder = os.path.join(folder, "")
         try:
             if sys.platform == "win32":
                 os.startfile(folder)  # noqa: S606
@@ -1117,8 +1166,7 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerows(history_csv_rows(self._history))
+            write_history_csv(path, self._history)
         except OSError as exc:
             # Without this the traceback escapes the Tk callback and is
             # invisible under pythonw, where there is no stderr at all.
@@ -1130,26 +1178,16 @@ class App(tk.Tk):
     # Thumbnail
     # ------------------------------------------------------------------
     def _maybe_show_thumbnail(self, thumb_url: str, title: str) -> None:
-        """Fetch and show the video thumbnail; a failure here is never fatal.
-
-        Guarded by _is_safe_url() so a hostile thumbnail URL cannot be used to
-        reach localhost or private ranges, and capped at _MAX_THUMB_BYTES.
-        """
-        if not (thumb_url and _ensure_pil() and _is_safe_url(thumb_url)):
-            return
-        try:
-            req = Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})  # noqa: S310
-            with urlopen(req, timeout=_THUMB_TIMEOUT) as resp:  # noqa: S310
-                thumb_data = resp.read(_MAX_THUMB_BYTES)
-        except Exception:  # thumbnails are decorative — fail soft
-            return
-        self._safe_after(0, self._display_thumbnail, thumb_data, title)
+        """Fetch and show the video thumbnail; a failure here is never fatal."""
+        data = _fetch_thumbnail(thumb_url) if _ensure_pil() else None
+        if data:
+            self._safe_after(0, self._display_thumbnail, data, title)
 
     def _display_thumbnail(self, data: bytes, title: str) -> None:
         if not _ensure_pil():
             return
         try:
-            img = _Image.open(io.BytesIO(data))
+            img = _Image.open(io.BytesIO(data), formats=_THUMB_FORMATS)
             w, h = img.size
             if w > 200:
                 ratio = 200 / w
@@ -1306,9 +1344,9 @@ class App(tk.Tk):
         self._save_current_config()
 
         # Read tkinter variables on the main thread (thread-safe)
+        self._saved_in = resolve_folder(self.dir_var.get().strip() or DEFAULT_FOLDER)
         options = DownloadOptions(
-            self.dir_var.get().strip()
-            or os.path.join(os.path.expanduser("~"), "Downloads", "YouTube"),
+            self._saved_in,
             format_preset=_KEY_BY_LABEL.get(self.format_var.get(), "best"),
             subtitles=self.sub_var.get(),
             sponsorblock=self.sponsor_var.get(),
