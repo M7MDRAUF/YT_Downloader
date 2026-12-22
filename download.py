@@ -25,8 +25,7 @@ from yt_dlp.cookies import YoutubeDLCookieJar
 # Constants — single source of truth for ydl options
 # ---------------------------------------------------------------------------
 
-# Firefox first: on Windows, Chrome and the browsers made from it encrypt their
-# cookies in a way that no other program can undo.
+# Firefox first: on Windows it is the only one that can be read (see _USABLE).
 _BROWSERS: tuple[str, ...] = (
     "firefox",
     "chrome",
@@ -41,7 +40,8 @@ _YT_URL_RE = re.compile(
     r"^https?://"
     r"("
     r"(www\.|m\.|music\.)?youtube\.com/"
-    r"(watch\?|shorts/|embed/|live/|playlist\?|clip/|v/|@[\w.-]+|channel/|c/|user/)"
+    # A handle can be in any script, and then arrives as %D9%82... from a browser.
+    r"(watch\?|shorts/|embed/|live/|playlist\?|clip/|v/|@[^/?#\s]+|channel/|c/|user/)"
     r"|youtu\.be/"
     r")",
 )
@@ -188,9 +188,16 @@ def is_mix_url(url: str) -> bool:
 # What the option is called, in the window and on the command line.
 SIGN_IN_OPTION = "Use my browser's YouTube sign-in"
 
+# On Windows, Chrome and the browsers made from it lock their cookies in a way
+# that no other program can undo, so there only Firefox is of any use.
+_USABLE = "Firefox" if sys.platform == "win32" else "your browser"
+# Close it, because a running Firefox keeps the newest cookies in a file beside
+# the one that yt-dlp reads.
+HOW_TO_SIGN_IN = f"sign in to YouTube in {_USABLE}, close {_USABLE}"
+
 _NO_SIGN_IN = (
-    "No browser on this computer gave a YouTube sign-in, so the download went on without one. "
-    "Sign in to YouTube in Firefox, then retry."
+    "No YouTube sign-in was found in your browsers, so this went on without one. If you need "
+    "it, sign in to YouTube in Firefox, close Firefox, then retry."
 )
 _NO_RUNTIME = f"Downloads with a sign-in need Deno, which is missing. {_GET_DENO}"
 
@@ -199,23 +206,38 @@ class SignIn(NamedTuple):
     """The YouTube sign-in of a browser, for one batch of downloads."""
 
     cookies: YoutubeDLCookieJar | None
-    warning: str = ""  # for the user, when it will not work
+    browser: str = ""  # which one it is from
+
+    def notice(self, refused: bool) -> str:
+        """What the user has to know about it, if anything. *refused*: YouTube
+        asked for a sign-in in spite of it."""
+        if self.cookies is None:
+            return _NO_SIGN_IN
+        if refused:
+            return (
+                f"YouTube did not accept the sign-in from {self.browser}. Check there that you "
+                f"are signed in and that the video plays, close {self.browser}, then retry."
+            )
+        # With an account, yt-dlp asks YouTube only for formats whose addresses
+        # take JavaScript to work out.
+        return "" if _find_deno() else _NO_RUNTIME
 
 
-def read_sign_in() -> SignIn:
+def read_sign_in(cancel: threading.Event | None = None) -> SignIn:
     """Read the sign-in of the first browser that is signed in to YouTube.
 
     Never raises: without a sign-in most videos can still be downloaded. It
     can take seconds, so call it once per batch and not from the main thread.
-    Nothing is kept for the next batch, by which time the user may have signed
-    in, or out.
+    *cancel* ends it after the browser it is at. Nothing is kept for the next
+    batch, by which time the user may have signed in, or out.
     """
-    cookies = next(filter(None, map(_youtube_cookies, _BROWSERS)), None)
-    if cookies is None:
-        return SignIn(None, _NO_SIGN_IN)
-    # With an account, yt-dlp asks YouTube only for formats whose addresses
-    # take JavaScript to work out.
-    return SignIn(cookies, "" if _find_deno() else _NO_RUNTIME)
+    for browser in _BROWSERS:
+        if cancel is not None and cancel.is_set():
+            break
+        cookies = _youtube_cookies(browser)
+        if cookies is not None:
+            return SignIn(cookies, browser.capitalize())
+    return SignIn(None)
 
 
 def _youtube_cookies(browser: str) -> YoutubeDLCookieJar | None:
@@ -282,6 +304,9 @@ def _format_sort(format_preset: str, prefer_direct: bool) -> list[str]:
     return [
         f"res:{limit}" if limit else "res",
         "fps",
+        # Who asks for an MP4 has a player that wants one, and old ones cannot
+        # show AV1. yt-dlp then takes H.264 first, and the others after it.
+        *(["vcodec:h264"] if format_preset == "mp4" else []),
         "+hasaud",  # sound that comes with the picture is of lower quality
         "lang",  # the original before a dubbed one, and before any codec
         *(["proto"] if prefer_direct else []),

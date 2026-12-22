@@ -26,8 +26,8 @@ from theme import (
     BG,
     BG_INPUT,
     BORDER,
+    FONT_HEADING,
     FONT_SMALL,
-    FONT_SUB,
     TXT_MUTED,
     TXT_PRIMARY,
     apply_icon,
@@ -241,7 +241,7 @@ class UpdateSplash:
             text=title,
             bg=BG,
             fg=TXT_PRIMARY,
-            font=(FONT_SUB[0], 14, "bold"),
+            font=FONT_HEADING,
         ).pack(anchor="w")
 
         self.status_var = tk.StringVar(value=message)

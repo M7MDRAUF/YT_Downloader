@@ -1,12 +1,15 @@
 """The main window, built for real, and the launcher handing over to it."""
 
+import ctypes
 import io
 import pathlib
 import sys
 import threading
 import time
 import tkinter as tk
+import types
 from collections.abc import Callable, Iterator
+from typing import Any, ClassVar
 
 import pytest
 
@@ -15,7 +18,7 @@ import download
 import gui
 import launcher
 import updater
-from engine import ItemResult, ItemStatus, UrlReport
+from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport
 from gui_tests.helpers import cut_off, find_widget
 from tests.helpers import SIGNED_IN, FakeBrowsers
 from tests.media import AGE_CHECK, hls, local_tube, progressive
@@ -183,7 +186,9 @@ class TestVersions:
 class TestEveryButtonCanBeSeen:
     """At the smallest size the window can have, whatever it is showing."""
 
-    REASON = "YouTube wants you to sign in for this video. " * 5  # as long as they get
+    REASON = ("YouTube wants you to sign in for this video. " * 7)[:300]  # the longest
+    NOTICE = "No YouTube sign-in was found in your browsers. " * 3
+    WARNINGS = ("There are no Arabic subtitles", "The sponsor segments are there " * 5, "More")
 
     @pytest.fixture(params=[1.0, 1.5, 2.0], ids="scale-{}".format)
     def app(
@@ -224,14 +229,20 @@ class TestEveryButtonCanBeSeen:
         app._on_finished(
             [gui._Job(url, False, url) for url in (FIRST, SECOND)],
             [
-                UrlReport(FIRST, "One", (ItemResult(ItemStatus.SAVED, "One", FIRST),)),
+                UrlReport(
+                    FIRST,
+                    "One",
+                    (ItemResult(ItemStatus.SAVED, "One", FIRST, warnings=self.WARNINGS),),
+                ),
                 UrlReport(
                     SECOND,
                     "Two",
                     (ItemResult(ItemStatus.FAILED, "Two", SECOND, reason=self.REASON),),
+                    notice=self.NOTICE,
                 ),
             ],
         )
+        assert app.status_var.get().startswith("Saved 1 \u00b7 failed 1\nYouTube wants")
         assert app.retry_btn.winfo_manager() == app.copy_title_btn.winfo_manager() == "pack"
         assert cut_off(app) == []
 
@@ -241,7 +252,13 @@ class TestEveryButtonCanBeSeen:
     @pytest.mark.skipif(sys.platform != "win32", reason="measured with the fonts of Windows")
     @pytest.mark.parametrize(
         ("width", "height", "app"),
-        [(1366, 768, 1.0), (1920, 1080, 1.5), (2560, 1440, 2.0)],
+        [
+            (1366, 768, 1.0),
+            (1366, 768, 1.25),
+            (1920, 1080, 1.5),
+            (1920, 1080, 1.75),
+            (2560, 1440, 2.0),
+        ],
         indirect=["app"],
     )
     def test_on_a_laptop(
@@ -249,6 +266,7 @@ class TestEveryButtonCanBeSeen:
         app: gui.App,
         make_app: Callable[[UpdateResult | None], gui.App],
         monkeypatch: pytest.MonkeyPatch,
+        request: pytest.FixtureRequest,
         width: int,
         height: int,
     ) -> None:
@@ -256,9 +274,12 @@ class TestEveryButtonCanBeSeen:
         monkeypatch.setattr(gui.App, "winfo_screenwidth", lambda _self: width)
         monkeypatch.setattr(gui.App, "winfo_screenheight", lambda _self: height)
         small = make_app(None)
+        # The taskbar is 48 high at 100%, the title bar 31.
+        room = height - round(79 * request.node.callspec.params["app"])
         assert small.winfo_y() >= 0
-        assert small.winfo_height() <= height * 9 // 10
-        assert small.minsize()[1] <= height * 9 // 10
+        assert small.winfo_y() + small.winfo_height() <= room
+        assert small.minsize()[1] <= room
+        assert small.minsize()[0] <= width
         self._go_through_a_download(self._smallest(small))
 
     def test_control_a_smaller_window_would_hide_some(self, app: gui.App) -> None:
@@ -430,6 +451,146 @@ class TestKeyboard:
         press(app, "<Return>")
         assert opened == ["C:/new", "C:/old"]
         assert self.started == []
+
+
+def _record_edits(widget: tk.Misc) -> list[str]:
+    """What happens in *widget* from here on, instead of it happening: the
+    clipboard is the user's."""
+    done: list[str] = []
+    for name in ("SelectAll", "Copy", "Paste", "Cut", "Redo", "Undo"):
+
+        def record(_event: object, name: str = name) -> str:
+            done.append(name)
+            return "break"
+
+        widget.bind(f"<<{name}>>", record)
+    return done
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="key numbers are those of Windows")
+class TestShortcutsOnAnyKeyboard:
+    KEYS = (("A", "SelectAll"), ("C", "Copy"), ("V", "Paste"), ("X", "Cut"), ("Y", "Redo"))
+    CTRL, SHIFT, ALT = 0x4, 0x1, 0x20000
+
+    @staticmethod
+    def _fields(app: gui.App) -> list[tk.Misc]:
+        (folder,) = (
+            field
+            for card in app.winfo_children()
+            for frame in card.winfo_children()
+            for content in frame.winfo_children()
+            for field in content.winfo_children()
+            if type(field) is tk.Entry
+        )
+        return [app.url_text, folder]
+
+    @staticmethod
+    def _press(widget: tk.Misc, letter: str, state: int, keysym: str = "Arabic_ra") -> None:
+        """As Tk reports the key when the Arabic layout is on: "??" in Tk 8.6."""
+        event = types.SimpleNamespace(
+            widget=widget, keycode=ord(letter), keysym=keysym, state=state, char="\x16"
+        )
+        gui.edit_by_key_number(event)
+
+    def test_the_key_counts_and_not_the_letter(self, app: gui.App) -> None:
+        for field in self._fields(app):
+            done = _record_edits(field)
+            for letter, name in (*self.KEYS, ("Z", "Undo")):
+                self._press(field, letter, self.CTRL, keysym="??")
+                assert done.pop() == name
+                assert done == []
+
+    def test_altgr_writes_and_shift_does_nothing_new(self, app: gui.App) -> None:
+        done = _record_edits(app.url_text)
+        for more in (self.ALT, self.SHIFT):
+            self._press(app.url_text, "V", self.CTRL | more)
+        self._press(app.url_text, "B", self.CTRL)
+        assert done == []
+
+    def test_it_is_asked_only_when_tk_finds_nothing_for_the_letter(self, app: gui.App) -> None:
+        for field in self._fields(app):
+            bound = app.bind_class(field.winfo_class(), "<Control-Key>")
+            assert "edit_by_key_number" in str(bound)
+
+    def test_a_real_key_does_it_exactly_once(self, app: gui.App) -> None:
+        # Whatever layout this computer uses. Posted to this window alone; the
+        # state of Ctrl is that of this thread.
+        user32: Any = ctypes.WinDLL("user32")
+        user32.PostMessageW.argtypes = [
+            *(ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+        ]
+        ctrl_down = (ctypes.c_ubyte * 256)()
+        ctrl_down[0x11] = ctrl_down[0xA2] = 0x80
+        for field in self._fields(app):
+            field.focus_force()
+            app.update()
+            done = _record_edits(field)
+            for letter, name in self.KEYS:
+                scan = user32.MapVirtualKeyW(ord(letter), 0) << 16
+                user32.SetKeyboardState(ctrl_down)
+                try:
+                    user32.PostMessageW(field.winfo_id(), 0x100, ord(letter), 1 | scan)
+                    app.update()
+                finally:
+                    user32.SetKeyboardState((ctypes.c_ubyte * 256)())
+                user32.PostMessageW(field.winfo_id(), 0x101, ord(letter), 1 | scan | 3 << 30)
+                app.update()
+                assert done == [name]
+                done.clear()
+
+
+class TestOneThingAtATime:
+    OPTIONS = DownloadOptions("videos")
+    REPORTS: ClassVar = [
+        UrlReport(
+            FIRST,
+            "One",
+            (ItemResult(ItemStatus.FAILED, "One", FIRST, reason="Sign in", wants_sign_in=True),),
+        )
+    ]
+
+    def test_no_question_opens_over_another(
+        self, app: gui.App, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[str] = []
+        open_now: list[str] = []
+
+        def askyesno(title: str, _text: str) -> bool:
+            assert open_now == [], f"{title!r} opened over {open_now[0]!r}"
+            open_now.append(title)
+            asked.append(title)
+            if len(asked) == 1:
+                # The download ends while the user looks at the first question.
+                app.after(0, app._offer_sign_in, self.OPTIONS, self.REPORTS)
+                app.after(500, app.quit)
+                app.mainloop()
+            open_now.pop()
+            return False
+
+        monkeypatch.setattr(gui.messagebox, "askyesno", askyesno)
+        app._download_active = True
+        app._on_closing()
+        assert asked == ["Close While Downloading?"]
+        app.after(500, app.quit)
+        app.mainloop()
+        assert asked[1:] == ["Use Your YouTube Sign-in?"]  # then, and once
+        app._download_active = False
+
+
+class TestFocusAfterADownload:
+    @pytest.mark.parametrize("where", ["folder", "history", "button"])
+    def test_it_is_not_taken_from_where_the_user_is(self, app: gui.App, where: str) -> None:
+        widget: tk.Misc = {
+            "folder": TestShortcutsOnAnyKeyboard._fields(app)[1],
+            "history": app.hist_list,
+            "button": app.btn,
+        }[where]
+        widget.focus_set()
+        app.update()
+        report = UrlReport(FIRST, "One", (ItemResult(ItemStatus.SAVED, "One", FIRST),))
+        app._on_finished([gui._Job(FIRST, False, FIRST)], [report])
+        app.update()
+        assert app.focus_lastfor() is (app.url_text if where == "button" else widget)
 
 
 class TestPasting:

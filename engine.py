@@ -39,6 +39,7 @@ from yt_dlp.utils import (
 )
 
 from download import (
+    HOW_TO_SIGN_IN,
     MIX_LIMIT,
     SIGN_IN_OPTION,
     SUBTITLE_LANGUAGES,
@@ -136,7 +137,7 @@ _LOGIN_ADVICE_RE = re.compile(r"\s*Use --(?:cookies|username)\b.*", re.DOTALL)
 _MEMBERS_RE = re.compile(
     r"private video|video is private|members[- ]only|channel's members", re.IGNORECASE
 )
-_TURN_ON = f'turn on "{SIGN_IN_OPTION}" (--use-cookies), then retry.'
+_TURN_ON = f'{HOW_TO_SIGN_IN}, turn on "{SIGN_IN_OPTION}" (--use-cookies), then retry.'
 
 
 # (hint, pattern) pairs checked in order; specific causes before the generic
@@ -170,10 +171,9 @@ def _wants_sign_in(msg: str) -> bool:
 
 def _hint(msg: str, use_cookies: bool) -> str | None:
     if _wants_sign_in(msg):
-        return "YouTube wants you to sign in for this video. " + (
-            "Check in your browser that you are signed in and that it plays there, then retry."
-            if use_cookies
-            else f"To do that, {_TURN_ON}"
+        # With the option on, SignIn.notice() says what to do.
+        return "YouTube wants you to sign in for this video." + (
+            "" if use_cookies else f" To do that, {_TURN_ON}"
         )
     if _MEMBERS_RE.search(msg) and not use_cookies:
         return (
@@ -688,11 +688,12 @@ def download_url(
     if not options.use_cookies:
         return _download(url, options, events, cancel, None)
     if sign_in is None:
-        sign_in = read_sign_in()
+        sign_in = read_sign_in(cancel)
     report = _download(url, options, events, cancel, sign_in.cookies)
-    if not sign_in.warning or report.cancelled:
+    if report.cancelled:
         return report
-    return replace(report, notice=f"{report.notice}\n{sign_in.warning}".strip())
+    notice = sign_in.notice(refused=any(item.wants_sign_in for item in report.items))
+    return replace(report, notice=f"{report.notice}\n{notice}".strip())
 
 
 def _download(

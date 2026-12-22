@@ -41,6 +41,8 @@ class TestIsValidUrl:
             "https://www.youtube.com/playlist?list=PLabc",
             "https://www.youtube.com/clip/abc123",
             "https://www.youtube.com/@channelname",
+            "https://www.youtube.com/@%D9%82%D9%86%D8%A7%D8%A9",
+            "https://www.youtube.com/@\u0642\u0646\u0627\u0629/videos",
             "https://www.youtube.com/channel/UCabc",
             "https://www.youtube.com/c/channelname",
             "https://www.youtube.com/user/username",
@@ -57,6 +59,8 @@ class TestIsValidUrl:
             "not a url",
             "ftp://youtube.com/watch?v=abc",
             "https://vimeo.com/12345",
+            "https://www.youtube.com/@",
+            "https://www.youtube.com/@/videos",
             "https://example.com",
             "javascript:alert(1)",
             "file:///etc/passwd",
@@ -77,6 +81,8 @@ class TestIsPlaylistUrl:
             "https://www.youtube.com/@handle",
             "https://www.youtube.com/@handle/",
             "https://www.youtube.com/@handle/shorts",
+            "https://www.youtube.com/@%D9%82%D9%86%D8%A7%D8%A9",
+            "https://www.youtube.com/@\u0642\u0646\u0627\u0629/videos",
             "https://www.youtube.com/@handle/videos?view=0",
             "https://www.youtube.com/channel/UCabc",
             "https://www.youtube.com/c/name/streams",
@@ -253,6 +259,15 @@ class TestWhatIsChosen:
         av1 = _picture("401", "av01.0.13M.08", "3840x2160")
         formats = [*_SOUNDS, *_UP_TO_1080, *_VP9_4K, av1]
         assert self._choose(formats, format_preset=preset) == ("401+140", "mp4")
+
+    def test_best_mp4_prefers_what_old_players_know(self) -> None:
+        # At the same resolution and frame rate, as they cannot show AV1.
+        av1 = _picture("399", "av01.0.09M.08", "1920x1080")
+        formats = [*_SOUNDS, *_UP_TO_1080, av1]
+        assert self._choose(formats, format_preset="mp4") == ("299+140", "mp4")
+        assert self._choose(formats, format_preset="best") == ("399+140", "mp4")  # control
+        slower = [{**fmt, "fps": 30} if fmt["vcodec"][:3] == "avc" else fmt for fmt in formats]
+        assert self._choose(slower, format_preset="mp4") == ("399+140", "mp4")
 
     @pytest.mark.parametrize(
         ("preset", "chosen"), [("1080p", "299+140"), ("720p", "298+140"), ("480p", "135+140")]
@@ -713,9 +728,9 @@ class TestReadSignIn:
             "youtube.com.evil.example LOGIN_INFO",
         )
         browsers.cookies = {"firefox": (*SIGNED_IN, *elsewhere, "www.youtube.com ST-1")}
-        cookies, warning = download.read_sign_in()
-        assert self._cookies(cookies) == [*SIGNED_IN, "www.youtube.com ST-1"]
-        assert warning == ""
+        found = download.read_sign_in()
+        assert self._cookies(found.cookies) == [*SIGNED_IN, "www.youtube.com ST-1"]
+        assert found.notice(refused=False) == ""
 
     def test_firefox_comes_first_and_the_rest_stay_closed(self, browsers: FakeBrowsers) -> None:
         browsers.cookies = {"chrome": SIGNED_IN, "firefox": SIGNED_IN}
@@ -740,17 +755,21 @@ class TestReadSignIn:
         self, browsers: FakeBrowsers, firefox: Any
     ) -> None:
         browsers.cookies = {"firefox": firefox, "edge": SIGNED_IN}
-        cookies, warning = download.read_sign_in()
-        assert self._cookies(cookies) == list(SIGNED_IN)
-        assert warning == ""
+        found = download.read_sign_in()
+        assert self._cookies(found.cookies) == list(SIGNED_IN)
+        assert found.browser == "Edge"
         assert browsers.opened == ["firefox", "chrome", "edge"]
 
     def test_without_any_there_is_a_warning(
         self, browsers: FakeBrowsers, capfd: pytest.CaptureFixture[str]
     ) -> None:
-        cookies, warning = download.read_sign_in()
-        assert cookies is None
-        assert "Firefox" in warning
+        found = download.read_sign_in()
+        assert found.cookies is None
+        assert found.browser == ""
+        for refused in (False, True):
+            notice = found.notice(refused)
+            assert "sign in to YouTube in Firefox, close Firefox, then retry" in notice
+            assert "Check" not in notice
         assert browsers.opened == list(download._BROWSERS)
         assert capfd.readouterr() == ("", "")
 
@@ -766,9 +785,22 @@ class TestReadSignIn:
     ) -> None:
         monkeypatch.setattr(download, "_find_deno", lambda: None)
         browsers.cookies = {"firefox": SIGNED_IN}
-        cookies, warning = download.read_sign_in()
-        assert cookies is not None
-        assert "Deno" in warning
+        found = download.read_sign_in()
+        assert found.cookies is not None
+        assert "Deno" in found.notice(refused=False)
+
+    def test_one_that_youtube_does_not_accept_is_named(self, browsers: FakeBrowsers) -> None:
+        browsers.cookies = {"brave": SIGNED_IN}
+        notice = download.read_sign_in().notice(refused=True)
+        assert "the sign-in from Brave" in notice
+        assert "close Brave" in notice
+
+    def test_a_cancel_ends_the_search(self, browsers: FakeBrowsers) -> None:
+        cancel = threading.Event()
+        browsers.on_open = lambda name: cancel.set() if name == "chrome" else None
+        browsers.cookies = {"edge": SIGNED_IN}
+        assert download.read_sign_in(cancel).cookies is None
+        assert browsers.opened == ["firefox", "chrome"]
 
     def test_yt_dlp_itself_is_quiet_about_a_missing_browser(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capfd: pytest.CaptureFixture[str]

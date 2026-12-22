@@ -173,6 +173,7 @@ class _HeadlessApp(gui.App):
         self._closing = False
         self._px = round
         self._pad = 20
+        self._close_question_open = False
         self._progress_determinate = False
         self._close_retries = 0
         self._child_procs = set()
@@ -216,6 +217,15 @@ class _HeadlessApp(gui.App):
         func(*args)
         return ""
 
+    def focus_lastfor(self) -> None:
+        return None
+
+    def winfo_viewable(self) -> bool:  # type: ignore[override]
+        return False
+
+    def winfo_width(self) -> int:
+        return 800
+
     def _set_status(self, msg: str, state: str = "idle") -> None:
         super()._set_status(msg, state)
         self.said.append((msg, state))
@@ -252,6 +262,13 @@ class Window:
     def download(self, **moments: Any) -> GuiRun:
         """Press Download and wait until it is done. See ``run_gui``."""
         return self._press(self._app._start_download, **moments)
+
+    def refused_by_download(self) -> list[str]:
+        """Press Download, which must complain. What it names, one by one."""
+        with mock.patch.object(gui.messagebox, "showwarning") as warned:
+            self._app._start_download()
+        text: str = warned.call_args.args[1]
+        return text.splitlines()[1:]
 
     def folder_opened(self) -> str:
         """Press "Open Folder"."""

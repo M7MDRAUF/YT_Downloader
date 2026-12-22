@@ -62,9 +62,11 @@ class FakeBrowsers:
     def __init__(self, **cookies: Sequence[str] | Exception) -> None:
         self.cookies = cookies
         self.opened: list[str] = []
+        self.on_open: Callable[[str], object] = lambda _browser: None
 
     def __call__(self, browser: str, *_args: Any) -> yt_dlp.cookies.YoutubeDLCookieJar:
         self.opened.append(browser)
+        self.on_open(browser)
         held = self.cookies.get(browser, FileNotFoundError(f"could not find {browser} cookies"))
         if isinstance(held, Exception):
             raise held

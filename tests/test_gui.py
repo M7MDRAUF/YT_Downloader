@@ -301,6 +301,20 @@ class TestLinksInTheBox:
             (f"{A}, {B};", [A, B]),
             (f"{A}\n\n{B}\n{A}", [A, B]),
             (f"look: {A}", ["look:", A]),  # not dropped without a word
+            # As links arrive in a chat: in brackets, in a sentence, and between
+            # marks that nobody can see and that say which way to write.
+            (f"({A})", [A]),
+            (f"<{A}> [{B}].", [A, B]),
+            (f"\u00ab{A}\u00bb '{B}'", [A, B]),
+            (f"\u200f{A}\u200e", [A]),
+            (f"\u202b{A}\u202c\u2066{B}\u2069", [A, B]),
+            (f"{A}\u060c {B}\u061b", [A, B]),
+            (f"{A}\u060c\u0634\u0627\u0647\u062f", [A, "\u0634\u0627\u0647\u062f"]),
+            (
+                "https://www.youtube.com/watch?list=PLx\u060c",
+                ["https://www.youtube.com/watch?list=PLx"],
+            ),
+            ("( \u200f .", []),
             ("https://www.youtube.com/watch?v=x&list=PLx", None),
             ("", []),
             (" \n\n ", []),
@@ -317,6 +331,10 @@ class TestLinksInTheBox:
             (f"{A}{B}{C}", f"{A} {C}"),
             (f"{B}\n{B}", ""),
             (f"{B}x\n  my note", f"{B}x\n  my note"),
+            # The words around a link have no use without it.
+            (f"look: ({B})\n{A}", A),
+            (f"look: {B} and {A}", A),
+            (f"{B} https://vimeo.com/1", "https://vimeo.com/1"),
         ],
     )
     def test_taking_one_out(self, text: str, left: str) -> None:

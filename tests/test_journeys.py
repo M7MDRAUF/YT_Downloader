@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -588,6 +589,14 @@ class TestRetryFailed:
             assert len(window.retry().files) == 2
 
 
+# On Windows, Chrome and the browsers made from it let no other program read theirs.
+_WHERE_TO_SIGN_IN = (
+    "sign in to YouTube in Firefox, close Firefox"
+    if sys.platform == "win32"
+    else "sign in to YouTube in your browser, close your browser"
+)
+
+
 class TestSignIn:
     """Videos that YouTube shows only to someone it knows."""
 
@@ -609,6 +618,7 @@ class TestSignIn:
             assert run.ok, run.text
             assert len(run.questions) == 1
             assert "ban" in run.questions[0]
+            assert _WHERE_TO_SIGN_IN in run.questions[0]
             assert run.urls_left == []
             assert tube.names(run.files) == ["first", "second", "third"]
             # Only what had failed was tried again, with one look at the browser.
@@ -640,7 +650,46 @@ class TestSignIn:
         run = run_gui(adult.url, out, answer=True, use_cookies=True)
         assert run.questions == []
         assert run.state == "error"
-        assert "Firefox" in run.status
+        assert "No YouTube sign-in was found" in run.status
+        assert "sign in to YouTube in Firefox, close Firefox, then retry" in run.status
+        assert "Check" not in run.status  # there is nothing to check
+
+    def test_a_search_that_finds_nothing_is_not_repeated(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {}
+        videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(2)]
+        with open_window(videos[0].url, out, use_cookies=True) as window:
+            run = window.download()
+            assert run.ok, run.text
+            assert "is off again" in run.status
+            assert window.settings()["use_cookies"] is False
+            browsers.opened.clear()
+            window.type(videos[1].url)
+            assert window.download().ok
+            assert browsers.opened == []
+
+    def test_a_cancelled_search_leaves_the_option_on(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies, cancel = {}, Cancel()
+        browsers.on_open = lambda name: cancel() if name == "chrome" else None
+        video = tube.video("Intro", progressive("first"))
+        with open_window(video.url, out, use_cookies=True) as window:
+            run = window.download(cancel=cancel)
+            assert run.status == "Download cancelled."
+            assert browsers.opened == ["firefox", "chrome"]  # and no further
+            assert window.settings()["use_cookies"] is True
+        assert tube.requests == []
+
+    def test_a_sign_in_that_is_not_enough_is_named(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"edge": SIGNED_IN}
+        refused = tube.video("Intro", unavailable=AGE_CHECK)
+        run = get(refused.url, out, use_cookies=True)
+        assert not run.ok
+        assert "the sign-in from Edge" in run.text
 
     def test_nor_after_a_cancel(self, tube: Tube, out: pathlib.Path) -> None:
         adult = tube.video("One", progressive("first"), sign_in=AGE_CHECK)
@@ -671,6 +720,12 @@ class TestSignIn:
         run = get(tube.video("Intro", progressive("first")).url, out, use_cookies=True)
         assert run.ok, run.text
         assert "Firefox" in run.text
+
+    def test_the_hint_says_where_to_sign_in_first(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        run = get(tube.video("Intro", sign_in=AGE_CHECK).url, out)
+        assert f"{_WHERE_TO_SIGN_IN}, turn on" in run.text.replace("Sign in", "sign in")
 
     def test_the_command_names_its_option(
         self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
@@ -716,6 +771,40 @@ class TestUrlBox:
         run = run_gui([video.url for video in videos], out, cancel=cancel)
         assert run.urls_left == [videos[1].url, videos[2].url]
         assert not run.can_retry  # Download does the same
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\u0634\u0627\u0647\u062f {}",
+            "({})",
+            "\u200f{}",
+            "\u0634\u0627\u0647\u062f:\n{}\u060c",
+            "look: {}!",
+        ],
+    )
+    def test_words_around_a_link_do_not_matter(
+        self, tube: Tube, out: pathlib.Path, text: str
+    ) -> None:
+        video = tube.video("Intro", progressive("first"))
+        run = run_gui(text.format(video.url), out)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["first"]
+        assert video.url not in "\n".join(run.urls_left)
+
+    @pytest.mark.parametrize(
+        "other", ["https://vimeo.com/123", "www.example.com/x", "youtube.com/watch?v=x"]
+    )
+    def test_a_link_to_somewhere_else_is_named(
+        self, tube: Tube, out: pathlib.Path, other: str
+    ) -> None:
+        video = tube.video("Intro", progressive("first"))
+        with open_window([f"look {video.url}", other], out) as window:
+            assert window.refused_by_download() == [other]
+        assert tube.requests == []
+
+    def test_words_alone_are_named(self, tube: Tube, out: pathlib.Path) -> None:
+        with open_window("funny cats", out) as window:
+            assert window.refused_by_download() == ["funny", "cats"]
 
     def test_two_links_on_one_line(self, tube: Tube, out: pathlib.Path) -> None:
         videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(3)]

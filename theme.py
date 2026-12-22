@@ -40,6 +40,7 @@ def _ui_font() -> str:
 
 _FONT = _ui_font()
 FONT_TITLE = (_FONT, 20, "bold")
+FONT_HEADING = (_FONT, 14, "bold")  # the title where there is less room for one
 FONT_SUB = (_FONT, 11)
 FONT_LABEL = (_FONT, 11, "bold")
 FONT_INPUT = (_FONT, 12)

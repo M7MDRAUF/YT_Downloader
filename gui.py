@@ -35,6 +35,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from config import DATA_DIR, DEFAULT_FOLDER, atomic_write_json, load_config, save_config
 from download import (
     FORMAT_LABELS,
+    HOW_TO_SIGN_IN,
     SIGN_IN_OPTION,
     _make_stdout_lenient,
     classify_stream_type,
@@ -66,6 +67,7 @@ from theme import (
     BORDER,
     BORDER_FIELD,
     FONT_BTN,
+    FONT_HEADING,
     FONT_HIST,
     FONT_INPUT,
     FONT_LABEL,
@@ -296,27 +298,46 @@ def history_lines(report: UrlReport) -> list[tuple[str, str, str]]:
     return lines
 
 
-# Two links pasted one after the other often have nothing in between.
-_LINK_END_RE = re.compile(r"\s+|(?=https?://)")
+# Invisible characters that say which way to write. They come along when a link
+# is copied out of Arabic text, and an address never has any.
+_DIRECTION_MARKS = "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff"
+# What ends a link: spaces, the Arabic comma and semicolon, and the beginning of
+# the next one, as two that were pasted often have nothing in between.
+_LINK_END_RE = re.compile(rf"[\s\u060c\u061b{_DIRECTION_MARKS}]+|(?=https?://)")
+# And what a sentence puts around one.
+_AROUND_LINKS = ".,;!\u061f()[]<>\"'\u00ab\u00bb"
+_LINK_RE = re.compile(r"https?://|www\.|[\w-]+(\.[\w-]+)*\.[a-z]{2,}/", re.IGNORECASE)
 
 
 def split_links(text: str) -> list[str]:
-    """The links in *text*, or whatever else is written there, each one once."""
-    parts = (part.strip(",;") for part in _LINK_END_RE.split(text))
+    """The links in *text*, and whatever else is written there, each one once."""
+    parts = (part.strip(_AROUND_LINKS) for part in _LINK_END_RE.split(text))
     return list(dict.fromkeys(part for part in parts if part))
 
 
+def is_link(part: str) -> bool:
+    """Whether *part* leads anywhere, as opposed to being a word beside a link."""
+    return _LINK_RE.match(part) is not None
+
+
 def without_links(text: str, done: set[str]) -> str:
-    """*text* without the links in *done*. Lines that have none stay as they are."""
+    """*text* without the links in *done*, and without the words around them.
+    Lines that have none stay as they are."""
     lines = []
     for line in text.splitlines():
-        links = split_links(line)
-        left = [link for link in links if link not in done]
-        if len(left) == len(links):
+        parts = split_links(line)
+        if done.isdisjoint(parts):
             lines.append(line)
-        elif left:
+        elif left := [part for part in parts if is_link(part) and part not in done]:
             lines.append(" ".join(left))
     return "\n".join(lines).strip()
+
+
+_ONLY_FIREFOX = (
+    " Windows keeps the sign-in of Chrome and Edge from other apps."
+    if sys.platform == "win32"
+    else ""
+)
 
 
 @dataclass(frozen=True)
@@ -417,6 +438,32 @@ def _track_child_processes(
         subprocess.Popen.__init__ = original  # type: ignore[method-assign]
 
 
+# What the letters do together with Ctrl, by the number that Windows has for the
+# key: it is the same one whatever the keyboard writes with it.
+_EDIT_KEYS = {
+    ord("A"): "<<SelectAll>>",
+    ord("C"): "<<Copy>>",
+    ord("V"): "<<Paste>>",
+    ord("X"): "<<Cut>>",
+    ord("Y"): "<<Redo>>",
+    ord("Z"): "<<Undo>>",
+}
+_SHIFT, _ALT = 0x1, 0x20000  # in the state of a key event, on Windows
+
+
+def edit_by_key_number(event: Any) -> None:
+    """Ctrl+V and its like for keyboards that write no Latin letters.
+
+    Tk 8.6 (Python up to 3.13) looks for the letter V, and with the Arabic layout
+    that key writes another: neither copying nor pasting worked. This is bound to
+    <Control-Key>, which Tk only runs when it has found nothing for the letter
+    itself, so that nothing can happen twice. AltGr is Ctrl and Alt to Windows.
+    """
+    action = _EDIT_KEYS.get(event.keycode)
+    if action and not event.state & (_SHIFT | _ALT):
+        event.widget.event_generate(action)
+
+
 class _WindowEvents:
     """Passes on what a download reports to the window (engine.Events).
 
@@ -488,6 +535,7 @@ class App(tk.Tk):
         self._queue_total: int = 0
         self._retry: list[_Job] = []  # what "Retry failed" would run
         self._links_seen: set[str] = set()  # not to be pasted again by themselves
+        self._close_question_open = False
         self._closing = False
         self._progress_determinate: bool = False
         self._close_retries: int = 0
@@ -523,6 +571,9 @@ class App(tk.Tk):
         # A text field takes Tab for itself, and there was no way out of it.
         self.url_text.bind("<<NextWindow>>", self._focus_next)
         self.url_text.bind("<<PrevWindow>>", self._focus_previous)
+        if sys.platform == "win32":
+            for fields in ("Text", "Entry", "TEntry", "TCombobox"):
+                self.bind_class(fields, "<Control-Key>", edit_by_key_number)
         self.hist_list.bind("<FocusIn>", self._select_history_entry)
         self.hist_list.bind("<Double-1>", self._open_history_entry)
 
@@ -586,11 +637,11 @@ class App(tk.Tk):
     def _card(self) -> tk.Frame:
         """A bordered box as wide as the window, to put widgets in."""
         outer = tk.Frame(self, bg=BORDER, bd=0)
-        outer.pack(fill="x", padx=self._pad, pady=(self._px(8), 0))
+        outer.pack(fill="x", padx=self._pad, pady=(self._gap, 0))
         inner = tk.Frame(outer, bg=BG_CARD, bd=0)
         inner.pack(padx=1, pady=1, fill="both", expand=True)
         content = tk.Frame(inner, bg=BG_CARD)
-        content.pack(fill="both", expand=True, padx=self._px(14), pady=self._px(8))
+        content.pack(fill="both", expand=True, padx=self._px(14), pady=self._gap)
         return content
 
     def _field_look(self) -> dict[str, Any]:
@@ -637,9 +688,9 @@ class App(tk.Tk):
     def _checkbox(
         self, grid: tk.Frame, text: str, on: bool, command: Callable[[], None] | None = None
     ) -> tk.BooleanVar:
-        """Add an option to *grid*, which has two in a row."""
+        """Add an option to *grid*, row by row."""
         variable = tk.BooleanVar(value=on)
-        row, column = divmod(len(grid.winfo_children()), 2)
+        row, column = divmod(len(grid.winfo_children()), 3 if self._compact else 2)
         tk.Checkbutton(
             grid,
             text=text,
@@ -664,7 +715,11 @@ class App(tk.Tk):
     def _build_ui(self) -> None:
         """From top to bottom, and the most important first: when the window is
         too small, what is packed last has to do with the room that is left."""
+        # A laptop of 1366x768 at 125%, or of 1920x1080 at 175%, has no more than
+        # some 530 of the pixels that _px() counts. Wide enough it is.
+        self._compact = self.winfo_screenheight() < self._px(700)
         self._pad = self._px(20)
+        self._gap = self._px(4 if self._compact else 8)
         self._build_header()
         self._build_links()
         self._build_folder()
@@ -676,22 +731,24 @@ class App(tk.Tk):
 
     def _build_header(self) -> None:
         header = tk.Frame(self, bg=BG)
-        header.pack(fill="x", padx=self._pad, pady=(self._px(14), 0))
+        header.pack(fill="x", padx=self._pad, pady=(self._px(6 if self._compact else 14), 0))
         tk.Frame(header, bg=ACCENT, width=self._px(4)).pack(
             side="left", fill="y", padx=(0, self._px(10))
         )
         titles = tk.Frame(header, bg=BG)
         titles.pack(side="left")
-        tk.Label(titles, text="YouTube Downloader", bg=BG, fg=TXT_PRIMARY, font=FONT_TITLE).pack(
+        font = FONT_HEADING if self._compact else FONT_TITLE
+        tk.Label(titles, text="YouTube Downloader", bg=BG, fg=TXT_PRIMARY, font=font).pack(
             anchor="w"
         )
-        hint = "Paste a link, then press Enter or click Download"
-        tk.Label(titles, text=hint, bg=BG, fg=TXT_MUTED, font=FONT_SUB).pack(anchor="w")
+        if not self._compact:
+            hint = "Paste a link, then press Enter or click Download"
+            tk.Label(titles, text=hint, bg=BG, fg=TXT_MUTED, font=FONT_SUB).pack(anchor="w")
 
         versions = tk.Frame(header, bg=BG)
-        versions.pack(side="right", anchor="n", pady=(self._px(8), 0))
+        versions.pack(side="right", anchor="n", pady=(self._gap, 0))
         text = f"Version {__version__}  \u2022  yt-dlp {get_ydl_version()}"
-        tk.Label(versions, text=text, bg=BG, fg=TXT_MUTED, font=FONT_SMALL).pack(anchor="e")
+        self._pack_version(tk.Label(versions, text=text, bg=BG, fg=TXT_MUTED, font=FONT_SMALL))
         # Shown by _show_new_version().
         self.new_version_btn = self._button(
             versions,
@@ -706,6 +763,13 @@ class App(tk.Tk):
             highlightbackground=BG,
         )
 
+    def _pack_version(self, widget: tk.Widget) -> None:
+        """One below the other, or side by side where that would be too high."""
+        if self._compact:
+            widget.pack(side="right", padx=(self._px(12), 0))
+        else:
+            widget.pack(anchor="e")
+
     def _build_links(self) -> None:
         card = self._card()
         tk.Label(
@@ -716,7 +780,12 @@ class App(tk.Tk):
             font=FONT_LABEL,
         ).pack(anchor="w", pady=(0, self._px(4)))
         self.url_text = tk.Text(
-            card, height=3, width=40, wrap="word", undo=True, **self._field_look()
+            card,
+            height=2 if self._compact else 3,
+            width=40,
+            wrap="word",
+            undo=True,
+            **self._field_look(),
         )
         self.url_text.bind("<FocusIn>", self._auto_paste)
         self._pack_field(self.url_text, self._button(card, "Paste", self._paste_url))
@@ -775,7 +844,7 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(
             self, style="Accent.Horizontal.TProgressbar", mode="determinate"
         )
-        self.progress.pack(fill="x", padx=self._pad, pady=(self._px(12), 0))
+        self.progress.pack(fill="x", padx=self._pad, pady=(self._gap * 3 // 2, 0))
 
         # Only there during a download.
         self.speed_eta_frame = tk.Frame(self, bg=BG)
@@ -795,18 +864,15 @@ class App(tk.Tk):
             justify="left",
         )
         self.status_lbl.pack(fill="x", padx=self._pad, pady=(self._px(4), 0))
-        self.status_lbl.bind(
-            "<Configure>", lambda event: self.status_lbl.configure(wraplength=event.width)
-        )
 
     def _build_buttons(self) -> None:
         row = tk.Frame(self, bg=BG)
-        row.pack(fill="x", padx=self._pad, pady=(self._px(10), 0))
+        row.pack(fill="x", padx=self._pad, pady=(self._gap, 0))
         large: dict[str, Any] = {
             "font": FONT_BTN,
             "bg": BG_CARD,
             "padx": self._px(18),
-            "pady": self._px(7),
+            "pady": self._px(3 if self._compact else 7),
         }
         self.btn = self._button(
             row,
@@ -855,7 +921,7 @@ class App(tk.Tk):
             fill="both",
             expand=True,
             padx=self._pad,
-            pady=(self._px(12), self._px(14)),
+            pady=(self._gap * 3 // 2, self._gap * 3 // 2),
         )
         header = tk.Frame(panel, bg=BG)
         header.pack(fill="x", pady=(0, self._px(4)))
@@ -920,8 +986,7 @@ class App(tk.Tk):
         self._show_speed_eta()
         self.status_var.set("\n\n")
         self.update_idletasks()
-        # Of the screen, the taskbar and the title bar need some.
-        room = self.winfo_screenheight() * 88 // 100
+        room = self.winfo_screenheight() - self._px(84)  # the taskbar and the title bar
         width, height = self.winfo_reqwidth(), min(self.winfo_reqheight(), room)
         self.minsize(width, height)
         self._show_buttons()
@@ -933,6 +998,31 @@ class App(tk.Tk):
         x = max(0, (self.winfo_screenwidth() - width) // 2)
         y = max(0, (room - height) // 2)
         self.geometry(f"{width}x{height}+{x}+{y}")
+        self._size = (width, height)
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, _event: Any) -> None:
+        # Also called for every widget inside the window.
+        size = (self.winfo_width(), self.winfo_height())
+        if size != self._size:
+            self._size = size
+            self._fit_status()
+
+    def _fit_status(self) -> None:
+        """Show the message, but not all of it if the buttons below it would leave
+        the window. Why something failed is in the history as well."""
+        self.status_lbl.configure(wraplength=self.winfo_width() - 2 * self._pad)
+        self.status_var.set(self._message)
+        text = self._message
+        while len(text) > 60 and self.winfo_viewable() and self._too_high():
+            text = text[:-30].rstrip()
+            self.status_var.set(f"{text}\u2026")
+
+    def _too_high(self) -> bool:
+        """Whether less than a line of the history would be left."""
+        self.update_idletasks()
+        needed = self.winfo_reqheight() - self.hist_list.winfo_reqheight() * 2 // 3
+        return needed > self.winfo_height()
 
     # ------------------------------------------------------------------
     # Config persistence
@@ -979,7 +1069,7 @@ class App(tk.Tk):
         self.new_version_btn.configure(
             text=f"Version {version} is available", command=lambda: webbrowser.open(url)
         )
-        self.new_version_btn.pack(anchor="e")
+        self._pack_version(self.new_version_btn)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -1014,13 +1104,16 @@ class App(tk.Tk):
         self._destroyed = True
         self.destroy()
 
-    @staticmethod
-    def _really_close() -> bool:
-        return messagebox.askyesno(
-            "Close While Downloading?",
-            "A download is still running. Close the app and cancel it?\n\n"
-            "Videos that are already saved stay.",
-        )
+    def _really_close(self) -> bool:
+        self._close_question_open = True
+        try:
+            return messagebox.askyesno(
+                "Close While Downloading?",
+                "A download is still running. Close the app and cancel it?\n\n"
+                "Videos that are already saved stay.",
+            )
+        finally:
+            self._close_question_open = False
 
     def _stop_worker(self) -> None:
         """Make the download end soon, whatever it is doing.
@@ -1045,8 +1138,9 @@ class App(tk.Tk):
             "success": TXT_SUCCESS,
             "error": TXT_ERROR,
         }
-        self.status_var.set(msg)
         self.status_lbl.configure(fg=colors.get(state, TXT_MUTED))
+        self._message = msg
+        self._fit_status()
 
     def _get_urls(self) -> list[str]:
         return split_links(self.url_text.get("1.0", "end"))
@@ -1302,11 +1396,13 @@ class App(tk.Tk):
     def _start_download(self) -> None:
         if self._download_active:
             return
-        urls = self._get_urls()
-        if not urls:
+        parts = self._get_urls()
+        if not parts:
             messagebox.showwarning("No URL", "Please paste a YouTube URL first.")
             return
-        invalid = [u for u in urls if not is_valid_url(u)]
+        urls = [part for part in parts if is_valid_url(part)]
+        # Words do not matter beside a link. A link that would be left out does.
+        invalid = [part for part in parts if part not in urls and (not urls or is_link(part))]
         if invalid:
             messagebox.showwarning(
                 "Invalid URL",
@@ -1384,13 +1480,18 @@ class App(tk.Tk):
 
     def _download_thread(self, jobs: list[_Job], options: DownloadOptions) -> None:
         reports: list[UrlReport] = []
+        note = ""
         try:
             with _track_child_processes(self._child_procs, self._procs_lock, self._cancel_event):
                 sign_in = None
                 if options.use_cookies:
                     reading = "Reading the sign-in from your browser\u2026"
                     self._safe_after(0, self._set_status, reading, "loading")
-                    sign_in = read_sign_in()
+                    sign_in = read_sign_in(self._cancel_event)
+                    if sign_in.cookies is None and not self._cancel_event.is_set():
+                        # Or every batch from now on would search all browsers.
+                        self._safe_after(0, self._switch_sign_in_off)
+                        note = f'"{SIGN_IN_OPTION}" is off again.'
                 for i, job in enumerate(jobs, 1):
                     position = f" \u2014 URL {i} / {len(jobs)}" if len(jobs) > 1 else ""
                     self._safe_after(0, self._reset_progress_for_url)
@@ -1408,7 +1509,7 @@ class App(tk.Tk):
                     self._safe_after(0, self._add_report, report, options.output_dir)
                     if report.cancelled:
                         break
-            self._safe_after(0, self._on_finished, jobs, reports)
+            self._safe_after(0, self._on_finished, jobs, reports, note)
         except Exception as exc:
             # download_url() never raises, so this is a bug. Show it: under
             # pythonw there is no console to print a traceback to.
@@ -1463,14 +1564,27 @@ class App(tk.Tk):
         self.cancel_btn.pack_forget()
         self._hide_speed_eta()
 
-    def _on_finished(self, jobs: list[_Job], reports: list[UrlReport]) -> None:
-        """Say how the run went: every URL is done, or Cancel ended it."""
+    def _focus_is_free(self) -> bool:
+        """Whether the focus is on nothing, or on the button that was pressed."""
+        try:
+            return isinstance(self.focus_lastfor(), (tk.Button, type(None)))
+        except KeyError:  # the open list of the formats, which tkinter does not know
+            return False
+
+    def _switch_sign_in_off(self) -> None:
+        self.cookies_var.set(False)
+        self._save_current_config()
+
+    def _on_finished(self, jobs: list[_Job], reports: list[UrlReport], note: str = "") -> None:
+        """Say how the run went: every URL is done, or Cancel ended it. *note* is
+        what else there is to say about it."""
         items = [item for report in reports for item in report.items]
         on_disk = [i for i in items if i.status in (ItemStatus.SAVED, ItemStatus.PRESENT)]
         cancelled = any(report.cancelled for report in reports)
         clean = not cancelled and all(item.status is not ItemStatus.FAILED for item in items)
 
         self._hide_thumbnail()
+        self._hide_speed_eta()
         self._retry, done = _left_over(jobs, reports)
         self._take_out_urls(done)
         shown = [self.retry_btn] if self._retry else []
@@ -1481,12 +1595,14 @@ class App(tk.Tk):
         value = 0 if not on_disk else 100 if clean else 50
         self.progress.configure(mode="determinate", value=value)
 
-        message = summarise(reports)
+        message = f"{summarise(reports)}\n{note}".strip()
         if cancelled:
             self._set_status(message, "idle")
         elif on_disk and clean:
             self._set_status(message, "success")
-            self.url_text.focus_set()
+            # Ready for the next link, unless the user is busy somewhere else.
+            if self._focus_is_free():
+                self.url_text.focus_set()
         else:
             self._set_status(message if on_disk else f"\u274c  {message}", "error")
 
@@ -1501,12 +1617,16 @@ class App(tk.Tk):
             return
         if any(report.cancelled for report in reports):
             return
+        if self._close_question_open:  # the download ended under it: one at a time
+            self.after(200, self._offer_sign_in, options, reports)
+            return
         videos = "this video" if asked_for == 1 else f"{asked_for} of these videos"
         if messagebox.askyesno(
             "Use Your YouTube Sign-in?",
             f"YouTube wants you to sign in for {videos}.\n\n"
-            "Use the YouTube sign-in from your browser and try again? Only the cookies of "
-            "YouTube are used, and only to talk to YouTube.\n\n"
+            "Try again with the sign-in from your browser? For that, "
+            f"{HOW_TO_SIGN_IN}, and then answer Yes.{_ONLY_FIREFOX}\n\n"
+            "Only the cookies of YouTube are used, and only to talk to YouTube.\n\n"
             "The makers of yt-dlp warn that YouTube can ban an account for this, for a time or "
             "for good, above all after many downloads.\n\n"
             f'This stays on until you untick "{SIGN_IN_OPTION}".',
