@@ -425,6 +425,7 @@ class TestEndingChildProcesses:
         app._download_active = True
         app._closing = False
         app._cancel_event = threading.Event()
+        app._end_new = threading.Event()
         app._close_retries = 0
         app._procs_lock = threading.Lock()
         app._child_procs = {proc}

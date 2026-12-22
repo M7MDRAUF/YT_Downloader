@@ -1121,12 +1121,15 @@ class TestBrokenUpdateIsNotRetried:
         monkeypatch.setattr(updater, "__version__", "99.0")
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
 
-    def test_a_record_without_the_app_s_version_still_counts(self, tmp_path: pathlib.Path) -> None:
-        # A plain list, as it was written before the version was recorded.
+    def test_a_record_without_the_app_s_version_does_not_count(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # A plain list, as it was written before the version was recorded. The
+        # self-test of that time gave a slow PC two minutes, and no second try.
         state = tmp_path / "state.json"
         state.write_text('{"held_back": [["yt-dlp", "2026.8.19"]]}', encoding="utf-8")
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
-        assert run_update(pip, state_path=str(state)).outcome is Outcome.HELD_BACK
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
 
     @staticmethod
     def _held_with_other_updates(state: str) -> FakePip:

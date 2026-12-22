@@ -21,7 +21,7 @@ import updater
 from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport
 from gui_tests.helpers import cut_off, find_widget
 from tests.helpers import SIGNED_IN, FakeBrowsers
-from tests.media import AGE_CHECK, hls, local_tube, progressive
+from tests.media import AGE_CHECK, hls, local_tube, needs_ffmpeg, probe, progressive
 from theme import TXT_ERROR, TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
 from version import __version__
@@ -736,6 +736,35 @@ class TestADownload:
             assert app._get_urls() == []
             files = {path.name: path.read_bytes() for path in out.iterdir()}
             assert tube.names(files) == ["first", "second"]
+
+    @needs_ffmpeg
+    @pytest.mark.parametrize("preset", ["best", "audio"])
+    def test_closing_the_window_keeps_a_recording(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        preset: str,
+    ) -> None:
+        monkeypatch.setattr(gui, "has_ffmpeg", lambda: True)
+        monkeypatch.setattr(gui.messagebox, "askyesno", lambda *_args: True)
+        app, out = make_app(None), tmp_path / "videos"
+        app.dir_var.set(str(out))
+        app.format_var.set(gui.FORMAT_LABELS[preset])
+        with local_tube() as tube:
+            video = tube.live("Show")
+            video.segments[9].hold(lambda: app.after(0, app._on_closing))
+            app.url_text.insert("1.0", video.url)
+            app.after(0, app._start_download)
+            began = time.monotonic()
+            app.mainloop()  # until the window is gone
+        assert time.monotonic() - began < 20
+        (recording,) = out.iterdir()
+        # There may have been no time to make it an MP3.
+        assert recording.suffix in ((".mp4",) if preset == "best" else (".mp4", ".mp3"))
+        seconds, codecs = probe(recording)
+        assert seconds >= 5
+        assert codecs in (["aac", "h264"], ["mp3"])
 
     def test_a_yes_to_the_sign_in_runs_it_again(
         self,

@@ -167,11 +167,16 @@ def is_playlist_url(url: str) -> bool:
     from: unless playlists were asked for, yt-dlp takes only the video.
     """
     parts = urlsplit(url)
-    path = parts.path.rstrip("/")
-    if path in ("/watch", "/playlist", "/embed/videoseries"):
+    if parts.path.rstrip("/") in ("/watch", "/playlist", "/embed/videoseries"):
         query = parse_qs(parts.query)
         return "list" in query and "v" not in query
-    # A channel's /live page leads to the one video that is live there.
+    return is_channel_url(url)
+
+
+def is_channel_url(url: str) -> bool:
+    """Return True if *url* leads to all videos of a channel."""
+    path = urlsplit(url).path.rstrip("/")
+    # Its /live page leads to the one video that is live there.
     return path.startswith(("/@", "/channel/", "/c/", "/user/")) and not path.endswith("/live")
 
 
@@ -407,12 +412,10 @@ def resolve_folder(text: str) -> str:
 # 200 bytes leave a title of 100 Arabic letters whole, and the name with
 # yt-dlp's own additions below the 255 bytes that Linux allows.
 _FILE_NAME = "%(title).200B [%(id)s]%(quality_tag& {}|)s.%(ext)s"
-# A finished MP3, once engine.py has put ".mp3" at the end, and its subtitles.
-_MP3_NAME = "%(title).200B [%(id)s].%(ext)s"
-# What it is made from, and from there on the MP3 until it is finished. Not
+# What an MP3 is made from, and from there on the MP3 until it is finished. Not
 # just "Title [id].m4a": yt-dlp's own name for it, so that file can be the
 # user's. With the format, so that one is not resumed with the rest of another.
-_MP3_SOURCE_NAME = "%(title).200B [%(id)s].source-%(format_id)s.%(ext)s"
+_MP3_SOURCE_NAME = _FILE_NAME.replace(".%(ext)s", ".source-%(format_id)s.%(ext)s")
 
 # The languages to get subtitles in, by the code YouTube uses.
 SUBTITLE_LANGUAGES = {"en": "English", "ar": "Arabic"}
@@ -548,7 +551,8 @@ def build_ydl_opts(
     if is_audio:
         opts["outtmpl"] = {
             "default": os.path.join(folder, _MP3_SOURCE_NAME),
-            "subtitle": os.path.join(folder, _MP3_NAME),
+            # And the finished MP3, once engine.py has put ".mp3" at the end.
+            "subtitle": os.path.join(folder, _FILE_NAME),
         }
         opts.setdefault("postprocessors", []).append(
             {
@@ -604,6 +608,10 @@ class _TerminalEvents:
 
     def postprocessing(self, name: str) -> None:
         print(f"  Post-processing: {name}\u2026")
+
+    def recording(self, going_on: bool) -> None:
+        if going_on:
+            print("  Recording a live stream. Press Ctrl+C to stop it and keep what was recorded.")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
