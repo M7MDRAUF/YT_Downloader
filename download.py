@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import sysconfig
 from collections.abc import Mapping
 from typing import Any
 
@@ -44,18 +45,31 @@ _THROTTLED_RATE_LIMIT = 100_000
 _DEFAULT_PLAYLIST_LIMIT = 200
 
 
+def _tool_in(folder: str | None, name: str) -> str | None:
+    """The executable *name* directly in *folder*, if it is there."""
+    if folder is None:
+        return None
+    path = os.path.join(folder, name + (sysconfig.get_config_var("EXE") or ""))
+    return path if os.path.isfile(path) else None
+
+
+def _winget_links() -> str | None:
+    """WinGet's shim folder: not on PATH in every terminal (e.g. VS Code
+    background shells)."""
+    local = os.environ.get("LOCALAPPDATA")
+    return os.path.join(local, "Microsoft", "WinGet", "Links") if local else None
+
+
 @functools.lru_cache(maxsize=1)
 def _find_deno() -> str | None:
-    """Find the deno binary, checking PATH and common Windows install locations."""
-    found = shutil.which("deno")
-    if found:
-        return found
-    if sys.platform == "win32":
-        # Winget shim may not be on PATH in all terminal contexts (e.g. VS Code bg shells)
-        winget_shim = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\deno.EXE")
-        if os.path.isfile(winget_shim):
-            return winget_shim
-    return None
+    """Find the deno binary: on PATH, in this environment's scripts folder
+    (where pip puts the ``deno`` wheel's; the Windows app has it there and only
+    there), or in WinGet's folder."""
+    return (
+        shutil.which("deno")
+        or _tool_in(sysconfig.get_path("scripts"), "deno")
+        or _tool_in(_winget_links(), "deno")
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -93,18 +107,16 @@ def describe_ejs_status() -> str:
     Used by the CLI startup banner and the GUI status bar so users can tell
     at a glance whether YouTube downloads are likely to succeed.
     """
-    runtime = "deno" if _find_deno() else "none"
     if _has_bundled_ejs():
-        return f"EJS solver: bundled (yt-dlp-ejs) | JS runtime: {runtime}"
-    remote = _default_remote_components()
-    if remote and runtime != "none":
-        return f"EJS solver: remote ({', '.join(remote)}) | JS runtime: {runtime}"
-    # No third branch: _default_remote_components() returns [] only when the
-    # bundled package is present, and that case already returned above — so
-    # `remote` is always non-empty here.
+        solver = "bundled (yt-dlp-ejs)"
+    else:
+        solver = f"remote ({', '.join(_default_remote_components())})"
+    if _find_deno():
+        return f"EJS solver: {solver} | JS runtime: deno"
+    # Bundled or not, the solver is JavaScript: without a runtime it cannot run.
     return (
-        f"EJS solver: remote ({', '.join(remote)}) | JS runtime: none "
-        "— install deno (https://deno.com) for reliable YouTube downloads"
+        f"EJS solver: {solver} | JS runtime: none — YouTube downloads may fail. "
+        "Install Deno from https://deno.com, then start the app again."
     )
 
 
@@ -169,16 +181,47 @@ FORMAT_LABELS: dict[str, str] = {
 }
 
 
+def _bundled_bin() -> str | None:
+    """The Windows app's own ``bin`` folder, beside ``app`` (windows/build_exe.py).
+
+    Only that build has bootstrap.py next to this module. A checkout in the
+    home folder must not take ``~/bin`` for it.
+    """
+    app = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(app, "bootstrap.py")):
+        return None
+    return os.path.join(os.path.dirname(app), "bin")
+
+
+def find_ffmpeg() -> str | None:
+    """Find ffmpeg and ffprobe: the folder with both, ``""`` for PATH, or None.
+
+    PATH is not narrowed down to a folder because the two may be in different
+    ones; yt-dlp, given no location, runs each by name.
+    """
+    if _has_ffmpeg_tools(bundled := _bundled_bin()):
+        return bundled
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return ""
+    if _has_ffmpeg_tools(winget := _winget_links()):
+        return winget
+    return None
+
+
+def _has_ffmpeg_tools(folder: str | None) -> bool:
+    return all(_tool_in(folder, name) for name in ("ffmpeg", "ffprobe"))
+
+
 @functools.lru_cache(maxsize=1)
 def has_ffmpeg() -> bool:
-    """Return True if ffmpeg is on PATH.
+    """Return True if both ffmpeg and ffprobe were found (see :func:`find_ffmpeg`).
 
     Every non-trivial path needs it: DASH video+audio merging, the +faststart
     remux, SponsorBlock chapter removal, and MP3 extraction.  Checking up front
     turns a failure that used to happen *after* a full download into an
     immediate, actionable message.
     """
-    return shutil.which("ffmpeg") is not None
+    return find_ffmpeg() is not None
 
 
 def classify_stream_type(info: Mapping[str, Any]) -> str:
@@ -298,6 +341,8 @@ def build_ydl_opts(
         # Auto-detect throttling: if speed drops below 100 KB/s for 3s,
         # re-extract fresh CDN URLs to bypass YouTube rate limits.
         "throttledratelimit": _THROTTLED_RATE_LIMIT,
+        # None (yt-dlp's default) when they are on PATH.
+        "ffmpeg_location": find_ffmpeg() or None,
     }
     # Only configure Deno JS runtime when the binary is present (SABR-fork feature)
     if deno_path:
