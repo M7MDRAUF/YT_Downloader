@@ -5,19 +5,18 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-22
 
 **Files have other names now, and files saved by 1.0.0 are not recognised** (see
 *Changed*).
 
 Tried on Windows 11 (x64), and on YouTube itself with one public video and no
 sign-in: MP4, MP3, English and Arabic subtitles. Half a minute of a real live
-stream was recorded and stopped. The Windows app was built and
-passed its first-start check on the same computer. On Linux only the tests of
-whole downloads ran, in WSL with Python 3.14. **Not tried yet:** the window on
-Linux, macOS, Windows on ARM64, the sign-in with a real account, a screen that is
-really set to more than 100%, and this version's workflows on GitHub, a release
-included.
+stream was recorded and stopped. On GitHub the tests pass on Windows, Linux and
+macOS with Python 3.11, 3.13 and 3.14, those of the window on Windows and Linux,
+and the Windows app is built and started for the first time. **Not tried by hand
+yet:** Linux, macOS, Windows on ARM64, the sign-in with a real account, and a
+screen that is really set to more than 100%.
 
 ### Added
 
