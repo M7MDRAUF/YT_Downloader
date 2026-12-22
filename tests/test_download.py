@@ -6,8 +6,10 @@
 
 import io
 import pathlib
+from typing import Any
 
 import pytest
+import yt_dlp
 
 import download
 from download import DownloadError
@@ -226,6 +228,68 @@ class TestBuildYdlOpts:
         monkeypatch.setattr(download, "_find_deno", lambda: "/fake/deno")
         opts = download.build_ydl_opts()
         assert opts["remote_components"] == ["ejs:github", "ejs:npm"]
+
+
+class TestOptionsInTheRealYoutubeDL:
+    """yt-dlp itself reads the options, and what it builds from them is checked.
+
+    The tests above look at the dict, where a step with a misspelled argument
+    or one left out altogether looks the same as a working one.
+    """
+
+    @staticmethod
+    def _processors(opts: dict[str, Any]) -> dict[str, list[Any]]:
+        """Everything yt-dlp will run on a file, in order, by when it runs."""
+        with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+            by_phase: dict[str, list[Any]] = ydl._pps  # type: ignore[attr-defined]
+            return {phase: steps for phase, steps in by_phase.items() if steps}
+
+    @pytest.mark.parametrize("preset", list(download.FORMAT_PRESETS))
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            (),
+            ("subtitles",),
+            ("sponsorblock",),
+            ("playlist",),
+            ("prefer_direct_formats",),
+            ("subtitles", "sponsorblock", "playlist", "prefer_direct_formats"),
+        ],
+        ids=lambda flags: "+".join(flags) or "plain",
+    )
+    def test_steps_run_in_order(self, preset: str, flags: tuple[str, ...]) -> None:
+        opts = download.build_ydl_opts(
+            format_preset=preset,
+            subtitles="subtitles" in flags,
+            sponsorblock="sponsorblock" in flags,
+            playlist="playlist" in flags,
+            prefer_direct_formats="prefer_direct_formats" in flags,
+        )
+        expected = []
+        if "sponsorblock" in flags:
+            # Finding the sponsored parts, then cutting them out.
+            expected += ["SponsorBlockPP", "ModifyChaptersPP"]
+        if preset == "audio":
+            # Last: the parts are cut from the original, not from the MP3.
+            expected.append("FFmpegExtractAudioPP")
+        names = {
+            phase: [type(step).__name__ for step in steps]
+            for phase, steps in self._processors(opts).items()
+        }
+        assert names == ({"post_process": expected} if expected else {})
+
+    def test_steps_are_told_what_to_do(self) -> None:
+        opts = download.build_ydl_opts(format_preset="audio", sponsorblock=True)
+        _find, cut, convert = self._processors(opts)["post_process"]
+        assert cut._remove_sponsor_segments == {"sponsor", "selfpromo", "interaction"}
+        assert (convert.mapping, convert._preferredquality) == ("mp3", 192.0)
+
+    def test_control_a_misspelled_argument_is_noticed(self) -> None:
+        opts = download.build_ydl_opts(format_preset="audio")
+        step = opts["postprocessors"][-1]
+        step["preferredcodek"] = step.pop("preferredcodec")
+        with pytest.raises(TypeError, match="preferredcodek"):
+            self._processors(opts)
 
 
 class TestEjsHelpers:

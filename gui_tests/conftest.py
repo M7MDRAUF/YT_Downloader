@@ -6,10 +6,13 @@ single pytest process cannot have both:
     python -m pytest gui_tests
 
 On Linux without a desktop, use ``xvfb-run -a python -m pytest gui_tests``.
-Everything here is skipped when no display is available.
+Everything here is skipped when no display is available, unless
+``REQUIRE_DISPLAY=1`` is set: then the run fails. CI sets it, so that a broken
+display there cannot pass for a successful run of no tests at all.
 """
 
 import contextlib
+import os
 import pathlib
 import tkinter as tk
 from collections.abc import Callable, Iterator
@@ -34,6 +37,8 @@ _SKIP_REASON = _why_tk_is_unusable()
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if _SKIP_REASON is None:
         return
+    if os.environ.get("REQUIRE_DISPLAY") == "1":
+        raise pytest.UsageError(f"REQUIRE_DISPLAY=1, but the tests cannot run: {_SKIP_REASON}")
     skip = pytest.mark.skip(reason=_SKIP_REASON)
     for item in items:
         if "gui_tests" in item.nodeid:

@@ -76,7 +76,8 @@ jobs:
 
       # One pytest run, not two: the coverage invocation runs the whole suite.
       # ffmpeg is deliberately NOT installed — the suite is fully offline and
-      # never invokes it, so it would cost minutes per runner for no coverage.
+      # the few tests that convert real media skip themselves without it, so it
+      # would cost minutes per runner for next to no coverage.
       - name: Tests + coverage
         run: >-
           python -m pytest tests/ -v --tb=short
@@ -92,6 +93,10 @@ jobs:
   # replaces tkinter with a headless stub.
   gui:
     runs-on: ${{ matrix.os }}
+    env:
+      # Without a display these tests skip themselves, and a job that ran
+      # nothing would be green. This makes it fail instead.
+      REQUIRE_DISPLAY: "1"
     strategy:
       fail-fast: false
       matrix:

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from tests.helpers import FakeYDL
+from tests.media import Tube, local_tube
 
 
 def _install_tkinter_stub() -> None:
@@ -138,6 +139,13 @@ def real_cookie_probe(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setattr(download, "get_cookies_browser", _REAL_GET_COOKIES_BROWSER)
     return _REAL_GET_COOKIES_BROWSER
+
+
+@pytest.fixture
+def tube() -> Iterator[Tube]:
+    """A local YouTube for the real yt-dlp to download from: see tests/media.py."""
+    with local_tube() as running:
+        yield running
 
 
 @pytest.fixture

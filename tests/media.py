@@ -1,0 +1,520 @@
+"""A local stand-in for YouTube, so tests can drive the real yt-dlp offline.
+
+``local_tube()`` serves media from 127.0.0.1 and replaces yt-dlp's two YouTube
+extractors in every ``YoutubeDL`` built while it is open, wherever that is and
+whatever subclass it is. Format selection, downloading, fragments, playlists
+and post-processing are all yt-dlp's own code. The ``tube`` fixture wraps it::
+
+    intro = tube.video("Intro", progressive("first", height=1080))
+    gone = tube.video("Gone", unavailable=REMOVED)
+    course = tube.playlist("Course", [intro, gone])
+
+Content goes by name: the bytes of ``progressive("first")`` are derived from
+"first", and ``tube.names(files)`` says which content each file holds, so an
+assertion compares names while the check underneath compares every byte.
+
+Faults and timing are set on a ``Route``, one per thing a video serves::
+
+    video.media[0].bytes_per_second = 50_000
+    video.segments[3].status = 403           # every time it is asked for
+    video.page.hold(cancel)                  # runs cancel, then answers
+    video.media[0].hold(cancel, after=5000)  # the same, 5000 bytes in
+
+Anything that means the test itself is wrong (a connection to anywhere but
+this machine, a request for something never registered, a hold that raises) is
+a ``HarnessError`` once the test ends. It is deliberately not an
+``AssertionError``: the known-defect tests are expected to fail with one of
+those, and a broken test must not pass for a reproduced defect.
+"""
+
+import contextlib
+import itertools
+import os
+import random
+import re
+import socket
+import socketserver
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, cast
+from unittest import mock
+from urllib.parse import urlsplit
+
+import yt_dlp
+from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.utils import ExtractorError, parse_qs
+
+# What YouTube answers for videos nobody can download, as yt-dlp reports it.
+PRIVATE = "Private video. Sign in if you've been granted access to this video"
+REMOVED = "Video unavailable. This video has been removed by the uploader"
+
+_HOST = "127.0.0.1"
+_DEFAULT_SIZE = 4096
+# An endless Mix has to end somewhere if the code under test never stops.
+_RUNAWAY = 1000
+
+
+class HarnessError(Exception):
+    """The test is broken, as opposed to the code under test."""
+
+
+# ---------------------------------------------------------------------------
+# The server
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Route:
+    """One thing the server serves, and how it misbehaves."""
+
+    path: str
+    body: bytes
+    content_type: str = "application/octet-stream"
+    status: int = 200  # anything else is answered, without a body, every time
+    bytes_per_second: int = 0  # 0: as fast as it goes
+    _hold: tuple[int, Callable[[], object]] | None = None
+
+    def hold(self, action: Callable[[], object], *, after: int = 0) -> None:
+        """Stop the next response *after* that many bytes, run *action*, go on.
+
+        The response waits for as long as *action* takes, so an action that
+        waits for an event holds it until the test sets that event.
+        """
+        self._hold = (after, action)
+
+    def take_hold(self) -> tuple[int, Callable[[], object]] | None:
+        hold, self._hold = self._hold, None
+        return hold
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64  # yt-dlp opens 8 fragment connections at once
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__((_HOST, 0), _Handler)
+        self.problems = problems
+        self.routes: dict[str, Route] = {}
+        self.log: list[str] = []
+
+    def server_bind(self) -> None:
+        # HTTPServer's own version looks the host name up, which can take
+        # seconds on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = _HOST, self.server_address[1]
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        error = sys.exc_info()[1]
+        # A cancelled download drops its connection, which is no mistake.
+        if not isinstance(error, ConnectionError):
+            self.problems.append(f"the media server failed: {error!r}")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 30
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (stdlib signature)
+        pass
+
+    def do_GET(self) -> None:
+        server = cast("_Server", self.server)
+        path = urlsplit(self.path).path
+        server.log.append(path)
+        route = server.routes.get(path)
+        if route is None:
+            server.problems.append(f"nothing was registered at {path}")
+            self._send_headers(404, 0)
+            return
+
+        hold_at, action = route.take_hold() or (0, None)
+        if action is not None and hold_at == 0:
+            action()
+            action = None
+        if route.status != 200:
+            self._send_headers(route.status, 0)
+            return
+
+        size = len(route.body)
+        status, start, end = 200, 0, size
+        extra: dict[str, str] = {}
+        wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        if wanted:
+            start = int(wanted[1])
+            if start >= size:
+                self._send_headers(416, 0, {"Content-Range": f"bytes */{size}"})
+                return
+            status, end = 206, min(int(wanted[2] or size) + 1, size)
+            extra["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
+
+        self._send_headers(status, end - start, extra, route.content_type)
+        if action is not None:
+            middle = min(max(hold_at, start), end)
+            self._send(route.body[start:middle], route.bytes_per_second)
+            action()
+            start = middle
+        self._send(route.body[start:end], route.bytes_per_second)
+
+    def _send_headers(
+        self,
+        status: int,
+        length: int,
+        extra: Mapping[str, str] | None = None,
+        content_type: str = "text/plain",
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def _send(self, data: bytes, bytes_per_second: int) -> None:
+        if not bytes_per_second:
+            self.wfile.write(data)
+            return
+        step = max(1, bytes_per_second // 20)
+        began = time.monotonic()
+        for offset in range(0, len(data), step):
+            self.wfile.write(data[offset : offset + step])
+            due = began + (offset + step) / bytes_per_second
+            time.sleep(max(0.0, due - time.monotonic()))
+
+
+# ---------------------------------------------------------------------------
+# The catalogue
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Stream:
+    """One format of a video. Build it with the functions below."""
+
+    name: str
+    parts: tuple[bytes, ...]  # HLS segments, or the whole file as one part
+    ext: str
+    fields: Mapping[str, Any]  # what the extractor reports about the format
+    segmented: bool = False
+
+
+def _bytes_named(name: str, size: int) -> bytes:
+    return random.Random(name).randbytes(size)
+
+
+def _picture(height: int) -> dict[str, Any]:
+    return {"height": height, "width": height * 16 // 9, "vcodec": "avc1.4d401f"}
+
+
+_SOUND = {"acodec": "mp4a.40.2"}
+
+
+def progressive(
+    name: str, *, height: int = 360, size: int = _DEFAULT_SIZE, ext: str = "mp4"
+) -> Stream:
+    """Picture and sound in one file, which needs no ffmpeg."""
+    return Stream(name, (_bytes_named(name, size),), ext, {**_picture(height), **_SOUND})
+
+
+def video_only(name: str, body: bytes, *, height: int = 360) -> Stream:
+    """The picture half of a DASH pair. ffmpeg merges it, so *body* must be real."""
+    return Stream(name, (body,), "mp4", {**_picture(height), "acodec": "none"})
+
+
+def audio_only(name: str, body: bytes) -> Stream:
+    """The sound half, and what the MP3 preset converts. *body* must be real too."""
+    return Stream(name, (body,), "m4a", {"vcodec": "none", **_SOUND})
+
+
+def hls(name: str, *, segments: int, segment_size: int = _DEFAULT_SIZE) -> Stream:
+    """A segmented stream, as YouTube serves live recordings.
+
+    The extension is "ts" so that yt-dlp does not run its MP4 repair on it:
+    that needs ffmpeg and real media.
+    """
+    parts = tuple(_bytes_named(f"{name}/{n}", segment_size) for n in range(segments))
+    return Stream(name, parts, "ts", {**_picture(360), **_SOUND}, segmented=True)
+
+
+@dataclass
+class Video:
+    id: str
+    title: str
+    unavailable: str
+    page: Route  # extraction asks for the page first
+    player: Route  # and then for the player data
+    formats: list[dict[str, Any]] = field(default_factory=list)
+    media: list[Route] = field(default_factory=list)  # one per stream, in order
+    segments: list[Route] = field(default_factory=list)  # of its HLS stream
+    subtitles: dict[str, Route] = field(default_factory=dict)  # by language
+
+    @property
+    def url(self) -> str:
+        return f"https://www.youtube.com/watch?v={self.id}"
+
+
+@dataclass
+class Listing:
+    """A playlist, a channel or a Mix. Its entries are only made when asked for."""
+
+    id: str
+    title: str
+    url: str
+    videos: Callable[[], Iterator[Video]]
+
+
+class Tube:
+    """The catalogue: what exists, and what was asked for."""
+
+    def __init__(self, server: _Server) -> None:
+        self._server = server
+        self._names: dict[bytes, str] = {}
+        self.problems = server.problems
+        self.videos: dict[str, Video] = {}
+        self.listings: dict[str, Listing] = {}
+        self.extracted: list[str] = []  # the id of every video resolved, in order
+        self.ydl_params: dict[str, Any] = {}  # laid over whatever the app passes
+
+    @property
+    def requests(self) -> list[str]:
+        """The path of every request so far, in order."""
+        return list(self._server.log)
+
+    def names(self, files: Mapping[str, bytes]) -> list[str]:
+        """The name of the content each file holds, sorted."""
+        return sorted(
+            self._names.get(data, f"unknown content, {len(data)} bytes") for data in files.values()
+        )
+
+    def video(
+        self,
+        title: str,
+        *streams: Stream,
+        subtitles: Mapping[str, str] | None = None,
+        unavailable: str = "",
+    ) -> Video:
+        """Publish a video. *subtitles* maps a language to the name of its content."""
+        video_id = f"video{len(self.videos):06d}"  # 11 characters, like the real ones
+        video = Video(
+            video_id,
+            title,
+            unavailable,
+            page=self._serve(f"/{video_id}/page", b"<html></html>", "text/html"),
+            player=self._serve(f"/{video_id}/player", b"{}", "application/json"),
+        )
+        for number, stream in enumerate(streams):
+            self._publish_stream(video, number, stream)
+        for language, name in (subtitles or {}).items():
+            body = f"1\n00:00:00,000 --> 00:00:01,000\n{name}\n".encode()
+            self._names[body] = name
+            video.subtitles[language] = self._serve(f"/{video_id}/{language}.srt", body)
+        self.videos[video_id] = video
+        return video
+
+    def playlist(self, title: str, videos: Sequence[Video]) -> Listing:
+        list_id = f"PL{len(self.listings):032d}"
+        url = f"https://www.youtube.com/playlist?list={list_id}"
+        return self._list(Listing(list_id, title, url, lambda: iter(videos)))
+
+    def channel(self, handle: str, videos: Sequence[Video]) -> Listing:
+        url = f"https://www.youtube.com/@{handle}"
+        return self._list(Listing(f"@{handle}", f"{handle} - Videos", url, lambda: iter(videos)))
+
+    def mix(self, title: str, make: Callable[[int], Video]) -> Listing:
+        """An endless list. ``make(n)`` publishes its n-th video."""
+        made = [make(0)]
+
+        def endless() -> Iterator[Video]:
+            for number in itertools.count():
+                if number == _RUNAWAY:
+                    self.problems.append(f"{number} entries of an endless Mix were read")
+                    return
+                if number == len(made):
+                    made.append(make(number))
+                yield made[number]
+
+        list_id = f"RD{made[0].id}"
+        return self._list(Listing(list_id, title, f"{made[0].url}&list={list_id}", endless))
+
+    def address(self, route: Route) -> str:
+        return f"http://{_HOST}:{self._server.server_port}{route.path}"
+
+    def _list(self, listing: Listing) -> Listing:
+        self.listings[listing.id] = listing
+        return listing
+
+    def _serve(self, path: str, body: bytes, content_type: str = "text/plain") -> Route:
+        route = self._server.routes[path] = Route(path, body, content_type)
+        return route
+
+    def _publish_stream(self, video: Video, number: int, stream: Stream) -> None:
+        self._names[b"".join(stream.parts)] = stream.name
+        base = f"/{video.id}/{number}"
+        protocol = "http"
+        if stream.segmented:
+            protocol = "m3u8_native"
+            video.segments = [
+                self._serve(f"{base}/{n}.ts", part, "video/mp2t")
+                for n, part in enumerate(stream.parts)
+            ]
+            lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:1", "#EXT-X-PLAYLIST-TYPE:VOD"]
+            for n in range(len(stream.parts)):
+                lines += ["#EXTINF:1.0,", f"{n}.ts"]
+            manifest = "\n".join([*lines, "#EXT-X-ENDLIST", ""]).encode()
+            route = self._serve(f"{base}/index.m3u8", manifest, "application/vnd.apple.mpegurl")
+        else:
+            route = self._serve(f"{base}/media.{stream.ext}", stream.parts[0])
+        video.media.append(route)
+        video.formats.append(
+            {
+                "format_id": str(number),
+                "url": self.address(route),
+                "ext": stream.ext,
+                "protocol": protocol,
+                **stream.fields,
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
+# The extractors. yt-dlp finds an extractor by its class name, so these two
+# have to be called exactly what the real ones are called.
+# ---------------------------------------------------------------------------
+
+
+class YoutubeIE(InfoExtractor):
+    IE_NAME = "youtube"
+    _VALID_URL = (
+        r"https?://(?:(?:www\.)?youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/)|youtu\.be/)"
+        r"(?P<id>[\w-]{11})"
+    )
+    tube: Tube
+
+    @classmethod
+    def suitable(cls, url: str) -> Any:
+        return not parse_qs(url).get("list") and super().suitable(url)
+
+    def _real_extract(self, url: str) -> Any:
+        video_id = self._match_id(url)
+        self.tube.extracted.append(video_id)
+        video = self.tube.videos.get(video_id)
+        if video is None:
+            self.tube.problems.append(f"no video was published as {video_id}")
+            raise ExtractorError("No such video", expected=True)
+        self._download_webpage(self.tube.address(video.page), video_id)
+        self._download_webpage(self.tube.address(video.player), video_id, "Downloading player")
+        if video.unavailable:
+            raise ExtractorError(video.unavailable, expected=True, video_id=video_id)
+        return {
+            "id": video_id,
+            "title": video.title,
+            "duration": 61,
+            # yt-dlp edits what it is given, and a video can be extracted twice.
+            "formats": [dict(fmt) for fmt in video.formats],
+            "subtitles": {
+                language: [{"url": self.tube.address(route), "ext": "srt"}]
+                for language, route in video.subtitles.items()
+            },
+        }
+
+
+class YoutubeTabIE(InfoExtractor):
+    IE_NAME = "youtube:tab"
+    _VALID_URL = r"https?://(?:www\.)?youtube\.com/(?P<id>@[\w.-]+|(?:playlist|watch)\?\S+)"
+    tube: Tube
+
+    @classmethod
+    def suitable(cls, url: str) -> Any:
+        return not YoutubeIE.suitable(url) and super().suitable(url)
+
+    def _real_extract(self, url: str) -> Any:
+        query = parse_qs(url)
+        list_id = query.get("list", [self._match_id(url)])[0]
+        video_id = query.get("v", [""])[0]
+        # As in the real extractor, "noplaylist" only matters to a link that
+        # names a video too. A playlist or channel link is expanded regardless.
+        if video_id and not self._yes_playlist(list_id, video_id):
+            return self._entry(self.tube.videos[video_id])
+        listing = self.tube.listings[list_id]
+        entries: Any = (self._entry(video) for video in listing.videos())
+        return self.playlist_result(entries, list_id, listing.title)
+
+    @staticmethod
+    def _entry(video: Video) -> dict[str, Any]:
+        return {
+            "_type": "url",
+            "ie_key": "Youtube",
+            "url": video.url,
+            "id": video.id,
+            "title": video.title,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Putting it in place
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _extractors_replaced(tube: Tube) -> Iterator[None]:
+    real_init = yt_dlp.YoutubeDL.__init__
+
+    def init(self: Any, params: Any = None, auto_init: Any = True) -> None:
+        options: Any = {**(params or {}), **tube.ydl_params}
+        real_init(self, options, auto_init)
+        for extractor in (YoutubeIE(), YoutubeTabIE()):
+            extractor.tube = tube
+            self.add_info_extractor(extractor)
+
+    with mock.patch.object(yt_dlp.YoutubeDL, "__init__", init):
+        yield
+
+
+@contextlib.contextmanager
+def _loopback_only(problems: list[str]) -> Iterator[None]:
+    """Refuse every connection that would leave this machine, and report it."""
+    real_lookup, real_connect = socket.getaddrinfo, socket.socket.connect
+
+    def check(host: Any) -> None:
+        if host not in (_HOST, "localhost", "::1"):
+            problems.append(f"a connection to {host!r} was attempted")
+            raise OSError(f"tests may not connect to {host!r}")
+
+    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
+        check(host)
+        return real_lookup(host, *args, **kwargs)
+
+    def connect(self: socket.socket, address: Any) -> None:
+        if isinstance(address, tuple):  # a plain string is a Unix socket
+            check(address[0])
+        real_connect(self, address)
+
+    with (
+        mock.patch.object(socket, "getaddrinfo", getaddrinfo),
+        mock.patch.object(socket.socket, "connect", connect),
+        # A developer's proxy would otherwise be asked to fetch from 127.0.0.1.
+        mock.patch.dict(os.environ, {"no_proxy": _HOST, "NO_PROXY": _HOST}),
+    ):
+        yield
+
+
+@contextlib.contextmanager
+def local_tube() -> Iterator[Tube]:
+    """Run the stand-in, and complain at the end if the test misused it."""
+    problems: list[str] = []
+    with _Server(problems) as server:
+        serving = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        serving.start()
+        tube = Tube(server)
+        try:
+            with _loopback_only(problems), _extractors_replaced(tube):
+                yield tube
+        finally:
+            server.shutdown()
+            serving.join()
+    if problems:
+        raise HarnessError("; ".join(dict.fromkeys(problems)))
