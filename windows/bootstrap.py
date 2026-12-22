@@ -52,15 +52,24 @@ SETUP_TIMEOUT = 600.0
 # How much of pip's error fits in the message box; the setup log keeps it all.
 REASON_CHARS = 300
 
-# Installed by name from the bundled wheels. ">=0.dev0" names a pre-release,
-# so a nightly yt-dlp wheel is accepted (pip refuses pre-releases otherwise).
-SEED_REQUIREMENTS = ("yt-dlp[default]>=0.dev0", "Pillow")
-
 # Failed, and said why in a message box. YT Downloader.exe (launcher.c) shows
 # an error of its own for any exit code but this and 0.
 EXIT_REPORTED = 64
 
 Runner = updater.Runner
+
+
+def seed_requirements(wheels: str) -> list[str]:
+    """What the first start installs, by name, from the bundled *wheels*.
+
+    ">=0.dev0" names a pre-release, so a nightly yt-dlp wheel is accepted (pip
+    refuses pre-releases otherwise). Deno only when it was bundled: it has no
+    wheel for Windows on ARM64.
+    """
+    extras = ["default", "pin"]
+    if glob.glob(os.path.join(glob.escape(wheels), "deno-*.whl")):
+        extras += ["deno", "pin-deno"]
+    return [f"yt-dlp[{','.join(extras)}]>=0.dev0", "Pillow"]
 
 
 def default_venv_dir() -> str:
@@ -201,6 +210,7 @@ def _build(
     installed = run(
         [
             os.path.join(venv, "Scripts", "python.exe"),
+            "-P",  # no pip.py from the folder the app was started in
             "-m",
             "pip",
             "install",
@@ -212,7 +222,7 @@ def _build(
             "--no-compile",
             "--disable-pip-version-check",
             "--no-input",
-            *SEED_REQUIREMENTS,
+            *seed_requirements(wheels),
         ]
     )
     if not installed.ok:

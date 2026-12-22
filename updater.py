@@ -72,6 +72,7 @@ _DEFAULT_PATH: Any = object()
 
 # yt-dlp extras whose packages are optional: kept current *through the extra*
 # (so yt-dlp's own version caps apply) but only when the user installed them.
+# Each has a "pin-" twin that names exact versions, as "pin" does for "default".
 _OPTIONAL_YT_DLP_EXTRAS: dict[str, str] = {
     "curl-cffi": "curl_cffi",
     "deno": "deno",
@@ -79,6 +80,10 @@ _OPTIONAL_YT_DLP_EXTRAS: dict[str, str] = {
 }
 # The app's own optional packages: upgraded when present, never installed.
 _OPTIONAL_PACKAGES = ("Pillow",)
+
+# -P: "python -m" puts the current directory first on sys.path, and the app
+# may be started from a download folder where anybody can leave a pip.py.
+_PIP = (sys.executable, "-P", "-m", "pip")
 
 # A source-only release would run its build code during the check and try
 # to compile during the install. Without a wheel, pip keeps the installed
@@ -103,6 +108,15 @@ _PIP_ARGS = (
 # versions and exits 0, so this line is the only sign the check never reached
 # the index.
 _NETWORK_TROUBLE = "after connection broken by"
+# ... and these say why it is no use trying again: the machine is offline, or
+# the index did not even answer within pip's --timeout. A retry would only make
+# that start slower.
+_OFFLINE_RE = re.compile(
+    r"NameResolutionError|getaddrinfo failed|name resolution|Name or service not known"
+    r"|nodename nor servname|unreachable|No route to host|ConnectTimeoutError"
+)
+# What pip says when no set of versions meets the requirements.
+_UNRESOLVABLE_RE = re.compile(r"No matching distribution found|ResolutionImpossible")
 
 # The directory holding the app's modules: download.py sits next to this file
 # in a source checkout, a pip install (py-modules) and the Windows build's app\.
@@ -321,33 +335,40 @@ def canonical_name(name: str) -> str:
 
 
 def runtime_requirements(
-    version_of: VersionLookup = installed_version, nightly: bool | None = None
+    version_of: VersionLookup = installed_version,
+    nightly: bool | None = None,
+    pinned: bool = True,
 ) -> list[str]:
     """The requirement strings whose whole dependency tree gets upgraded.
 
-    *nightly* defaults to "the installed yt-dlp is a pre-release".
+    *nightly* defaults to "the installed yt-dlp is a pre-release". *pinned*
+    asks for the exact dependency versions the yt-dlp release was tested with.
     """
     extras = ["default"]
     extras += [extra for extra, dist in _OPTIONAL_YT_DLP_EXTRAS.items() if version_of(dist)]
+    if pinned:
+        extras += ["pin", *(f"pin-{extra}" for extra in extras[1:])]
     yt_dlp = f"yt-dlp[{','.join(extras)}]"
     current = version_of("yt-dlp")
     if nightly is None:
         nightly = current is not None and is_prerelease(current)
-    if current and nightly:
+    if current:
+        # The installed version is the floor: to meet a pin pip would rather
+        # go back to an older yt-dlp whose pins it can meet. (Without a local
+        # "+label", which ">=" does not allow.)
+        floor = current.split("+", 1)[0]
         # A specifier that names a pre-release lets pip consider
         # pre-releases for yt-dlp alone; --pre would pull alphas of urllib3,
         # requests and everything else. For a final release, .dev0 of the
         # same version is the lowest pre-release that is no downgrade.
-        yt_dlp += f">={current if is_prerelease(current) else current + '.dev0'}"
+        yt_dlp += f">={floor}{'.dev0' if nightly and not is_prerelease(floor) else ''}"
     return [yt_dlp, *(name for name in _OPTIONAL_PACKAGES if version_of(name))]
 
 
 def build_check_command(requirements: Sequence[str], report_path: str) -> list[str]:
     """pip resolving the newest versions of the whole tree, installing nothing."""
     return [
-        sys.executable,
-        "-m",
-        "pip",
+        *_PIP,
         "install",
         "--upgrade",
         # The default "only-if-needed" leaves dependencies alone whenever the
@@ -374,9 +395,7 @@ def build_install_command(
     exist only as a source release, built here the first time.
     """
     return [
-        sys.executable,
-        "-m",
-        "pip",
+        *_PIP,
         "install",
         "--no-deps",
         *([_WHEELS_ONLY] if wheels_only else []),
@@ -564,11 +583,7 @@ def _update(
     progress("Checking for updates\u2026", True)
     with tempfile.TemporaryDirectory(prefix="yt-downloader-update-") as tmp:
         report_path = os.path.join(tmp, "report.json")
-        cmd = build_check_command(runtime_requirements(version_of, nightly), report_path)
-        # Any connection failure already means "could not check", so stop
-        # there rather than wait for pip to fail on every package in turn.
-        check = runner(cmd, CHECK_TIMEOUT, cancel, lambda line: _NETWORK_TROUBLE in line)
-        log.add("check", cmd, check)
+        check = _check(report_path, nightly, cancel, runner, version_of, log)
         # A Skip that lands as pip exits cleanly still counts: the splash
         # already says it is skipping, and the install cannot be skipped.
         if check.cancelled or cancel.is_set():
@@ -609,6 +624,39 @@ def _update(
     return result
 
 
+def _check(
+    report_path: str,
+    nightly: bool,
+    cancel: threading.Event,
+    runner: Runner,
+    version_of: VersionLookup,
+    log: "_UpdateLog",
+) -> CommandResult:
+    """Resolve the newest versions into *report_path*. Tries again where that
+    can help: once after a dropped connection, and once without yt-dlp's pins
+    when they cannot be met (say, a pinned version has no wheel for this
+    machine). Newer dependencies than yt-dlp was tested with beat no updates.
+    """
+    pinned = retry = True
+    while True:
+        cmd = build_check_command(runtime_requirements(version_of, nightly, pinned), report_path)
+        # Any connection failure already means "could not check", so stop
+        # there rather than wait for pip to fail on every package in turn.
+        check = runner(cmd, CHECK_TIMEOUT, cancel, lambda line: _NETWORK_TROUBLE in line)
+        log.add("check", cmd, check)
+        if check.cancelled or cancel.is_set():
+            return check
+        if _NETWORK_TROUBLE in check.stderr:
+            # Before the pins: an unreachable index has "no matching" anything.
+            if not retry or _OFFLINE_RE.search(check.stderr):
+                return check
+            retry = False
+        elif not check.ok and pinned and _UNRESOLVABLE_RE.search(check.stderr):
+            pinned = False
+        else:
+            return check
+
+
 def _install(
     pins: list[tuple[str, str]],
     progress: Progress,
@@ -647,7 +695,7 @@ def _install(
         return UpdateResult(
             Outcome.BROKEN,
             "The update broke yt-dlp and could not be undone. "
-            'Run: python -m pip install -U "yt-dlp[default]"',
+            'Run: python -m pip install -U "yt-dlp[default,pin]"',
         )
     left = _yt_dlp_first(
         PackageChange(name, before[name], new)
@@ -684,7 +732,7 @@ def _restore(
 def _self_test(runner: Runner, log: "_UpdateLog") -> bool:
     """Import yt-dlp and build a YoutubeDL with the app's own options and its
     YouTube extractor in a fresh interpreter (see _self_test_script)."""
-    cmd = [sys.executable, "-c", _SELF_TEST]
+    cmd = [sys.executable, "-P", "-c", _SELF_TEST]
     result = runner(cmd, SELF_TEST_TIMEOUT, None)
     log.add("self-test", cmd, result)
     return result.ok

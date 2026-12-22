@@ -355,7 +355,7 @@ def _load_failure_advice(marker: str | None) -> str:
         )
     return (
         "A dependency failed to load. Reinstall the dependencies with:\n\n"
-        '    python -m pip install -U "yt-dlp[default]"'
+        '    python -m pip install -U "yt-dlp[default,pin]"'
     )
 
 

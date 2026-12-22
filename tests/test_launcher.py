@@ -335,7 +335,7 @@ class TestMain:
         _title, text, error = messages[0]
         assert error is True
         assert "No module named 'yt_dlp'" in text
-        assert 'pip install -U "yt-dlp[default]"' in text
+        assert 'pip install -U "yt-dlp[default,pin]"' in text
 
     def test_windows_app_that_cannot_load_repairs_itself_next_start(
         self,

@@ -219,7 +219,7 @@ class TestSetup:
         assert create[1] == "-I"
         assert create[-4:] == ["venv", "--clear", "--without-pip", str(venv)]
         assert install[0] == str(venv / "Scripts" / "python.exe")
-        assert install[1:4] == ["-m", "pip", "install"]
+        assert install[1:5] == ["-P", "-m", "pip", "install"]
         # Offline and from the bundle only, and never building from source.
         assert "--no-index" in install
         assert install[install.index("--find-links") + 1] == str(wheels)
@@ -321,12 +321,25 @@ class TestSetup:
         assert len(runtime.commands) == 1  # stopped before installing anything
         assert not (venv / bootstrap.MARKER).exists()
 
-    def test_seed_requirements_accept_a_nightly_yt_dlp(self) -> None:
-        # A plain "yt-dlp[default]" would reject a bundled nightly wheel.
-        assert any(
-            req.startswith("yt-dlp[default]>=") and "dev" in req
-            for req in bootstrap.SEED_REQUIREMENTS
-        )
+    @pytest.mark.parametrize(
+        ("deno_wheel", "yt_dlp"),
+        [
+            (None, "yt-dlp[default,pin]>=0.dev0"),  # Windows on ARM64: deno has no wheel
+            ("deno-2.9.9-py3-none-win_amd64.whl", "yt-dlp[default,pin,deno,pin-deno]>=0.dev0"),
+            ("denoiser-1.0-py3-none-any.whl", "yt-dlp[default,pin]>=0.dev0"),
+        ],
+    )
+    def test_installs_what_was_bundled(
+        self, tmp_path: pathlib.Path, deno_wheel: str | None, yt_dlp: str
+    ) -> None:
+        # Offline, asking for deno without its wheel would fail every first
+        # start; and without "dev", a bundled nightly yt-dlp would be refused.
+        wheels = make_wheels(tmp_path / "YT Downloader [portable]")
+        if deno_wheel:
+            (wheels / deno_wheel).write_bytes(b"PK")
+        runtime = FakeRuntime()
+        self.run(tmp_path, runtime, wheels=wheels)
+        assert runtime.commands[-1][-2:] == [yt_dlp, "Pillow"]
 
     def test_marker_is_written_only_after_pip_succeeds(self, tmp_path: pathlib.Path) -> None:
         venv, _wheels, _result = self.run(tmp_path, FakeRuntime())
