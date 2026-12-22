@@ -4,9 +4,12 @@ The build itself (copying, pip download, gcc, zip) is verified by running it;
 these cover the decisions inside it.
 """
 
+import hashlib
 import pathlib
 import sys
 import tomllib
+import zipfile
+from collections.abc import Callable
 
 import pytest
 
@@ -193,13 +196,167 @@ class TestSeedRequirement:
     @pytest.mark.parametrize(
         ("channel", "installed", "expected"),
         [
-            ("stable", "2026.9.16.232951.dev0", "yt-dlp[default]"),
-            ("nightly", "2026.8.19", "yt-dlp[default]>=0.dev0"),
+            ("stable", "2026.9.16.232951.dev0", "yt-dlp[default,pin,deno,pin-deno]"),
+            ("nightly", "2026.8.19", "yt-dlp[default,pin,deno,pin-deno]>=0.dev0"),
             # auto: whatever channel the venv doing the build follows
-            ("auto", "2026.9.16.232951.dev0", "yt-dlp[default]>=0.dev0"),
-            ("auto", "2026.8.19", "yt-dlp[default]"),
-            ("auto", None, "yt-dlp[default]"),
+            ("auto", "2026.9.16.232951.dev0", "yt-dlp[default,pin,deno,pin-deno]>=0.dev0"),
+            ("auto", "2026.8.19", "yt-dlp[default,pin,deno,pin-deno]"),
+            ("auto", None, "yt-dlp[default,pin,deno,pin-deno]"),
         ],
     )
     def test_channel(self, channel: str, installed: str | None, expected: str) -> None:
-        assert build_exe.seed_requirement(channel, installed) == expected
+        assert build_exe.seed_requirement(channel, installed, "win-amd64") == expected
+
+    @pytest.mark.parametrize("platform", ["win-arm64", "win32"])
+    def test_no_deno_where_it_has_no_wheel(self, platform: str) -> None:
+        # Asking for it there makes pip fall back to a yt-dlp too old to know
+        # the extra, or fail.
+        assert build_exe.seed_requirement("stable", None, platform) == "yt-dlp[default,pin]"
+
+
+class TestCheckWheels:
+    def test_deno_has_to_be_there_on_x64(self) -> None:
+        # pip only warns about an extra the yt-dlp it chose does not have.
+        with pytest.raises(SystemExit, match="Deno"):
+            build_exe.check_wheels(["yt_dlp-2026.12.12-py3-none-any.whl"], "win-amd64")
+
+    def test_deno_is_not_missed_elsewhere(self) -> None:
+        build_exe.check_wheels(["yt_dlp-2026.12.12-py3-none-any.whl"], "win-arm64")
+
+    def test_a_deno_wheel_satisfies_it(self) -> None:
+        build_exe.check_wheels(["deno-2.9.8-py3-none-win_amd64.whl"], "win-amd64")
+
+
+def make_ffmpeg_zip(path: pathlib.Path, *leave_out: str) -> bytes:
+    """A miniature of the ffmpeg release archive; returns its bytes."""
+    with zipfile.ZipFile(path, "w") as archive:
+        for name in (
+            "bin/ffmpeg.exe",
+            "bin/ffplay.exe",
+            "bin/ffprobe.exe",
+            "doc/ffmpeg.html",
+            "LICENSE",
+            "README.txt",
+        ):
+            if name not in leave_out:
+                archive.writestr(f"ffmpeg-9.1-essentials_build/{name}", f"the {name}")
+    return path.read_bytes()
+
+
+class Server:
+    """Stands in for the network: serves *content* and counts the requests."""
+
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+        self.urls: list[str] = []
+
+    def fetch(self, url: str, path: str) -> None:
+        self.urls.append(url)
+        pathlib.Path(path).write_bytes(self.content)
+
+
+URL = "https://example.com/builds/ffmpeg-9.1.zip"
+
+
+class TestVerifiedArchive:
+    def get(self, cache: pathlib.Path, content: bytes, fetch: Callable[[str, str], None]) -> str:
+        digest = hashlib.sha256(content).hexdigest()
+        return build_exe.verified_archive(URL, digest, str(cache), fetch=fetch)
+
+    def test_downloads_once(self, tmp_path: pathlib.Path) -> None:
+        server = Server(b"the archive")
+        cache = tmp_path / "downloads"
+        first = self.get(cache, b"the archive", server.fetch)
+        second = self.get(cache, b"the archive", server.fetch)
+        assert first == second == str(cache / "ffmpeg-9.1.zip")
+        assert pathlib.Path(first).read_bytes() == b"the archive"
+        assert server.urls == [URL]
+
+    @pytest.mark.parametrize("received", [b"something else", b"the arch", b""])
+    def test_anything_but_the_pinned_file_stops_the_build(
+        self, tmp_path: pathlib.Path, received: bytes
+    ) -> None:
+        with pytest.raises(SystemExit, match="SHA-256"):
+            self.get(tmp_path, b"the archive", Server(received).fetch)
+        assert list(tmp_path.iterdir()) == []  # nor is it there for the next build
+
+    def test_a_damaged_copy_is_downloaded_again(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "ffmpeg-9.1.zip").write_bytes(b"the arc")
+        path = self.get(tmp_path, b"the archive", Server(b"the archive").fetch)
+        assert pathlib.Path(path).read_bytes() == b"the archive"
+
+    def test_a_failed_download_stops_the_build(self, tmp_path: pathlib.Path) -> None:
+        def offline(url: str, path: str) -> None:
+            pathlib.Path(path).write_bytes(b"the")
+            raise OSError("connection reset")
+
+        with pytest.raises(SystemExit, match="connection reset"):
+            self.get(tmp_path, b"the archive", offline)
+        assert not (tmp_path / "ffmpeg-9.1.zip").exists()
+
+
+class TestUnpackFfmpeg:
+    def test_ships_the_two_programs_and_their_licence(self, tmp_path: pathlib.Path) -> None:
+        archive = tmp_path / "ffmpeg.zip"
+        make_ffmpeg_zip(archive)
+        build_exe.unpack_ffmpeg(str(archive), str(tmp_path / "bin"))
+        shipped = {path.name: path.read_text() for path in (tmp_path / "bin").iterdir()}
+        assert shipped == {
+            "ffmpeg.exe": "the bin/ffmpeg.exe",
+            "ffprobe.exe": "the bin/ffprobe.exe",
+            "FFMPEG-LICENSE.txt": "the LICENSE",
+        }
+
+    @pytest.mark.parametrize("missing", ["bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE"])
+    def test_an_archive_without_one_of_them_stops_the_build(
+        self, tmp_path: pathlib.Path, missing: str
+    ) -> None:
+        archive = tmp_path / "ffmpeg.zip"
+        make_ffmpeg_zip(archive, missing)
+        with pytest.raises(SystemExit, match=missing):
+            build_exe.unpack_ffmpeg(str(archive), str(tmp_path / "bin"))
+
+
+class TestAddFfmpeg:
+    def test_only_the_pinned_archive_is_shipped(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        content = make_ffmpeg_zip(tmp_path / "source.zip")
+        monkeypatch.setattr(build_exe, "FFMPEG_SHA256", hashlib.sha256(content).hexdigest())
+        monkeypatch.setattr(build_exe, "DOWNLOADS", str(tmp_path / "downloads"))
+        server = Server(content)
+        build_exe.add_ffmpeg(str(tmp_path / "bin"), "win-amd64", fetch=server.fetch)
+        assert server.urls == [build_exe.FFMPEG_URL]
+        assert (tmp_path / "bin" / "ffmpeg.exe").is_file()
+
+    def test_other_architectures_go_without_and_say_so(
+        self, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        server = Server(b"")
+        build_exe.add_ffmpeg(str(tmp_path / "bin"), "win-arm64", fetch=server.fetch)
+        assert server.urls == []
+        assert not (tmp_path / "bin").exists()
+        assert "not included" in capsys.readouterr().out
+
+
+class TestThirdPartyNotices:
+    def test_names_the_exact_ffmpeg_shipped(self) -> None:
+        # The GPL asks for the way to the source of this very build: a new pin
+        # has to come with a new notice.
+        notices = pathlib.Path(build_exe.NOTICES).read_text(encoding="utf-8")
+        assert f"FFmpeg {build_exe.FFMPEG_VERSION}" in notices
+        assert build_exe.FFMPEG_URL in notices
+        assert build_exe.FFMPEG_SHA256 in notices
+        assert build_exe.FFMPEG_LICENCE in notices
+        assert build_exe.FFMPEG_SOURCE_URL in notices
+
+
+class TestWriteChecksum:
+    def test_can_be_checked_with_sha256sum(self, tmp_path: pathlib.Path) -> None:
+        archive = tmp_path / "YT-Downloader-1.1.0-windows-x64.zip"
+        archive.write_bytes(b"the app")
+        digest = hashlib.sha256(b"the app").hexdigest()
+        assert build_exe.write_checksum(str(archive)) == digest
+        # Bytes: sha256sum on Linux takes a CR for a part of the file's name.
+        written = (tmp_path / f"{archive.name}.sha256").read_bytes()
+        assert written == f"{digest}  {archive.name}\n".encode()
