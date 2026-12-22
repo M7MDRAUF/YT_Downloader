@@ -11,12 +11,13 @@ A clean, dark-themed desktop GUI for downloading YouTube videos and playlists �
 
 - **Quality presets** — Best Quality, Best MP4, 1080p, 720p, 480p, or Audio Only (MP3); see [Quality](#quality)
 - **Whole playlists and channels** — However long they are. Only a YouTube Mix, which never ends, stops after 200 videos. A private or deleted video does not stop the rest
+- **Live streams** — Recorded from the moment you start, until the stream ends or you stop it; see [Live streams](#live-streams)
 - **A result for every video** — Saved, already there, unavailable or failed, and why. **Retry failed** runs only what failed
 - **SponsorBlock** — Cuts sponsor segments, self-promotion and interaction reminders out of new downloads
 - **Subtitles** — English and Arabic, regional ones such as `en-US` included. Where a video has none in a language, YouTube's automatic captions or its translation are taken
 - **YouTube sign-in, if you want** — For videos that need one, the app can use the sign-in of your browser. Off by default; [read this first](SECURITY.md#it-can-use-your-browsers-youtube-sign-in-if-you-let-it)
 - **Download history** — Your last 50 entries, which can be exported as CSV
-- **Cancel** — At any moment. What is finished stays
+- **Cancel** — At any moment. What is finished stays, and so does the recording of a live stream
 - **Keeps yt-dlp current** — Every start of the window updates yt-dlp and what it depends on, so a YouTube change that breaks downloads is usually fixed by restarting the app
 
 ## Requirements
@@ -74,7 +75,7 @@ of these packages that the yt-dlp team tested.
 ### Quality tools
 
 For working on the code, also run `pip install -r requirements-dev.txt`.
-[CONTRIBUTING.md](CONTRIBUTING.md) has the details.
+[CONTRIBUTING.md](https://github.com/M7MDRAUF/YT_Downloader/blob/main/CONTRIBUTING.md) has the details.
 
 | Command | What it does |
 |---|---|
@@ -96,10 +97,10 @@ For working on the code, also run `pip install -r requirements-dev.txt`.
 python gui.py
 ```
 
-Paste one or more links and press Enter. If a link leads to a playlist or a
-channel, the app asks before it downloads all of it, unless **Download
-Playlist** is ticked. A link to a video that was opened from a playlist
-downloads only that video.
+Paste one or more links and press Enter. If a link leads to a playlist, the app
+asks before it downloads all of it, unless **Download Playlist** is ticked. For a
+channel it always asks, because some have thousands of videos. A link to a video
+that was opened from a playlist downloads only that video.
 
 After a run, finished links leave the box. Those that failed stay, and **Retry
 failed** runs them again; of a playlist, only the videos that failed.
@@ -132,14 +133,32 @@ failed** runs them again; of a playlist, only the videos that failed.
 | | |
 |---|---|
 | Video | `Title [video id] 1080p.mp4`, or `.mkv` |
+| Best MP4, if it is H.264 | `Title [video id] 1080p H264.mp4`, so that it can be beside the one of Best Quality |
 | MP3 | `Title [video id].mp3` |
 | Subtitles | The same name with the language, such as `Title [video id] 1080p.en.srt` |
+| Recording of a live stream | `Title <date and time> [video id] 1080p live.mp4`, or `.mkv`; as an MP3, `Title <date and time> [video id] live.mp3` |
 
 A video whose file is there already is not downloaded again, nor are sponsor
 segments cut out of it: to have that done, delete the file first.
 
 Versions before 1.1.0 used only `Title.mp4`. The app does not recognise those
 files: it downloads such a video again, beside the old one.
+
+#### Live streams
+
+A link to a live stream is recorded from that moment on, until the stream ends
+or you press **Cancel** (Ctrl+C for the command). Stopping keeps the recording,
+and so does closing the window. An MP3 is made after that; if there is no time
+for it, or it fails, the recording stays as it is.
+
+- A recording never replaces another one. If its name is taken, it gets a
+  number: `1080p live (2)`.
+- When a recording ends by itself, the app cannot tell whether the stream was
+  over or the connection was lost, and says so. Look at the end of it.
+- After a crash or a power cut, what was recorded is in a file whose name ends
+  in `.part`. The app does not rename it. Take the `.part` off the name to play
+  it; the player of Windows may refuse it.
+- Sponsor segments are not cut out of a recording.
 
 #### Automatic updates on startup
 
@@ -165,7 +184,8 @@ requests 2.34.2 and 2 more*.
   computer to itself. If that fails, the previous versions come back, from
   copies on your computer or else from PyPI.
 - **It is not tried again** either: such a release is held back until there is a
-  newer one, while the other packages are still updated.
+  newer one, or a new version of the app, which tries it once more. The other
+  packages are still updated.
 - **An interrupted installation is repaired.** If the power goes off half-way,
   the next start checks what is there and restores the previous versions.
 - **Wheels only.** A release without a ready-made package for your computer is
@@ -217,7 +237,7 @@ python download.py "https://youtu.be/VIDEO_ID" -o ~/Videos -f 1080p --subtitles
 | `0` | Nothing failed. Videos that were already there, or that are unavailable in a playlist, are no failure |
 | `1` | Something failed, or the download could not start |
 | `2` | An option is wrong |
-| `130` | Cancelled with Ctrl+C |
+| `130` | Cancelled with Ctrl+C. Stopping the recording of a live stream that way is a success: `0` |
 
 The command does not update yt-dlp; only the GUI does. To do it by hand:
 
@@ -316,7 +336,7 @@ python windows/check_build.py "dist/YT-Downloader-1.1.0-windows-x64.zip"
 ```
 
 Releases are built the same way by
-[a workflow](.github/workflows/release.yml), for every tag `v<version>`. It
+[a workflow](https://github.com/M7MDRAUF/YT_Downloader/blob/main/.github/workflows/release.yml), for every tag `v<version>`. It
 leaves a draft on GitHub, for a person to publish.
 
 ## Project Structure
@@ -384,7 +404,7 @@ The command does not use them.
 | `format`      | `best`                         | Quality preset, as for `--format`  |
 | `subtitles`   | `false`                        | Download subtitles                 |
 | `sponsorblock`| `false`                        | Cut out sponsor segments           |
-| `playlist`    | `false`                        | Download whole playlists without asking |
+| `playlist`    | `false`                        | Download whole playlists without asking; a channel is always a question |
 | `prefer_direct_formats` | `false`              | Prefer direct HTTP formats between otherwise equal ones |
 | `use_cookies` | `false`                        | Use the browser's YouTube sign-in  |
 | `auto_update` | `true`                         | Update yt-dlp and its dependencies when the GUI starts |
@@ -407,11 +427,12 @@ it is worth understanding. See [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). All checks in
-[the CI workflow](.github/workflows/ci.yml) must pass, and coverage must not
-regress.
+See [CONTRIBUTING.md](https://github.com/M7MDRAUF/YT_Downloader/blob/main/CONTRIBUTING.md).
+All checks in
+[the CI workflow](https://github.com/M7MDRAUF/YT_Downloader/blob/main/.github/workflows/ci.yml)
+must pass, and coverage must not regress.
 
 ## License
 
 [MIT](LICENSE). The Windows app also contains software of others; see
-[THIRD-PARTY-NOTICES.txt](windows/THIRD-PARTY-NOTICES.txt).
+[THIRD-PARTY-NOTICES.txt](https://github.com/M7MDRAUF/YT_Downloader/blob/main/windows/THIRD-PARTY-NOTICES.txt).

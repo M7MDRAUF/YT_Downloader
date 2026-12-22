@@ -172,8 +172,8 @@ hash of the video's ID, and not the ID itself.
 - **What it brings:** Python, the ffmpeg build of
   [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), whose SHA-256 is fixed in
   `windows/build_exe.py`, and Deno as a wheel from PyPI.
-  [THIRD-PARTY-NOTICES.txt](windows/THIRD-PARTY-NOTICES.txt) has the versions
-  and licences.
+  [THIRD-PARTY-NOTICES.txt](https://github.com/M7MDRAUF/YT_Downloader/blob/main/windows/THIRD-PARTY-NOTICES.txt),
+  which is in the app's folder too, has the versions and licences.
 - **Python and ffmpeg change only with a new version of the app.** Deno is
   updated together with yt-dlp, but a security hole in the other two stays open
   until you install a newer app. ffmpeg reads files that come from YouTube.

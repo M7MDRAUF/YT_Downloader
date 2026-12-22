@@ -14,7 +14,7 @@
 - Run the GUI with `python gui.py`.
 - Run the CLI with `python download.py <url>`.
 - Quality toolchain (all configured in `pyproject.toml`, all must stay green):
-  - `pytest tests/` — tests without a display or the internet, about two minutes; `pytest tests/ --cov=. --cov-report=term-missing` for coverage.
+  - `pytest tests/` — tests without a display or the internet, a few minutes; `pytest tests/ --cov=. --cov-report=term-missing` for coverage.
   - `ruff check .` and `ruff format --check .` — lint and formatting.
   - `mypy config.py download.py engine.py gui.py launcher.py theme.py updater.py version.py windows tests gui_tests` — type checking.
   - `pytest gui_tests` — real-window GUI tests; need a display and their own pytest process (`xvfb-run -a` on headless Linux).
@@ -31,7 +31,7 @@
 
 ## Tkinter And Threading
 - Treat tkinter as main-thread only. Read widget state on the main thread before starting worker threads, and route background-thread UI updates through `_safe_after()` in [gui.py](../gui.py).
-- Cancelling lives in [engine.py](../engine.py): it checks the cancel event before every request, with every block of data and before every post-processing step, and raises `DownloadCancelled`, never `DownloadError`, which yt-dlp skips over. Keep it working in all of these places.
+- Cancelling lives in [engine.py](../engine.py): it checks the cancel event before every request, with every block of data and before every post-processing step, and raises `DownloadCancelled`, never `DownloadError`, which yt-dlp skips over. Keep it working in all of these places. Only the recording of a live stream is kept: a cancel ends it (`_record()`), and then the video is seen through.
 - Do not remove `_track_child_processes()` in [gui.py](../gui.py) without an equivalent cleanup path; it prevents orphan ffmpeg processes when cancelling or closing the app.
 
 ## Safety Checks

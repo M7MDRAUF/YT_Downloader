@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Tried on Windows 11 (x64), and on YouTube itself with one public video and no
 sign-in: MP4, MP3, English and Arabic subtitles. The Windows app was built and
-passed its first-start check on the same computer. **Not tried yet:** macOS,
-Windows on ARM64, the sign-in with a real account, a screen that is really set to
-more than 100%, and this version's workflows on GitHub, a release included.
+passed its first-start check on the same computer. On Linux only the tests of
+whole downloads ran, in WSL with Python 3.14. **Not tried yet:** the window on
+Linux, macOS, Windows on ARM64, the sign-in with a real account, a screen that is
+really set to more than 100%, and this version's workflows on GitHub, a release
+included.
 
 ### Added
 
@@ -24,8 +26,9 @@ more than 100%, and this version's workflows on GitHub, a release included.
   next start rebuilds it.
 - **yt-dlp updates itself** each time the window opens, together with everything
   it depends on, at the versions the yt-dlp team tested. The check and the
-  download can be skipped. An update that does not work is undone and held back,
-  and one that was interrupted is repaired at the next start. A checkbox,
+  download can be skipped. An update that does not work is undone and held back
+  until there is a newer one. A new version of the app tries it once more. An
+  update that was interrupted is repaired at the next start. A checkbox,
   `--no-update` or `YT_DOWNLOADER_NO_UPDATE=1` switches updates off.
 - **A line in the window when there is a newer version of the app.** It asks
   GitHub once a day at most, and not when updates are off. The window also shows
@@ -33,13 +36,20 @@ more than 100%, and this version's workflows on GitHub, a release included.
 - **A result for every video**: saved, already there, unavailable or failed, with
   the reason. The history names each video that a playlist is missing.
 - **Retry failed** runs only what failed; of a playlist, only those videos.
-- **Best MP4** (`-f mp4`), for players that cannot show an MKV.
+- **Live streams are recorded** until they end or you press Cancel. Stopping keeps
+  the recording, and so does closing the window. It has "live" in its name, and
+  no recording replaces another. When one ends by itself, the app cannot tell a
+  finished stream from a lost connection, and says so. After a crash or a power
+  cut the recording is left as a `.part` file.
+- **Best MP4** (`-f mp4`), for players that cannot show an MKV. If it is H.264, it
+  is saved as `Title [video id] 1080p H264.mp4`, beside the file of Best Quality.
 - **An option to use your browser's YouTube sign-in**, for videos that need one.
   It is off. If YouTube asks for a sign-in, the window asks you. On Windows it
   works with Firefox only. Read [SECURITY.md](SECURITY.md) first: YouTube can ban
   an account for it.
-- **A question before a whole playlist or channel is downloaded**, if you did not
-  tick *Download Playlist*. The command stops and names `--playlist`.
+- **A question before a whole playlist is downloaded**, if you did not tick
+  *Download Playlist*, and before a channel is downloaded in any case. The command
+  refuses both without `--playlist`.
 - **What is missing is named.** Without ffmpeg or Deno, the window says so when
   it opens, and how to install it.
 - **Options for the command:** `-o`, `-f`, `--subtitles`, `--sponsorblock`,

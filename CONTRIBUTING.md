@@ -15,8 +15,9 @@ pip install -r requirements-dev.txt pre-commit
 pre-commit install
 ```
 
-You also need `ffmpeg` for real downloads, and for the few tests that convert
-real media; without it they skip themselves. `Pillow` (thumbnails) and `deno`
+You also need `ffmpeg` for real downloads. The tests that convert real media or
+record a live stream need it with `ffprobe`; without `ffmpeg` they skip
+themselves, also in CI. `Pillow` (thumbnails) and `deno`
 (JS runtime) **must stay optional** in the code: what assumes that either is
 there will be rejected.
 
@@ -83,10 +84,10 @@ Module ownership is deliberate — please keep it.
   too.
 - **`engine.py`** owns the download itself. The window and the command both call
   `download_url()`, which never raises and returns a result for every video. It
-  calls a video saved only after looking at the finished file. Cancelling, error
-  messages for people and the summary line are here too. It replaces some
-  methods of yt-dlp's `YoutubeDL`: a new one has to be added to `_REPLACED`, so
-  that `self_test()` notices when yt-dlp renames it.
+  calls a video saved only after looking at the finished file. Cancelling,
+  recording live streams, error messages for people and the summary line are here
+  too. It replaces some methods of yt-dlp's `YoutubeDL`: a new one has to be added
+  to `_REPLACED`, so that `self_test()` notices when yt-dlp renames it.
 - **`gui.py`** owns UI state, worker threads, and the history UI.
 - **`config.py`** owns platform-specific data locations and atomic JSON writes.
 - **`launcher.py`** owns start-up: the single-instance lock, the update splash,
@@ -113,7 +114,8 @@ Module ownership is deliberate — please keep it.
 
 **A new module** has to be named in `pyproject.toml` (`py-modules` and vulture's
 `paths`), in `APP_MODULES` in `windows/build_exe.py`, and in the mypy commands
-of `ci.yml` and `.pre-commit-config.yaml`.
+of `ci.yml` and `.pre-commit-config.yaml`. Tests compare some of these lists, but
+not all.
 
 **Nothing may import yt-dlp — or any other third-party package — before the
 update has finished.** `launcher.py`, `updater.py`, `theme.py`, `config.py` and
@@ -137,15 +139,20 @@ then raises `DownloadCancelled`. Not `DownloadError`: yt-dlp takes that for a
 segment or a video it can leave out, and goes on. New code that waits or works
 for long has to look at the event too.
 
+A live stream is the exception, since a cancel is the only way to end it and must
+not lose it. `_record()` then asks ffmpeg to finish its file and ends it after 3
+seconds if it does not. From there on the event is ignored until that video is
+done, so that the recording can still be mended or become an MP3.
+
 An ffmpeg or Deno that is running cannot look at an event. `_stop_worker()` in
-`gui.py` ends those that `_track_child_processes()` has recorded. Do not remove
-that context manager without an equivalent: it is what stops orphaned ffmpeg
-processes, and the try/finally it replaced caused a bug that permanently
-disabled the app.
+`gui.py` calls `terminate()` on those that `_track_child_processes()` keeps; the
+ffmpeg that records takes that as a request to finish. Do not remove that context
+manager without an equivalent: it is what stops orphaned ffmpeg processes, and the
+try/finally it replaced caused a bug that permanently disabled the app.
 
 ## Testing
 
-`tests/` has some 1,170 tests and takes about two minutes. They never use the
+`tests/` has some 1,200 tests and takes a few minutes. They never use the
 internet and must stay that way, and never open the developer's real browsers:
 `tests/conftest.py` fails a test that tries to read cookies. For a browser that
 is signed in, use the `browsers` fixture, which stands in for all of them.

@@ -15,10 +15,15 @@ count as a failure of the playlist.
 single link that is private counts as failed too, since nothing came of it.
 
 **Playlist**: a list of videos with an end. A channel, or one tab of it, is
-treated as one.
+treated as one, but the window asks before it downloads a channel even when
+playlists are switched on.
 
 **Mix**: a list that YouTube makes up while it is being read (`list=RD...`). It
 has no end, so the app stops after the first 200 videos.
+
+**Recording**: what was saved of a live stream, from the start of the download
+until the stream ended or the user stopped it. It counts as saved, although it is
+not the whole video, and has "live" in its name.
 
 **Queue**: the links in the URL box, downloaded one after the other in one run.
 
@@ -26,7 +31,8 @@ has no end, so the app stops after the first 200 videos.
 which the app installs by itself when it starts. The app stays the same.
 
 **Held back**: a dependency update that failed its self-test after installing.
-The app has undone it and waits for a newer one.
+The app has undone it and waits for a newer one. A new version of the app tries
+it once more.
 
 **New version**: a newer release of the app itself, to be downloaded by the
 user.
