@@ -6,9 +6,12 @@ What the window and the command make of it is in tests/test_journeys.py.
 
 import dataclasses
 import errno
+import gc
 import importlib.util
 import os
 import pathlib
+import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -446,6 +449,14 @@ def _convert(_self: Any, info: dict[str, Any]) -> tuple[list[str], dict[str, Any
     return [str(source)], info
 
 
+def _copy(_self: Any, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """The same, with an "MP3" that shows what it was made from."""
+    source = pathlib.Path(info["filepath"])
+    info["filepath"] = str(source.with_suffix(".mp3"))
+    shutil.copyfile(source, info["filepath"])
+    return [str(source)], info
+
+
 class TestFileNames:
     @pytest.mark.parametrize(
         ("info", "tag"),
@@ -522,8 +533,8 @@ class TestMp3:
         video, mp3 = self._done(tube, tmp_path, out)
         whole = mp3.read_bytes()
         mp3.unlink()
-        (out / f"Song [{video.id}].source.mp3").write_bytes(whole[: len(whole) // 2])
-        (out / f"Song [{video.id}].source.m4a").write_bytes(real_sound(tmp_path, 440))
+        (out / f"Song [{video.id}].source-0.mp3").write_bytes(whole[: len(whole) // 2])
+        (out / f"Song [{video.id}].source-0.m4a").write_bytes(real_sound(tmp_path, 440))
         report = fetch(video.url, out, format_preset="audio")
         assert statuses(report) == [SAVED]
         assert files(out) == [mp3.name]
@@ -556,6 +567,46 @@ class TestMp3:
         report = fetch(video.url, out, format_preset="audio")
         assert statuses(report) == [PRESENT]
         assert (mp3.read_bytes(), other.read_bytes()) == (b"converted", b"the user's own")
+
+    def test_another_sound_does_not_continue_the_first(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Cancelled halfway; by the next run YouTube offers another format.
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _copy)
+        first, second = (
+            audio_only(name, random.Random(name).randbytes(size))
+            for name, size in (("first", 1_000_000), ("second", 900_000))
+        )
+        video, cancel = tube.video("Song", first), threading.Event()
+        video.media[0].hold(cancel.set, after=600_000)
+        assert fetch(video.url, out, format_preset="audio", cancel=cancel).cancelled
+        (other,) = tube.video("Other", second).formats
+        video.formats[:] = [{**other, "format_id": "other"}]
+        report = fetch(video.url, out, format_preset="audio")
+        assert statuses(report) == [SAVED]
+        mp3 = pathlib.Path(report.items[0].path)
+        assert mp3.name == f"Song [{video.id}].mp3"
+        assert tube.names({mp3.name: mp3.read_bytes()}) == ["second"]
+
+    def test_the_sound_of_a_video_gets_no_resolution(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Where YouTube has no separate sound. The subtitles go by the MP3.
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _convert)
+        video = tube.video("Song", progressive("both"), subtitles={"en": "english"})
+        report = fetch(video.url, out, format_preset="audio", subtitles=True)
+        assert statuses(report) == [SAVED]
+        assert files(out) == [f"Song [{video.id}].en.srt", f"Song [{video.id}].mp3"]
+
+    def test_a_percent_sign_in_the_folder(
+        self, tube: Tube, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", _convert)
+        folder = tmp_path / "100%(id)s music"
+        video = tube.video("Song", audio_only("sound", b"sound"))
+        assert statuses(fetch(video.url, folder, format_preset="audio")) == [SAVED]
+        assert files(folder) == [f"Song [{video.id}].mp3"]
+        assert files(tmp_path) == [folder.name]  # nor was it made anywhere else
 
     def test_new_subtitles_get_the_name_of_the_mp3(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -605,7 +656,7 @@ class TestMp3:
         video = tube.video("Song", audio_only("sound", b"sound"))
         report = fetch(video.url, out, format_preset="audio", events=events, cancel=cancel)
         assert report.cancelled
-        assert files(out) == [f"Song [{video.id}].source.m4a"]  # which the retry converts
+        assert files(out) == [f"Song [{video.id}].source-0.m4a"]  # which the retry converts
 
     @needs_ffmpeg
     def test_a_cancel_after_the_conversion_keeps_it(
@@ -738,12 +789,68 @@ class TestHoldingFilesOpen:
         assert [stream.closed for stream in streams] == [False]
         streams[0].close()
 
+    def test_another_thread_collecting_garbage_is_waited_for(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Python's collect() does nothing then, and returns at once.
+        real, busy = gc.collect, [1, 2]
+        monkeypatch.setattr(engine.gc, "collect", lambda: 0 if busy and busy.pop() else real())
+        video, cancel = tube.video("Stream", hls("whole", segments=12)), threading.Event()
+        video.segments[6].hold(cancel.set)
+        assert fetch(video.url, out, cancel=cancel).cancelled
+        assert files(out) == []
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps open files")
+    def test_but_not_for_long(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(engine.gc, "collect", lambda: 0)
+        video, cancel = tube.video("Stream", hls("whole", segments=12)), threading.Event()
+        video.segments[6].hold(cancel.set)
+        report = fetch(video.url, out, cancel=cancel)
+        assert report.cancelled
+        assert len(files(out)) >= 2  # what the next download deletes before it starts
+        monkeypatch.undo()
+        gc.collect()
+        assert statuses(fetch(video.url, out)) == [SAVED]
+        assert len(files(out)) == 1
+
 
 class TestVirusScanner:
+    @pytest.fixture(autouse=True)
+    def pauses(self, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        """How long the app and yt-dlp have waited; here they do not."""
+        pauses: list[float] = []
+        monkeypatch.setattr(time, "sleep", pauses.append)
+        return pauses
+
+    def test_one_reading_the_finished_video_does_not_fail_it(
+        self,
+        tube: Tube,
+        out: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        pauses: list[float],
+    ) -> None:
+        # yt-dlp's own four attempts are over within a hundredth of a second.
+        real, refusals = os.replace, [1, 2, 3, 4, 5]
+
+        def replace(source: Any, target: Any) -> None:
+            if str(source).endswith(".part") and refusals:
+                refusals.pop()
+                raise PermissionError(13, "in use")
+            real(source, target)
+
+        monkeypatch.setattr(os, "replace", replace)
+        video = tube.video("Intro", progressive("first"))
+        report = fetch(video.url, out)
+        assert statuses(report) == [SAVED], report.items[0].reason
+        assert report.items[0].warnings == ()
+        assert 1 < sum(pauses) < 5
+
     def test_one_reading_a_segment_does_not_fail_the_video(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        real, refusals = os.remove, [1, 2, 3, 4]  # as often as yt-dlp tries
+        real, refusals = os.remove, [True] * 7  # as often as yt-dlp tries
 
         def remove(path: Any, **kwargs: Any) -> None:
             if str(path).endswith("-Frag3") and refusals:
@@ -1541,6 +1648,12 @@ class TestSelfTest:
         with pytest.raises(RuntimeError, match="no_such_method"):
             engine.self_test()
 
+    def test_a_place_for_the_sign_in_that_is_gone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The cookies would be set on a name that yt-dlp no longer reads.
+        monkeypatch.delattr(yt_dlp.YoutubeDL, "cookiejar")
+        with pytest.raises(RuntimeError, match="no longer has cookiejar"):
+            engine.self_test()
+
     def test_a_download_without_a_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", lambda *_a, **_k: (True, True))
         with pytest.raises(RuntimeError, match="without a file"):
@@ -1553,14 +1666,14 @@ class TestSelfTest:
         refused: list[Any] = []
 
         def replace(source: Any, target: Any) -> None:
-            if str(source).endswith(".part") and len(refused) < 8:
+            if str(source).endswith(".part") and len(refused) < 14:
                 refused.append(source)
                 raise PermissionError(13, "in use")
             real(source, target)
 
         monkeypatch.setattr(os, "replace", replace)
         engine.self_test()
-        assert len(refused) == 8
+        assert len(refused) == 14
 
     def test_it_gives_up_after_three_attempts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attempts: list[str] = []

@@ -45,7 +45,6 @@ from yt_dlp.utils import (
 
 from download import (
     MIX_LIMIT,
-    MP3_SOURCE,
     SIGN_IN_OPTION,
     SUBTITLE_LANGUAGES,
     SignIn,
@@ -283,18 +282,13 @@ def _has_content(path: str) -> bool:
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
-def _mp3_from(source: str) -> str:
-    """The finished MP3 for *source*, the audio it is made from.
-
-    ffmpeg writes to the name it is given from the start, so a conversion that
-    was cut off leaves an MP3 as well. That one still has the name of the
-    source: only a complete MP3 ever gets this name.
-    """
-    return os.path.splitext(source)[0].removesuffix(MP3_SOURCE) + ".mp3"
-
-
 def _patiently(action: Callable[[], None]) -> None:
-    """Do *action* on a file, giving a virus scanner time to let go of it."""
+    """Do *action* on a file, giving whoever has it open time to let go of it.
+
+    That can be a virus scanner, or a cancelled download of our own (see
+    ``_drop_pieces``) while another thread is collecting garbage: collect()
+    then does nothing.
+    """
     for pause in (0.05, 0.2, 0.5):
         try:
             action()
@@ -303,6 +297,7 @@ def _patiently(action: Callable[[], None]) -> None:
             raise
         except OSError:
             time.sleep(pause)
+            gc.collect()
     action()
 
 
@@ -626,7 +621,12 @@ class EngineYDL(yt_dlp.YoutubeDL):
 
         info_dict["quality_tag"] = quality_tag(info_dict)
         planned = self.prepare_filename(info_dict) or ""
-        final = _mp3_from(planned) if self._to_mp3 else planned
+        final = planned
+        if self._to_mp3:
+            # The name the subtitles go by. ffmpeg writes to the one it is given
+            # from the start, so an MP3 gets this one only when it is complete.
+            base = self.prepare_filename(info_dict, "subtitle") or ""
+            final = os.path.splitext(base)[0] + ".mp3"
         self._let_go()  # of the video before this one
         self._release = _claim(final)
         if self._release is None:
@@ -978,7 +978,9 @@ def self_test() -> None:
     Python can do that (a firewall, a full disk) yt-dlp is not to blame, and
     the test is left out.
     """
-    gone = [name for name in _REPLACED if not callable(getattr(yt_dlp.YoutubeDL, name, None))]
+    # The sign-in is put in the place of "cookiejar", which is no method.
+    used = (*_REPLACED, "cookiejar")
+    gone = [name for name in used if not hasattr(yt_dlp.YoutubeDL, name)]
     if gone:
         raise RuntimeError(f"yt-dlp no longer has {', '.join(gone)}")
 
