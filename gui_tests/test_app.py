@@ -17,7 +17,8 @@ import launcher
 import updater
 from engine import ItemResult, ItemStatus, UrlReport
 from gui_tests.helpers import cut_off, find_widget
-from tests.media import hls, local_tube, progressive
+from tests.helpers import SIGNED_IN, FakeBrowsers
+from tests.media import AGE_CHECK, hls, local_tube, progressive
 from theme import TXT_ERROR, TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
 from version import __version__
@@ -216,7 +217,8 @@ class TestEveryButtonCanBeSeen:
         app._show_speed_eta()
         app._set_status("Downloading 1 / 2 URLs \u2014 42%", "loading")
         assert cut_off(app) == []
-        app._display_thumbnail(_picture("JPEG"), "A title " * 20)
+        if gui._ensure_pil():  # which is optional
+            app._display_thumbnail(_picture("JPEG"), "A title " * 20)
         assert cut_off(app) == []
         app._reset_ui()
         app._on_finished(
@@ -573,6 +575,46 @@ class TestADownload:
             assert app._get_urls() == []
             files = {path.name: path.read_bytes() for path in out.iterdir()}
             assert tube.names(files) == ["first", "second"]
+
+    def test_a_yes_to_the_sign_in_runs_it_again(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        # The question comes when the first run is over and the window is free.
+        busy: list[bool] = []
+
+        def askyesno(_title: str, _text: str) -> bool:
+            busy.append(window._download_active)
+            return True
+
+        monkeypatch.setattr(gui.messagebox, "askyesno", askyesno)
+        monkeypatch.setattr(gui, "has_ffmpeg", lambda: True)
+        browsers = FakeBrowsers(firefox=SIGNED_IN)
+        monkeypatch.setattr("yt_dlp.cookies.extract_cookies_from_browser", browsers)
+        window = app = make_app(None)
+        app.dir_var.set(str(tmp_path / "videos"))
+        deadline = time.monotonic() + 20
+
+        def leave_when_saved() -> None:
+            if app.status_var.get().startswith("Download complete"):
+                app.quit()
+            elif time.monotonic() < deadline:
+                app.after(20, leave_when_saved)
+            else:
+                app.quit()
+
+        with local_tube() as tube:
+            video = tube.video("Intro", progressive("first"), sign_in=AGE_CHECK)
+            app.url_text.insert("1.0", video.url)
+            app.after(0, app._start_download)
+            app.after(50, leave_when_saved)
+            app.mainloop()
+        assert app.status_var.get().startswith("Download complete")
+        assert busy == [False]
+        assert app.cookies_var.get() is True
+        assert browsers.opened == ["firefox"]
 
 
 class TestLauncherHandsOverToTheWindow:
