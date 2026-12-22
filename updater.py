@@ -48,6 +48,7 @@ from enum import StrEnum
 from typing import IO, Any, Protocol
 
 from config import DATA_DIR, atomic_write_json
+from version import __version__
 
 DISABLE_FLAG = "--no-update"
 DISABLE_ENV = "YT_DOWNLOADER_NO_UPDATE"
@@ -632,6 +633,15 @@ class _State:
         self.data = dict(self._saved)
 
 
+def _held_back(state: Mapping[str, Any]) -> Any:
+    """The versions that failed their self-test, unless another version of the
+    app tested them: it may have passed an option that this one does not."""
+    held_back = state.get("held_back")
+    if isinstance(held_back, dict):
+        return held_back.get("pins") if held_back.get("app_version") == __version__ else None
+    return held_back  # just the versions: written before the app's was recorded
+
+
 def _follows_nightly(current: str | None, state: Mapping[str, Any]) -> bool:
     """Whether yt-dlp is on the nightly channel.
 
@@ -688,7 +698,7 @@ def _update(
             pins = parse_report(f.read())
 
         attempt = sorted([canonical_name(name), version] for name, version in pins)
-        if pins and state.data.get("held_back") == attempt:
+        if pins and _held_back(state.data) == attempt:
             # The same versions failed their self-test last time; installing,
             # rolling back and testing twice again on every start helps nobody.
             shown = _summarise([f"{name} {version}" for name, version in pins], 3)
@@ -714,7 +724,7 @@ def _update(
     # back: an install that failed (a locked file, the network) may work
     # next time.
     if result.outcome in (Outcome.ROLLED_BACK, Outcome.BROKEN):
-        state.data["held_back"] = attempt
+        state.data["held_back"] = {"app_version": __version__, "pins": attempt}
     else:
         state.data.pop("held_back", None)
     now = version_of("yt-dlp")

@@ -982,6 +982,23 @@ class TestBrokenUpdateIsNotRetried:
         assert result.outcome is Outcome.UPDATED
         assert pip.installed == {"yt-dlp": "2026.8.20"}
 
+    def test_a_new_version_of_the_app_tries_it_again(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # What failed may have been an option of the app that it no longer passes.
+        state = str(tmp_path / "state.json")
+        pip = self._broken_once(state)
+        pip.broken.clear()
+        monkeypatch.setattr(updater, "__version__", "99.0")
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+    def test_a_record_without_the_app_s_version_still_counts(self, tmp_path: pathlib.Path) -> None:
+        # A plain list, as it was written before the version was recorded.
+        state = tmp_path / "state.json"
+        state.write_text('{"held_back": [["yt-dlp", "2026.8.19"]]}', encoding="utf-8")
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.HELD_BACK
+
     def test_a_failed_install_is_retried(self, tmp_path: pathlib.Path) -> None:
         # Unlike a broken release, a locked file is usually gone next time.
         state = str(tmp_path / "state.json")
