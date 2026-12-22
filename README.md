@@ -136,7 +136,7 @@ failed** runs them again; of a playlist, only the videos that failed.
 | Best MP4, if it is H.264 | `Title [video id] 1080p H264.mp4`, so that it can be beside the one of Best Quality |
 | MP3 | `Title [video id].mp3` |
 | Subtitles | The same name with the language, such as `Title [video id] 1080p.en.srt` |
-| Recording of a live stream | `Title <date and time> [video id] 1080p live.mp4`, or `.mkv`; as an MP3, `Title <date and time> [video id] live.mp3` |
+| Recording of a live stream | `Title <date and time> [video id] 1080p live.mp4`; as an MP3, `Title <date and time> [video id] live.mp3` |
 
 A video whose file is there already is not downloaded again, nor are sponsor
 segments cut out of it: to have that done, delete the file first.
@@ -151,6 +151,8 @@ or you press **Cancel** (Ctrl+C for the command). Stopping keeps the recording,
 and so does closing the window. An MP3 is made after that; if there is no time
 for it, or it fails, the recording stays as it is.
 
+- In a playlist or channel, a stream that is live right now is left out, and the
+  app says so: it would have no end. Paste its own link to record it.
 - A recording never replaces another one. If its name is taken, it gets a
   number: `1080p live (2)`.
 - When a recording ends by itself, the app cannot tell whether the stream was

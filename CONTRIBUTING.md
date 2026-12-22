@@ -140,8 +140,8 @@ segment or a video it can leave out, and goes on. New code that waits or works
 for long has to look at the event too.
 
 A live stream is the exception, since a cancel is the only way to end it and must
-not lose it. `_record()` then asks ffmpeg to finish its file and ends it after 3
-seconds if it does not. From there on the event is ignored until that video is
+not lose it. `_record()` then asks ffmpeg to finish its file and ends it after 7
+seconds if it does not (it has been seen to take five). From there on the event is ignored until that video is
 done, so that the recording can still be mended or become an MP3.
 
 An ffmpeg or Deno that is running cannot look at an event. `_stop_worker()` in

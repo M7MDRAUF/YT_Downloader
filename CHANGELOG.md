@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 *Changed*).
 
 Tried on Windows 11 (x64), and on YouTube itself with one public video and no
-sign-in: MP4, MP3, English and Arabic subtitles. The Windows app was built and
+sign-in: MP4, MP3, English and Arabic subtitles. Half a minute of a real live
+stream was recorded and stopped. The Windows app was built and
 passed its first-start check on the same computer. On Linux only the tests of
 whole downloads ran, in WSL with Python 3.14. **Not tried yet:** the window on
 Linux, macOS, Windows on ARM64, the sign-in with a real account, a screen that is
@@ -40,7 +41,8 @@ included.
   the recording, and so does closing the window. It has "live" in its name, and
   no recording replaces another. When one ends by itself, the app cannot tell a
   finished stream from a lost connection, and says so. After a crash or a power
-  cut the recording is left as a `.part` file.
+  cut the recording is left as a `.part` file. In a playlist or channel, a stream
+  that is live right now is left out, and named.
 - **Best MP4** (`-f mp4`), for players that cannot show an MKV. If it is H.264, it
   is saved as `Title [video id] 1080p H264.mp4`, beside the file of Best Quality.
 - **An option to use your browser's YouTube sign-in**, for videos that need one.
@@ -68,6 +70,9 @@ included.
 - **File names** are `Title [video id] 1080p.mp4` and `Title [video id].mp3`, not
   just `Title.mp4`. A video that 1.0.0 saved is downloaded again, beside the old
   file.
+- **A new version of the Windows app sets up its Python environment again** at its
+  first start, with the yt-dlp it came with. The update check that follows brings
+  the newest one; without internet, or after Skip, that waits for a later start.
 - **Best Quality is the highest resolution there is**, as an MKV if it does not
   belong in an MP4. It used to take only MP4s, and so could save a 4K video in
   1080p without a word.
