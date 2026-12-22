@@ -163,7 +163,7 @@ def run_update_with_splash(
             with contextlib.suppress(tk.TclError):  # the window died: carry on without it
                 splash.run(events)
     except BaseException:
-        cancel.set()  # e.g. Ctrl+C in the console: abandon the check (an install finishes)
+        cancel.set()  # e.g. Ctrl+C in the console: abandon the check or download
         raise
     finally:
         # Never hand over to the GUI — or, via main(), give up the lock —
@@ -175,8 +175,9 @@ def run_update_with_splash(
 class UpdateSplash:
     """The small window on screen while the dependencies update.
 
-    Skip (or closing the window) abandons the check. Once pip is installing
-    both are ignored: an interrupted install can leave a package half removed.
+    Skip (or closing the window) abandons the check or the download. Once pip
+    is installing both are ignored: an interrupted install can leave a package
+    half removed.
     The Windows build's first-start setup reuses it with its own title and
     message, and with nothing to skip.
     """

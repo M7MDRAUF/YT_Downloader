@@ -727,7 +727,7 @@ def _update(
             result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
 
     # Remember what the next start needs. Only a self-test failure is held
-    # back: an install that failed (a locked file, the network) may work
+    # back: an install that failed (a locked file, say) may work
     # next time.
     if result.outcome in (Outcome.ROLLED_BACK, Outcome.BROKEN):
         state.data["held_back"] = {"app_version": __version__, "pins": attempt}
