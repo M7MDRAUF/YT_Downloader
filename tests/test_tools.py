@@ -73,13 +73,15 @@ class TestFindDeno:
         make_tools(machine.winget, "deno")
         assert download._find_deno() == str(machine.winget / f"deno{EXE}")
 
-    def test_path_then_scripts_then_winget(self, machine: Machine) -> None:
+    def test_scripts_then_path_then_winget(self, machine: Machine) -> None:
+        # yt-dlp's own order. The environment's Deno is the version yt-dlp
+        # asked for; an old one on PATH must not hide it.
         make_tools(machine.winget, "deno")
-        make_tools(machine.scripts, "deno")
-        assert download._find_deno() == str(machine.scripts / f"deno{EXE}")
-        download._find_deno.cache_clear()
         machine.on_path["deno"] = "/opt/deno"
         assert download._find_deno() == "/opt/deno"
+        download._find_deno.cache_clear()
+        make_tools(machine.scripts, "deno")
+        assert download._find_deno() == str(machine.scripts / f"deno{EXE}")
 
     def test_without_localappdata(self, machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("LOCALAPPDATA")  # as on Linux and macOS
@@ -139,12 +141,23 @@ class TestFindFfmpeg:
         assert download.find_ffmpeg() == str(machine.winget)
         assert download.has_ffmpeg() is True
 
+    def test_ffmpeg_alone_on_path_is_enough(self, machine: Machine) -> None:
+        # yt-dlp then reads codecs with "ffmpeg -i". Only cutting out sponsor
+        # segments needs ffprobe, which is no reason to refuse every download.
+        machine.on_path = {"ffmpeg": "/usr/bin/ffmpeg"}
+        assert download.find_ffmpeg() == ""
+        assert download.has_ffmpeg() is True
+
+    def test_ffprobe_alone_on_path_is_not(self, machine: Machine) -> None:
+        machine.on_path = {"ffprobe": "/usr/bin/ffprobe"}
+        assert download.find_ffmpeg() is None
+
     @pytest.mark.parametrize("only", ["ffmpeg", "ffprobe"])
-    def test_needs_both_programs(self, windows_app: Machine, only: str) -> None:
-        # Without ffprobe the MP3 conversion fails after the whole download.
+    def test_a_folder_needs_both_programs(self, windows_app: Machine, only: str) -> None:
+        # Both come together there: one alone is a damaged copy, and naming its
+        # folder would keep yt-dlp from finding the other one on PATH.
         make_tools(windows_app.bin, only)
         make_tools(windows_app.winget, only)
-        windows_app.on_path = {only: f"/usr/bin/{only}"}
         assert download.find_ffmpeg() is None
         assert download.has_ffmpeg() is False
 

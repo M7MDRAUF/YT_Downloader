@@ -325,6 +325,7 @@ class TestHasFfmpeg:
     def test_false_when_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         download.has_ffmpeg.cache_clear()
         monkeypatch.setattr(download.shutil, "which", lambda _n: None)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)  # nor in WinGet's folder there
         assert download.has_ffmpeg() is False
         download.has_ffmpeg.cache_clear()
 

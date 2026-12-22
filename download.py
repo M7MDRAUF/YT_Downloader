@@ -62,12 +62,13 @@ def _winget_links() -> str | None:
 
 @functools.lru_cache(maxsize=1)
 def _find_deno() -> str | None:
-    """Find the deno binary: on PATH, in this environment's scripts folder
-    (where pip puts the ``deno`` wheel's; the Windows app has it there and only
-    there), or in WinGet's folder."""
+    """Find the deno binary: in this environment's scripts folder (where pip
+    puts the ``deno`` wheel's, the version yt-dlp asked for), on PATH, or in
+    WinGet's folder. yt-dlp looks in this order too, so that an old Deno on
+    PATH does not hide the environment's own."""
     return (
-        shutil.which("deno")
-        or _tool_in(sysconfig.get_path("scripts"), "deno")
+        _tool_in(sysconfig.get_path("scripts"), "deno")
+        or shutil.which("deno")
         or _tool_in(_winget_links(), "deno")
     )
 
@@ -197,11 +198,13 @@ def find_ffmpeg() -> str | None:
     """Find ffmpeg and ffprobe: the folder with both, ``""`` for PATH, or None.
 
     PATH is not narrowed down to a folder because the two may be in different
-    ones; yt-dlp, given no location, runs each by name.
+    ones; yt-dlp, given no location, runs each by name. Nor does ffprobe have
+    to be there: without it yt-dlp reads codecs with ffmpeg, and only cutting
+    out sponsor segments fails.
     """
     if _has_ffmpeg_tools(bundled := _bundled_bin()):
         return bundled
-    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+    if shutil.which("ffmpeg"):
         return ""
     if _has_ffmpeg_tools(winget := _winget_links()):
         return winget
@@ -214,7 +217,7 @@ def _has_ffmpeg_tools(folder: str | None) -> bool:
 
 @functools.lru_cache(maxsize=1)
 def has_ffmpeg() -> bool:
-    """Return True if both ffmpeg and ffprobe were found (see :func:`find_ffmpeg`).
+    """Return True if ffmpeg was found (see :func:`find_ffmpeg`).
 
     Every non-trivial path needs it: DASH video+audio merging, the +faststart
     remux, SponsorBlock chapter removal, and MP3 extraction.  Checking up front
