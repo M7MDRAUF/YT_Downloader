@@ -42,6 +42,7 @@ from download import (
     describe_ejs_status,
     get_ydl_version,
     has_ffmpeg,
+    is_channel_url,
     is_playlist_url,
     is_valid_url,
     missing_tools,
@@ -512,6 +513,13 @@ class _WindowEvents:
         }
         self._app._safe_after(0, self._app._update_progress, snap)
 
+    def recording(self, going_on: bool) -> None:
+        if going_on:
+            text = "Recording a live stream \u2014 Cancel stops it and keeps what was recorded"
+            self._app._safe_after(0, self._app._set_status, text, "loading")
+        elif not self._app._closing:
+            self._app._end_new.clear()
+
     def postprocessing(self, name: str) -> None:
         self._app._safe_after(0, self._app._set_status, f"Post-processing: {name}\u2026", "loading")
 
@@ -529,6 +537,9 @@ class App(tk.Tk):
         self._px = scaler(self)
         self._download_active = False
         self._cancel_event = threading.Event()
+        # Ends every process the download starts from now on. A cancel sets it, and
+        # the end of a recording clears it, which then becomes an MP3.
+        self._end_new = threading.Event()
         self._history: list[dict[str, str]] = load_history()
         self._last_title: str = ""
         self._saved_in: str = ""  # the folder of the last run
@@ -1121,8 +1132,10 @@ class App(tk.Tk):
         """Make the download end soon, whatever it is doing.
 
         The event stops it at the next request or block of data. ffmpeg, or the
-        Deno that solves YouTube's challenges, would first run to its end.
+        Deno that solves YouTube's challenges, would first run to its end. An
+        ffmpeg that records a live stream still finishes its file (engine.py).
         """
+        self._end_new.set()
         self._cancel_event.set()
         # Drain under the lock: a plain list()+clear() loses any process the
         # worker thread registers between the two statements.
@@ -1413,10 +1426,11 @@ class App(tk.Tk):
             return
 
         playlist = self.playlist_var.get()
-        lists = [] if playlist else [url for url in urls if is_playlist_url(url)]
+        # A channel also when the option is on: that may be from last time, and
+        # there is no end to what some channels have.
+        lists = [u for u in urls if is_channel_url(u) or (is_playlist_url(u) and not playlist)]
         if lists and not self._wants_all_videos(lists):
             urls = [url for url in urls if url not in lists]
-            lists = []
             if not urls:
                 self._set_status("Nothing was downloaded. The link is still in the box.", "idle")
         self._start([_Job(url, playlist or url in lists, url) for url in urls])
@@ -1448,6 +1462,7 @@ class App(tk.Tk):
 
         self._download_active = True
         self._cancel_event.clear()
+        self._end_new.clear()
 
         self._links_seen.update(job.typed for job in jobs)
         self._queue_total = len(jobs)
@@ -1484,7 +1499,7 @@ class App(tk.Tk):
         reports: list[UrlReport] = []
         note = ""
         try:
-            with _track_child_processes(self._child_procs, self._procs_lock, self._cancel_event):
+            with _track_child_processes(self._child_procs, self._procs_lock, self._end_new):
                 sign_in = None
                 if options.use_cookies:
                     reading = "Reading the sign-in from your browser\u2026"

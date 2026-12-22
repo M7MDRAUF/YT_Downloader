@@ -119,6 +119,13 @@ class TestAppModules:
             modules = tomllib.load(f)["tool"]["setuptools"]["py-modules"]
         assert sorted(build_exe.APP_MODULES) == sorted(f"{name}.py" for name in modules)
 
+    def test_pre_commit_checks_the_types_of_all_of_them(self) -> None:
+        hooks = (pathlib.Path(build_exe.REPO) / ".pre-commit-config.yaml").read_text("utf-8")
+        found = re.search(r"id: mypy\n +files: (.+)", hooks)
+        assert found is not None
+        missed = [name for name in build_exe.APP_MODULES if not re.search(found[1], name)]
+        assert missed == []
+
 
 class TestFileVersion:
     @pytest.mark.parametrize(

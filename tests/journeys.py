@@ -163,6 +163,7 @@ class _HeadlessApp(gui.App):
         self._download_active = False
         self._destroyed = False
         self._cancel_event = threading.Event()
+        self._end_new = threading.Event()
         self._history = []
         self._last_title = ""
         self._saved_in = ""
@@ -448,4 +449,9 @@ def _cli_front_end(
     return run_cli([url, "-f", format_preset, *flags], output_dir, cancel=cancel)
 
 
-FRONT_ENDS: dict[str, FrontEnd] = {"gui": run_gui, "cli": _cli_front_end}
+def _gui_front_end(url: str, output_dir: pathlib.Path, *, playlist: bool = False, **kw: Any) -> Run:
+    # Whoever ticks the option means yes when the window asks again.
+    return run_gui(url, output_dir, playlist=playlist, answer=playlist, **kw)
+
+
+FRONT_ENDS: dict[str, FrontEnd] = {"gui": _gui_front_end, "cli": _cli_front_end}

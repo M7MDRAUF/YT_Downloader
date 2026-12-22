@@ -11,9 +11,11 @@ import gc
 import glob
 import hashlib
 import io
+import itertools
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +28,7 @@ from typing import Any, NamedTuple, Protocol
 
 import yt_dlp
 from yt_dlp.cookies import YoutubeDLCookieJar
-from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader import external, get_suitable_downloader
 from yt_dlp.downloader.fragment import FragmentFD
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.postprocessor.ffmpeg import (
@@ -103,6 +105,12 @@ class Events(Protocol):
     def video(self, title: str, thumbnail: str) -> None: ...
     def progress(self, data: dict[str, Any]) -> None: ...
     def postprocessing(self, name: str) -> None: ...
+    def recording(self, going_on: bool) -> None:
+        """A live stream is being recorded, or that has ended.
+
+        A cancel ends it too. What ffmpeg is started for from then on turns the
+        recording into what the user asked for, and is not to be ended with it.
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +286,10 @@ def quality_tag(info: Mapping[str, Any]) -> str:
     return f"{min(height, info.get('width') or height)}p"
 
 
+def _is_h264(info: Mapping[str, Any]) -> bool:
+    return str(info.get("vcodec")).startswith(("avc", "h264"))
+
+
 def _has_content(path: str) -> bool:
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
@@ -305,6 +317,11 @@ def _remove(path: str) -> None:
     """Delete *path*, if it is there."""
     with contextlib.suppress(FileNotFoundError):
         _patiently(lambda: os.remove(path))
+
+
+def _is_taken(path: str) -> bool:
+    """True if anything is called like *path*, whatever comes after its name."""
+    return bool(glob.glob(glob.escape(os.path.splitext(path)[0]) + ".*"))
 
 
 def _remove_pieces(name: str) -> None:
@@ -398,6 +415,30 @@ class _Problem(NamedTuple):
     unavailable: bool
 
 
+# A live stream is recorded into an MP4 made of fragments, each complete in
+# itself: what was recorded can be played however the recording ended. yt-dlp's
+# own choice, MPEG-TS, holds no VP9, and a plain MP4 is lost without its end.
+_FRAGMENTED = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1"]
+_ADTS_TO_MP4 = ["-bsf:a", "aac_adtstoasc"]
+_STOP_SECONDS = 3.0  # that ffmpeg gets; a closing window waits for 5
+_STOPPED = "The recording was stopped here."
+_STREAM_ENDED = "The recording ends here: the stream was over, or the connection to it was lost."
+
+
+def _ask_to_stop(process: Any) -> None:
+    """Have ffmpeg finish its file. Windows does not play it without its end."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):  # it has ended by itself
+        os.write(process.stdin.fileno(), b"q")
+
+
+def _has_fragment(path: str) -> bool:
+    try:
+        with open(path, "rb") as file:
+            return b"moof" in file.read(1 << 16)
+    except OSError:
+        return False
+
+
 # What EngineYDL replaces in yt-dlp. A method that yt-dlp renames would never be
 # called again, without any error, so self_test() looks for each of them.
 _REPLACED = (
@@ -447,6 +488,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
         self._warnings: list[str] = []  # about the current video
         self._present = False  # the current video was there before
         self._new_subtitles = False  # were saved for it
+        self._live = False  # it is being broadcast
+        self._recorded = False  # it was, and the recording has ended
         self._release: Callable[[], None] | None = None  # the claim on it
         self._broke_off = False  # the list, before its end
         self._looked_up_again: set[str] = set()  # videos whose address had expired
@@ -524,7 +567,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
     def _stop_if_cancelled(self) -> None:
         # DownloadCancelled, because yt-dlp lets only that through everywhere.
         # It takes a DownloadError for a segment it can skip.
-        if self._cancel.is_set():
+        # Cancel is also how a recording ends, which is then seen through.
+        if self._cancel.is_set() and not self._recorded:
             raise DownloadCancelled("Cancelled by user")
 
     def _wait_for_youtube(self, formats: Sequence[Any]) -> None:
@@ -619,14 +663,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
         if self._options.subtitles:
             self._name_missing_subtitles(info_dict)
 
-        info_dict["quality_tag"] = quality_tag(info_dict)
-        planned = self.prepare_filename(info_dict) or ""
-        final = planned
-        if self._to_mp3:
-            # The name the subtitles go by. ffmpeg writes to the one it is given
-            # from the start, so an MP3 gets this one only when it is complete.
-            base = self.prepare_filename(info_dict, "subtitle") or ""
-            final = os.path.splitext(base)[0] + ".mp3"
+        self._live, self._recorded = bool(info_dict.get("is_live")), False
+        planned, final = self._name_files(info_dict)
         self._let_go()  # of the video before this one
         self._release = _claim(final)
         if self._release is None:
@@ -636,16 +674,30 @@ class EngineYDL(yt_dlp.YoutubeDL):
         self._present = _has_content(final)
         if os.path.isfile(planned) and not _has_content(planned):
             _remove(planned)  # yt-dlp would take it for the finished video
+        params: Any = self.params
+        extra: dict[str, Any] = {}
         if self._present and self._to_mp3:
             # yt-dlp looks for the file it downloads, which is gone once it has
             # been converted, and would do both again.
-            self.params["skip_download"] = True  # type: ignore[typeddict-item]
+            extra["skip_download"] = True
+        elif self._live:
+            extra["hls_use_mpegts"] = False
+            sound = str(info_dict.get("acodec") or "aac").split(".")[0]
+            extra["external_downloader_args"] = {
+                "ffmpeg_o": [*(_ADTS_TO_MP4 if sound in ("aac", "mp4a") else []), *_FRAGMENTED]
+            }
+        params.update(extra)
         try:
             super().process_info(info_dict, *args, **kwargs)
         finally:
-            self.params.pop("skip_download", None)
+            for name in extra:
+                del params[name]
 
         made = str(info_dict.get("filepath") or planned)
+        if self._to_mp3 and self._recorded and not made.endswith(".mp3"):
+            # It could not be converted, and is worth keeping as it is.
+            sound_only = info_dict.get("vcodec") == "none"
+            final = os.path.splitext(final)[0] + (".m4a" if sound_only else ".mp4")
         if self._to_mp3 and not (self._present or self._problems) and _has_content(made):
             _patiently(lambda: os.replace(made, final))
         if not self._problems and not _has_content(final):
@@ -663,6 +715,32 @@ class EngineYDL(yt_dlp.YoutubeDL):
             status = ItemStatus.PRESENT if self._present else ItemStatus.SAVED
             self.items.append(ItemResult(status, title, url, final, warnings=tuple(self._warnings)))
         self._let_go()
+        self._recorded = False  # from here on a cancel is one again
+
+    def _name_files(self, info_dict: Any) -> tuple[str, str]:
+        """(what yt-dlp downloads to, what is left in the end)
+
+        A recording never gets the name of another file: it is not the whole
+        video, and the next one is not the same.
+        """
+        tag = "" if self._to_mp3 else quality_tag(info_dict)
+        if self._live:
+            tag = f"{tag} live".strip()
+        elif self._options.format_preset == "mp4" and _is_h264(info_dict):
+            # Or it would be taken for the AV1 that "best" saved.
+            tag = f"{tag} H264".strip()
+        for number in itertools.count(1):
+            info_dict["quality_tag"] = tag if number == 1 else f"{tag} ({number})"
+            planned = final = self.prepare_filename(info_dict) or ""
+            if self._to_mp3:
+                # The name the subtitles go by. ffmpeg writes to the one it is
+                # given from the start, so an MP3 gets this one only when it is
+                # complete.
+                base = self.prepare_filename(info_dict, "subtitle") or ""
+                final = os.path.splitext(base)[0] + ".mp3"
+            if not (self._live and _is_taken(final)):
+                break
+        return planned, final
 
     def _let_go(self) -> None:
         """Finish with the files of the current video, however it went."""
@@ -685,6 +763,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
         names = [fmt["filepath"] for fmt in formats if fmt.get("filepath")] or [name]
         downloader: Any = get_suitable_downloader(info, self.params)
         in_pieces = subtitle or (downloader is not None and issubclass(downloader, FragmentFD))
+        if in_pieces and self._live and issubclass(downloader, external.FFmpegFD):
+            return self._record(name, info, *args, **kwargs)
         this = [(fmt.get("format_id"), fmt.get("filesize")) for fmt in formats]
         for each in names:
             if in_pieces or os.path.exists(f"{each}.ytdl"):
@@ -725,6 +805,74 @@ class EngineYDL(yt_dlp.YoutubeDL):
         if result[0] and not reported:
             self._in_pieces.difference_update(names)
         return result
+
+    def _record(self, name: str, info: Any, *args: Any, **kwargs: Any) -> Any:
+        """Record a live stream until it ends or the user ends it, and keep it."""
+        engine, part = self, f"{name}.part"
+        killed: list[str] = []
+
+        class Recorder(external.Popen):  # type: ignore[name-defined, misc]
+            """The ffmpeg that records. yt-dlp waits for its end, however long."""
+
+            def terminate(self) -> None:
+                _ask_to_stop(self)  # as wait() does, for a window that ends everything
+
+            def wait(self, timeout: float | None = None) -> int:
+                if timeout is not None:
+                    return int(super().wait(timeout))
+                patience = None
+                while True:
+                    try:
+                        if engine._cancel.is_set() and patience is None:
+                            _ask_to_stop(self)
+                            patience = time.monotonic() + _STOP_SECONDS
+                        elif patience is not None and time.monotonic() > patience:
+                            self.kill()  # it hangs on a connection, say
+                            killed.append(name)
+                        code = int(super().wait(0.2))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except KeyboardInterrupt:  # Ctrl+C, which ends the command otherwise
+                        engine._cancel.set()
+                if not _has_fragment(part):
+                    return code or 1
+                if not engine._recorded:
+                    engine._recorded = True
+                    # Not by patience: the window may have ended it before this saw the cancel.
+                    stopped = engine._cancel.is_set()
+                    engine._warnings.append(_STOPPED if stopped else _STREAM_ENDED)
+                    engine._events.recording(False)
+                return 0
+
+        module: Any = external
+        popen = module.Popen
+        module.Popen = Recorder
+        self._events.recording(True)
+        try:
+            result: Any = super().dl(name, info, False, *args, **kwargs)
+        finally:
+            module.Popen = popen
+            if not self._recorded:
+                self._in_pieces.add(name)  # nothing in it to keep
+        if killed and self._recorded:
+            self._mend(name)
+        return result
+
+    def _mend(self, path: str) -> None:
+        """Give a recording the end that a killed ffmpeg did not write.
+
+        Other players do without, but not the one of Windows.
+        """
+        mended = prepend_extension(path, "temp")
+        self._events.postprocessing("VideoRemuxer")  # what yt-dlp calls such a step
+        try:
+            ffmpeg = FFmpegPostProcessor(self)
+            ffmpeg.run_ffmpeg(path, mended, list(ffmpeg.stream_copy_opts(ext="mp4")))
+            _patiently(lambda: os.replace(mended, path))
+        except (Exception, KeyboardInterrupt):  # then it stays as it is
+            with contextlib.suppress(OSError):
+                _remove(mended)
 
     def _may_have_expired(self, exc: Exception) -> bool:
         """YouTube's addresses are good for some hours, and then answer 403.
@@ -798,8 +946,9 @@ class EngineYDL(yt_dlp.YoutubeDL):
                 self._warnings.append(f"There are no {name} subtitles")
 
     def run_pp(self, pp: Any, infodict: Any, *args: Any, **kwargs: Any) -> Any:
-        if self._present and isinstance(pp, _SPONSOR_STEPS):
-            # The file may be cut already, or be just as the user wants it.
+        if (self._present or self._live) and isinstance(pp, _SPONSOR_STEPS):
+            # The file may be cut already, or be just as the user wants it. And
+            # nobody has marked anything in what is only being broadcast.
             return infodict
         path = str(infodict.get("filepath") or "")
         try:
@@ -807,7 +956,10 @@ class EngineYDL(yt_dlp.YoutubeDL):
         except BaseException as exc:
             if path:
                 with contextlib.suppress(OSError):
-                    _undo(pp, path)
+                    _undo(pp, path, self._recorded)
+            if self._recorded:  # which nobody can download again
+                self._warnings.append("It could not be converted, and is kept as it was recorded.")
+                return infodict
             if (
                 isinstance(pp, _SPONSOR_STEPS)
                 and isinstance(exc, Exception)
@@ -824,7 +976,7 @@ def _language(key: str) -> str:
     return key.split("-")[0].lower()
 
 
-def _undo(pp: Any, path: str) -> None:
+def _undo(pp: Any, path: str, keep: bool) -> None:
     """Delete what the step *pp* left behind when it did not finish *path*."""
     unfinished = prepend_extension(path, "temp")
     _remove(unfinished)
@@ -833,7 +985,7 @@ def _undo(pp: Any, path: str) -> None:
         base, ext = os.path.splitext(path)
         if ext != ".mp3":  # or it is the source itself
             _remove(f"{base}.mp3")
-    elif isinstance(pp, FFmpegFixupPostProcessor):
+    elif isinstance(pp, FFmpegFixupPostProcessor) and not keep:
         # yt-dlp repairs only what it has just downloaded. If the file stayed,
         # a retry would find it and leave it as it is.
         _remove(path)
@@ -940,6 +1092,9 @@ class _Nobody:
     def postprocessing(self, name: str) -> None:
         del name
 
+    def recording(self, going_on: bool) -> None:
+        del going_on
+
 
 @contextlib.contextmanager
 def _serving(body: bytes) -> Iterator[str]:
@@ -982,6 +1137,7 @@ def self_test() -> None:
     # The sign-in is put in the place of "cookiejar", which is no method.
     used = (*_REPLACED, "cookiejar")
     gone = [name for name in used if not hasattr(yt_dlp.YoutubeDL, name)]
+    gone += [name for name in ("FFmpegFD", "Popen") if not hasattr(external, name)]
     if gone:
         raise RuntimeError(f"yt-dlp no longer has {', '.join(gone)}")
 

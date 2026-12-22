@@ -772,12 +772,12 @@ class _State:
 def _held_back(state: Mapping[str, Any]) -> dict[str, str]:
     """The versions that failed their self-test, by package, unless another
     version of the app tested them: it may have passed an option that this one
-    does not."""
-    pins = state.get("held_back")  # just the versions: before the app's was recorded
-    if isinstance(pins, dict):
-        pins = pins.get("pins") if pins.get("app_version") == __version__ else None
+    does not, or have given a slow PC less time."""
+    record = state.get("held_back")
+    if not isinstance(record, dict) or record.get("app_version") != __version__:
+        return {}  # also a plain list: older versions did not record their own
     try:
-        return dict(pins or ())
+        return dict(record.get("pins") or ())
     except (TypeError, ValueError):
         return {}
 

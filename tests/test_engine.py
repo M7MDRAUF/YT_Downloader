@@ -41,6 +41,7 @@ from tests.media import (
     audio_only,
     hls,
     needs_ffmpeg,
+    probe,
     progressive,
     real_picture,
     real_sound,
@@ -58,6 +59,7 @@ class Listener:
     def __init__(self, on_step: Callable[[str], object] = lambda _name: None) -> None:
         self.videos: list[str] = []
         self.statuses: list[str] = []
+        self.recorded: list[bool] = []
         self._on_step = on_step
 
     def video(self, title: str, thumbnail: str) -> None:
@@ -68,6 +70,9 @@ class Listener:
 
     def postprocessing(self, name: str) -> None:
         self._on_step(name)
+
+    def recording(self, going_on: bool) -> None:
+        self.recorded.append(going_on)
 
 
 @pytest.fixture
@@ -764,6 +769,135 @@ class TestSegmented:
             assert statuses(fetch(video.url, out)) == [SAVED]
         assert resumed_from
         assert resumed_from[0] > 0
+
+
+@needs_ffmpeg
+class TestLiveStream:
+    """What goes wrong after a recording. The rest is in tests/test_journeys.py."""
+
+    @staticmethod
+    def _record(
+        tube: Tube, out: pathlib.Path, *, last: int = 9, **options: Any
+    ) -> tuple[UrlReport, Listener]:
+        video, cancel, events = tube.live("Show"), threading.Event(), Listener()
+        video.segments[last].hold(cancel.set)
+        return fetch(video.url, out, cancel=cancel, events=events, **options), events
+
+    def test_the_front_end_hears_when_it_begins_and_ends(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        report, events = self._record(tube, out)
+        assert events.recorded == [True, False]
+        assert statuses(report) == [SAVED]
+        assert not report.cancelled
+        assert report.items[0].warnings == ("The recording was stopped here.",)
+
+    def test_a_file_without_a_picture_in_it_is_none(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Stopped after ffmpeg made the file, and before anything arrived.
+        monkeypatch.setattr(engine, "_has_fragment", lambda _path: False)
+        report, _events = self._record(tube, out)
+        assert (report.cancelled, report.items) == (True, ())
+        assert files(out) == []
+
+    @pytest.mark.parametrize("ending", [PostProcessingError("disk full"), KeyboardInterrupt()])
+    def test_a_conversion_that_fails_leaves_the_recording(
+        self,
+        tube: Tube,
+        out: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ending: BaseException,
+    ) -> None:
+        def run(_self: Any, info: dict[str, Any]) -> None:
+            pathlib.Path(info["filepath"]).with_suffix(".mp3").write_bytes(b"half")
+            raise ending
+
+        monkeypatch.setattr(FFmpegExtractAudioPP, "run", run)
+        report, _events = self._record(tube, out, format_preset="audio")
+        assert statuses(report) == [SAVED]
+        assert "could not be converted" in report.items[0].warnings[1]
+        (name,) = files(out)
+        assert name.endswith(" live.mp4")
+        assert report.items[0].path == str(out / name)
+        assert probe(out / name)[1] == ["aac", "h264"]
+
+    def test_a_repair_that_fails_leaves_the_recording(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def run_ffmpeg(*_args: Any, **_kwargs: Any) -> None:
+            raise PostProcessingError("Conversion failed!")
+
+        monkeypatch.setattr(FFmpegPostProcessor, "run_ffmpeg", run_ffmpeg)
+        video, cancel = tube.live("Show"), threading.Event()
+        video.formats[0]["stretched_ratio"] = 1.5
+        video.segments[9].hold(cancel.set)
+        report = fetch(video.url, out, cancel=cancel)
+        assert statuses(report) == [SAVED]
+        assert probe(pathlib.Path(report.items[0].path))[1] == ["aac", "h264"]
+
+    @pytest.mark.parametrize("mended", [True, False])
+    def test_an_ffmpeg_that_does_not_listen_is_ended(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mended: bool
+    ) -> None:
+        # As with a connection that is gone without a word.
+        monkeypatch.setattr(engine, "_STOP_SECONDS", 0.5)
+        monkeypatch.setattr(engine, "_ask_to_stop", lambda _process: None)
+        if not mended:
+            real = FFmpegPostProcessor.run_ffmpeg
+
+            def run_ffmpeg(self: Any, path: str, target: str, *args: Any, **kwargs: Any) -> None:
+                real(self, path, target, *args, **kwargs)
+                raise PostProcessingError("no space left")
+
+            monkeypatch.setattr(FFmpegPostProcessor, "run_ffmpeg", run_ffmpeg)
+        report, _events = self._record(tube, out, last=15)
+        assert statuses(report) == [SAVED]
+        (name,) = files(out)
+        # Windows does not play fragments without the end that ffmpeg gives them.
+        assert engine._has_fragment(str(out / name)) is not mended
+        seconds, codecs = probe(out / name)
+        assert seconds >= 5
+        assert codecs == ["aac", "h264"]
+
+    def test_what_a_crash_left_of_one_is_not_touched(self, tube: Tube, out: pathlib.Path) -> None:
+        video, kept = tube.live("Show"), {}
+        for _ in range(2):  # within the minute that yt-dlp puts into the title
+            video.live_since.clear()
+            cancel = threading.Event()
+            video.segments[9].hold(cancel.set)
+            report = fetch(video.url, out, cancel=cancel)
+            assert statuses(report) == [SAVED]
+            path = pathlib.Path(report.items[0].path)
+            left = path.rename(f"{path}.part")
+            kept[left] = left.read_bytes()
+        assert len(kept) == 2
+        assert all(left.read_bytes() == content for left, content in kept.items())
+
+    def test_the_video_of_a_stream_that_is_over_is_not_the_recording(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        # Also with a title so long that yt-dlp's date is cut off.
+        video, cancel = tube.live("\u0645" * 100), threading.Event()
+        video.segments[9].hold(cancel.set)
+        assert statuses(fetch(video.url, out, cancel=cancel)) == [SAVED]
+        video.is_live = False
+        video.formats = tube.video("Other", progressive("whole")).formats
+        report = fetch(video.url, out)
+        assert statuses(report) == [SAVED]
+        assert max(len(name.encode()) for name in files(out)) <= 250
+
+    def test_one_that_cannot_be_opened_is_a_failure(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.live("Show")
+        video.media[0].status = 404
+        report = fetch(video.url, out)
+        assert statuses(report) == [FAILED]
+        assert files(out) == []
+
+    def test_sponsor_segments_are_not_looked_for(self, tube: Tube, out: pathlib.Path) -> None:
+        # The stand-in would complain about the question.
+        report, _events = self._record(tube, out, sponsorblock=True)
+        assert report.items[0].warnings == ("The recording was stopped here.",)
 
 
 class TestHoldingFilesOpen:

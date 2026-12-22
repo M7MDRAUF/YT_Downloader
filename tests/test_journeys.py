@@ -22,7 +22,16 @@ from collections.abc import Iterator
 import pytest
 
 from tests.helpers import SIGNED_IN, FakeBrowsers
-from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, open_window, run_cli, run_gui
+from tests.journeys import (
+    FRONT_ENDS,
+    Cancel,
+    FrontEnd,
+    GuiRun,
+    Run,
+    open_window,
+    run_cli,
+    run_gui,
+)
 from tests.media import (
     AGE_CHECK,
     BOT_CHECK,
@@ -34,6 +43,7 @@ from tests.media import (
     hls,
     local_tube,
     needs_ffmpeg,
+    probe,
     progressive,
     real_picture,
     real_sound,
@@ -151,6 +161,135 @@ class TestOneVideoInTwoQualities:
             run = get(url, out, format_preset="720p")
             assert run.ok, run.text
         assert tube.names(run.files) == ["small"]
+
+
+class TestBestMp4:
+    """H.264, for players that show nothing else, beside a "Best" in AV1."""
+
+    @pytest.mark.parametrize("order", [("best", "mp4"), ("mp4", "best")])
+    def test_both_are_saved_whichever_comes_first(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd, order: tuple[str, str]
+    ) -> None:
+        streams = (
+            progressive("av1", height=1080, codec="av01.0.08M.08"),
+            progressive("h264", height=1080),
+        )
+        video = tube.video("Intro", *streams)
+        for preset in order:
+            run = get(video.url, out, format_preset=preset)
+            assert run.ok, run.text
+            assert "already there" not in run.text.lower()
+        assert tube.names(run.files) == ["av1", "h264"]
+        assert sorted(run.files) == [
+            f"Intro [{video.id}] 1080p H264.mp4",
+            f"Intro [{video.id}] 1080p.mp4",
+        ]
+
+    def test_twice_is_one_file(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("h264"))
+        run_gui(video.url, out, format_preset="mp4")
+        run = run_gui(video.url, out, format_preset="mp4")
+        assert run.status == "Already there \u2014 Intro"
+        assert len(run.files) == 1
+
+
+@needs_ffmpeg
+class TestLiveStream:
+    """Cancel is the only way to end a recording, so it must not lose it."""
+
+    @staticmethod
+    def _plays(out: pathlib.Path, run: Run, ending: str = " 360p live.mp4") -> None:
+        (name,) = run.files
+        assert name.endswith(ending)
+        seconds, codecs = probe(out / name)
+        assert seconds >= 5
+        assert codecs == (["mp3"] if name.endswith(".mp3") else ["aac", "h264"])
+        # The index ffmpeg writes last. Without it Windows plays nothing.
+        assert name.endswith(".mp3") or b"mfra" in run.files[name]
+
+    def test_stopping_it_keeps_it(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
+        video, cancel = tube.live("Show"), Cancel()
+        video.segments[9].hold(cancel)
+        run = get(video.url, out, cancel=cancel)
+        assert run.ok, run.text
+        assert "Download complete" in run.text
+        assert "The recording was stopped here" in run.text
+        self._plays(out, run)
+
+    def test_a_lost_connection_keeps_it(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
+        video = tube.live("Show")
+        video.segments[9].hold(video.drop)
+        run = get(video.url, out)
+        assert run.ok, run.text
+        assert "the connection to it was lost" in run.text
+        self._plays(out, run)
+
+    def test_as_an_mp3(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
+        # Making it one takes ffmpeg again, after the user has stopped it.
+        video, cancel = tube.live("Show"), Cancel()
+        video.segments[9].hold(cancel)
+        run = get(video.url, out, format_preset="audio", cancel=cancel)
+        assert run.ok, run.text
+        self._plays(out, run, " live.mp3")
+
+    def test_a_second_recording_has_its_own_name(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        video = tube.live("Show")
+        for _ in range(2):  # within the minute that yt-dlp puts into the title
+            video.live_since.clear()
+            cancel = Cancel()
+            video.segments[9].hold(cancel)
+            before = _contents(out)
+            run = get(video.url, out, cancel=cancel)
+            assert run.ok, run.text
+            assert before.items() <= run.files.items()
+        assert len(run.files) == 2
+
+    def test_vp9_can_be_shown_too(self, tube: Tube, out: pathlib.Path) -> None:
+        # yt-dlp would put it into MPEG-TS, which no player recognises it in.
+        video, cancel = tube.live("Show", codec="vp9"), Cancel()
+        video.segments[9].hold(cancel)
+        run = run_gui(video.url, out, cancel=cancel)
+        (name,) = run.files
+        assert probe(out / name)[1] == ["aac", "vp9"]
+
+    def test_the_window_says_what_it_is_doing(self, tube: Tube, out: pathlib.Path) -> None:
+        video, cancel = tube.live("Show"), Cancel()
+        said: list[str] = []
+        video.segments[9].hold(cancel)
+        run_gui(video.url, out, cancel=cancel, on_status=said.append)
+        while_recording = said[said.index("Fetching info\u2026") + 1]
+        assert "Recording a live stream" in while_recording
+        assert "Cancel" in while_recording
+
+    def test_what_comes_after_it_is_cancelled(self, tube: Tube, out: pathlib.Path) -> None:
+        video, cancel = tube.live("Show"), Cancel()
+        other = tube.video("Intro", progressive("first"))
+        video.segments[9].hold(cancel)
+        run = run_gui([video.url, other.url], out, cancel=cancel)
+        assert run.status.startswith("Cancelled \u2014 saved 1")
+        assert run.urls_left == [other.url]
+        assert tube.extracted == [video.id]
+
+    def test_cancelling_before_there_is_anything_leaves_nothing(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        video, cancel = tube.live("Show"), Cancel()
+
+        def cancel_without_an_answer() -> None:
+            video.drop()
+            cancel()
+
+        video.media[0].hold(cancel_without_an_answer)
+        run = get(video.url, out, cancel=cancel)
+        assert not run.ok
+        assert "Download cancelled." in run.text
+        assert run.files == {}
+
+
+def _contents(folder: pathlib.Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.glob("*")}
 
 
 class TestSegmentedStream:
@@ -279,9 +418,8 @@ class TestChannelLink:
         assert run.urls_left == []
 
     def test_the_window_does_not_ask_twice(self, tube: Tube, out: pathlib.Path) -> None:
-        # Neither with the option on, nor when it failed and is run again.
+        # When it failed and is run again.
         url = self._url(tube)
-        assert run_gui(url, out, playlist=True).questions == []
         listings, tube.listings = tube.listings, {}
         with open_window(url, out, answer=True) as window:
             assert window.download().can_retry
@@ -289,6 +427,27 @@ class TestChannelLink:
             run = window.retry()
         assert run.ok, run.text
         assert run.questions == []
+
+    @pytest.mark.parametrize("answer", [False, True])
+    def test_a_channel_is_a_question_with_the_option_on_too(
+        self, tube: Tube, out: pathlib.Path, answer: bool
+    ) -> None:
+        # It may be on from last time, and a channel has thousands of videos.
+        channel = self._url(tube)
+        lesson = tube.video("Lesson", progressive("lesson"))
+        course = tube.playlist("Course", [lesson])
+        run = run_gui([channel, course.url], out, playlist=True, answer=answer)
+        assert len(run.questions) == 1
+        assert channel in run.questions[0]
+        assert course.url not in run.questions[0]
+        assert len(run.files) == (5 if answer else 1)
+        assert run.urls_left == ([] if answer else [channel])
+
+    def test_a_playlist_is_none_with_the_option_on(self, tube: Tube, out: pathlib.Path) -> None:
+        course = tube.playlist("Course", [tube.video("Lesson", progressive("lesson"))])
+        run = run_gui(course.url, out, playlist=True)
+        assert run.questions == []
+        assert run.ok, run.text
 
     def test_the_command_names_the_option(self, tube: Tube, out: pathlib.Path) -> None:
         run = run_cli([self._url(tube)], out)

@@ -114,6 +114,23 @@ class TestIsPlaylistUrl:
         assert download.is_playlist_url(url) is False
 
 
+class TestIsChannelUrl:
+    @pytest.mark.parametrize(
+        ("url", "channel"),
+        [
+            ("https://www.youtube.com/@handle", True),
+            ("https://www.youtube.com/channel/UCabc/videos", True),
+            ("https://www.youtube.com/c/name", True),
+            ("https://www.youtube.com/user/name/", True),
+            ("https://www.youtube.com/@handle/live", False),
+            ("https://www.youtube.com/playlist?list=PLabc", False),
+            ("https://www.youtube.com/watch?v=abc", False),
+        ],
+    )
+    def test_by_the_path(self, url: str, channel: bool) -> None:
+        assert download.is_channel_url(url) is channel
+
+
 class TestIsMixUrl:
     @pytest.mark.parametrize(
         ("url", "mix"),

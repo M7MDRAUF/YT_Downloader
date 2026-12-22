@@ -28,6 +28,7 @@ broken test must not look like a defect in the app.
 """
 
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -40,6 +41,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -93,6 +95,8 @@ class Route:
     content_type: str = "application/octet-stream"
     status: int = 200  # anything else is answered, without a body, every time
     bytes_per_second: int = 0  # 0: as fast as it goes
+    make: Callable[[], bytes] | None = None  # a body that changes, for this one
+    dropped: bool = False  # the connection ends without an answer
     _hold: tuple[int, Callable[[], object]] | None = None
 
     def hold(self, action: Callable[[], object], *, after: int = 0) -> None:
@@ -153,11 +157,15 @@ class _Handler(BaseHTTPRequestHandler):
         if action is not None and hold_at == 0:
             action()
             action = None
+        if route.dropped:
+            self.close_connection = True
+            return
         if route.status != 200:
             self._send_headers(route.status, 0)
             return
 
-        size = len(route.body)
+        body = route.make() if route.make else route.body
+        size = len(body)
         status, start, end = 200, 0, size
         extra: dict[str, str] = {}
         wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
@@ -172,10 +180,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_headers(status, end - start, extra, route.content_type)
         if action is not None:
             middle = min(max(hold_at, start), end)
-            self._send(route.body[start:middle], route.bytes_per_second)
+            self._send(body[start:middle], route.bytes_per_second)
             action()
             start = middle
-        self._send(route.body[start:end], route.bytes_per_second)
+        self._send(body[start:end], route.bytes_per_second)
 
     def _send_headers(
         self,
@@ -231,10 +239,16 @@ _SOUND = {"acodec": "mp4a.40.2"}
 
 
 def progressive(
-    name: str, *, height: int = 360, size: int = _DEFAULT_SIZE, ext: str = "mp4"
+    name: str,
+    *,
+    height: int = 360,
+    size: int = _DEFAULT_SIZE,
+    ext: str = "mp4",
+    codec: str = "avc1.4d401f",
 ) -> Stream:
     """Picture and sound in one file, which needs no ffmpeg."""
-    return Stream(name, (_bytes_named(name, size),), ext, {**_picture(height), **_SOUND})
+    fields = {**_picture(height), **_SOUND, "vcodec": codec}
+    return Stream(name, (_bytes_named(name, size),), ext, fields)
 
 
 def video_only(name: str, body: bytes, *, height: int = 360) -> Stream:
@@ -279,6 +293,46 @@ def real_vp9(folder: pathlib.Path) -> bytes:
     )
 
 
+_LIVE_SEGMENTS = 80  # of a second each
+_LIVE_SPEED = 20  # of them in a second
+
+
+@functools.lru_cache(maxsize=2)
+def _live_parts(codec: str) -> tuple[list[str], tuple[bytes, ...]]:
+    """(what a playlist begins with, the segments) of a stream with sound."""
+    encoder = {
+        "h264": ["-c:v", "libx264", "-preset", "ultrafast"],
+        "vp9": ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"],
+    }[codec]
+    with tempfile.TemporaryDirectory() as folder:
+        # YouTube has VP9 in fragmented MP4 and everything else in MPEG-TS.
+        kind = ["-hls_segment_type", "fmp4"] if codec == "vp9" else []
+        command = ["ffmpeg", "-loglevel", "error"]
+        for source in ("testsrc=size=160x90:rate=10", "sine=frequency=440"):
+            command += ["-f", "lavfi", "-i", f"{source}:duration={_LIVE_SEGMENTS}"]
+        command += [*encoder, "-g", "10", "-c:a", "aac", "-hls_time", "1", "-hls_list_size", "0"]
+        subprocess.run([*command, *kind, "index.m3u8"], cwd=folder, check=True, timeout=60)
+        lines = pathlib.Path(folder, "index.m3u8").read_text().splitlines()
+        names = [line for line in lines if not line.startswith("#")]
+        parts = [pathlib.Path(folder, name).read_bytes() for name in names]
+        head = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:1"]
+        if codec == "vp9":
+            head.append('#EXT-X-MAP:URI="init.mp4"')
+            parts.append(pathlib.Path(folder, "init.mp4").read_bytes())
+    return head, tuple(parts)
+
+
+def probe(video: pathlib.Path) -> tuple[float, list[str]]:
+    """(seconds, codecs) of a file that has to play."""
+    command = ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name"]
+    result = subprocess.run(
+        [*command, "-of", "json", str(video)], check=True, capture_output=True, text=True
+    )
+    found = json.loads(result.stdout)
+    codecs = sorted(stream["codec_name"] for stream in found["streams"])
+    return float(found["format"]["duration"]), codecs
+
+
 def _made_by_ffmpeg(target: pathlib.Path, source: str, *args: str) -> bytes:
     command = ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, *args]
     subprocess.run([*command, str(target)], check=True, timeout=30)
@@ -299,6 +353,13 @@ class Video:
     subtitles: dict[str, Route] = field(default_factory=dict)  # by language
     automatic: dict[str, Route] = field(default_factory=dict)  # captions made by YouTube
     page_incomplete: bool = False  # what is around the video, which yt-dlp can do without
+    is_live: bool = False
+    live_since: list[float] = field(default_factory=list)  # clear it to begin again
+
+    def drop(self) -> None:
+        """Lose the connection to a live stream, for good."""
+        for route in (*self.media, *self.segments):
+            route.dropped = True
 
     @property
     def url(self) -> str:
@@ -371,6 +432,48 @@ class Tube:
                 self._names[body] = name
                 tracks[language] = self._serve(f"/{video_id}/{language}.srt", body)
         self.videos[video_id] = video
+        return video
+
+    def live(self, title: str, codec: str = "h264") -> Video:
+        """A live stream that nobody ends. ``segments[n].hold()`` waits for its
+        n-th second. A test in which nobody stops it is told so in the end."""
+        head, parts = _live_parts(codec)
+        video = self.video(title)
+        base = f"/{video.id}/live"
+        video.is_live = True
+        video.segments = [
+            self._serve(f"{base}/{n}.ts", part, "video/mp2t")
+            for n, part in enumerate(parts[:_LIVE_SEGMENTS])
+        ]
+        for part in parts[_LIVE_SEGMENTS:]:
+            self._serve(f"{base}/init.mp4", part, "video/mp4")
+
+        def manifest() -> bytes:
+            times = video.live_since
+            times.append(time.monotonic())  # the first counts
+            end = 3 + int((times[-1] - times[0]) * _LIVE_SPEED)
+            lines = [*head, f"#EXT-X-MEDIA-SEQUENCE:{max(0, end - 40)}"]
+            for n in range(max(0, end - 40), min(end, _LIVE_SEGMENTS)):
+                lines += ["#EXTINF:1.0,", f"{n}.ts"]
+            if end > 2 * _LIVE_SEGMENTS:
+                self.problems.append("nobody stopped the live stream")
+                lines.append("#EXT-X-ENDLIST")
+            return "\n".join([*lines, ""]).encode()
+
+        route = self._serve(f"{base}/index.m3u8", b"", "application/vnd.apple.mpegurl")
+        route.make = manifest
+        video.media = [route]
+        video.formats = [
+            {
+                "format_id": "live",
+                "url": self.address(route),
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                **_picture(360),
+                **_SOUND,
+                "vcodec": "vp09.00.40.08" if codec == "vp9" else "avc1.4d401f",
+            }
+        ]
         return video
 
     def playlist(self, title: str, videos: Sequence[Video]) -> Listing:
@@ -496,7 +599,8 @@ class YoutubeIE(InfoExtractor):
         return {
             "id": video_id,
             "title": video.title,
-            "duration": 61,
+            "duration": None if video.is_live else 61,
+            "is_live": video.is_live,
             # yt-dlp edits what it is given, and a video can be extracted twice.
             "formats": [dict(fmt) for fmt in video.formats],
             "subtitles": self._tracks(video.subtitles),
