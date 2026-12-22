@@ -74,10 +74,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
+      # Merging, MP3 and live recordings are tested with the real ffmpeg, and those
+      # tests skip themselves without it. macOS goes without: the other two run
+      # the same code, and Homebrew takes minutes.
+      - name: ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+
       # One pytest run, not two: the coverage invocation runs the whole suite.
-      # ffmpeg is deliberately NOT installed — the suite is fully offline and
-      # the few tests that convert real media skip themselves without it, so it
-      # would cost minutes per runner for next to no coverage.
       - name: Tests + coverage
         run: >-
           python -m pytest tests/ -v --tb=short
