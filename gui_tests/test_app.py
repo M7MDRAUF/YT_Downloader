@@ -106,13 +106,182 @@ class TestSignInCheckbox:
         assert config.load_config()["use_cookies"] is False
 
 
+FIRST, SECOND = "https://youtu.be/aaaaaaaaaaa", "https://youtu.be/bbbbbbbbbbb"
+
+
+@pytest.fixture(autouse=True)
+def clipboard(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What the user has copied. Autouse, because the window looks at it by
+    itself, and what is really there would end up in the test."""
+    copied = [""]
+
+    def clipboard_get(_self: tk.Misc, **_kw: object) -> str:
+        if not copied[0]:
+            raise tk.TclError('CLIPBOARD selection doesn\'t exist or form "STRING" not defined')
+        return copied[0]
+
+    monkeypatch.setattr(gui.App, "clipboard_get", clipboard_get)
+    return copied
+
+
+@pytest.fixture
+def app(make_app: Callable[[UpdateResult | None], gui.App]) -> gui.App:
+    """A window that has the keyboard, whatever else is on the screen."""
+    app = make_app(None)
+    focused = app.focus_lastfor()
+    assert focused is not None
+    focused.focus_force()
+    app.update()
+    return app
+
+
+def press(app: gui.App, keys: str) -> None:
+    """Type *keys* wherever the focus is."""
+    widget = app.focus_get()
+    assert widget is not None
+    widget.event_generate(keys)
+    app.update()
+
+
+class TestKeyboard:
+    @pytest.fixture(autouse=True)
+    def _started(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started: list[list[str]] = []
+        monkeypatch.setattr(
+            gui.App, "_start", lambda _app, jobs: self.started.append([job.url for job in jobs])
+        )
+
+    def test_the_link_box_has_the_focus_at_once(self, app: gui.App) -> None:
+        assert app.focus_get() is app.url_text
+
+    def test_enter_in_the_link_box_starts_the_download(self, app: gui.App) -> None:
+        app.url_text.insert("1.0", FIRST)
+        press(app, "<Return>")
+        assert self.started == [[FIRST]]
+        assert app.url_text.get("1.0", "end-1c") == FIRST  # and no line is added
+
+    def test_shift_enter_adds_a_line(self, app: gui.App) -> None:
+        app.url_text.insert("1.0", FIRST)
+        press(app, "<Shift-Return>")
+        assert self.started == []
+        assert app.url_text.get("1.0", "end-1c") == f"{FIRST}\n"
+
+    def test_tab_leaves_the_link_box_and_comes_back(self, app: gui.App) -> None:
+        press(app, "<Tab>")
+        after = app.focus_get()
+        assert after is find_widget(app, tk.Button, "Paste")
+        assert app.url_text.get("1.0", "end-1c") == ""
+        app.url_text.focus_set()
+        app.update()
+        press(app, "<Shift-Tab>")
+        assert app.focus_get() not in (app.url_text, after)
+
+    def test_enter_on_a_button_presses_that_button(
+        self, app: gui.App, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It used to start the download, from any button and any checkbox.
+        app.url_text.insert("1.0", FIRST)
+        chosen: list[str] = []
+
+        def askdirectory(**_kwargs: object) -> str:
+            chosen.append("asked")
+            return ""
+
+        monkeypatch.setattr(gui.filedialog, "askdirectory", askdirectory)
+        find_widget(app, tk.Button, "Browse").focus_set()
+        app.update()
+        press(app, "<Return>")
+        assert chosen == ["asked"]
+        app.format_combo.focus_set()
+        app.update()
+        press(app, "<Return>")
+        assert self.started == []
+        app.btn.focus_set()
+        app.update()
+        press(app, "<Return>")
+        assert self.started == [[FIRST]]
+
+    def test_enter_opens_the_folder_of_a_history_entry(
+        self, app: gui.App, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(app, "_open_path", opened.append)
+        for name in ("old", "new"):
+            app._add_history(name, f"C:/{name}", "success", FIRST)
+        app.hist_list.focus_set()
+        app.update()
+        press(app, "<Return>")
+        press(app, "<Down>")
+        press(app, "<Return>")
+        assert opened == ["C:/new", "C:/old"]
+        assert self.started == []
+
+
+class TestPasting:
+    def test_a_copied_link_is_there_already(self, app: gui.App, clipboard: list[str]) -> None:
+        clipboard[0] = f"see {FIRST}"
+        app.url_text.event_generate("<FocusIn>")
+        assert app._get_urls() == [FIRST]
+
+    def test_but_only_once(self, app: gui.App, clipboard: list[str]) -> None:
+        clipboard[0] = FIRST
+        app.url_text.event_generate("<FocusIn>")
+        app.url_text.delete("1.0", "end")  # the user does not want it
+        app.url_text.event_generate("<FocusIn>")
+        assert app._get_urls() == []
+        clipboard[0] = f"{FIRST} {SECOND}"  # a new one is another matter
+        app.url_text.event_generate("<FocusIn>")
+        assert app._get_urls() == [SECOND]
+
+    def test_nor_after_it_has_been_downloaded(
+        self, app: gui.App, clipboard: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(gui, "has_ffmpeg", lambda: True)
+        monkeypatch.setattr(app, "_download_thread", lambda *_args: None)
+        app.url_text.insert("1.0", FIRST)
+        app._start_download()
+        clipboard[0] = FIRST
+        app._take_out_urls({FIRST})
+        app.url_text.event_generate("<FocusIn>")
+        assert app._get_urls() == []
+
+    def test_the_button_adds_to_what_is_there(self, app: gui.App, clipboard: list[str]) -> None:
+        paste = find_widget(app, tk.Button, "Paste")
+        clipboard[0] = FIRST
+        paste.invoke()
+        clipboard[0] = SECOND
+        paste.invoke()
+        assert app.url_text.get("1.0", "end-1c") == f"{FIRST}\n{SECOND}"
+        clipboard[0] = ""
+        paste.invoke()
+        assert app._get_urls() == [FIRST, SECOND]
+
+
+class TestClearingTheHistory:
+    @pytest.mark.parametrize("sure", [False, True])
+    def test_it_asks_first(self, app: gui.App, monkeypatch: pytest.MonkeyPatch, sure: bool) -> None:
+        asked: list[str] = []
+
+        def askyesno(_title: str, text: str) -> bool:
+            asked.append(text)
+            return sure
+
+        monkeypatch.setattr(gui.messagebox, "askyesno", askyesno)
+        clear = find_widget(app, tk.Button, "Clear")
+        clear.invoke()
+        assert asked == []  # there is nothing to lose
+        app._add_history("Intro", "C:/videos", "success", FIRST)
+        clear.invoke()
+        assert "files you downloaded are not touched" in asked[0]
+        assert len(gui.load_history()) == (0 if sure else 1)
+
+
 class TestAfterADownload:
     GOOD = "https://youtu.be/good"
     BAD = "https://youtu.be/bad"
 
     @pytest.fixture
-    def app(self, make_app: Callable[[UpdateResult | None], gui.App]) -> gui.App:
-        app = make_app(None)
+    def app(self, app: gui.App) -> gui.App:
         app.url_text.insert("1.0", f"{self.GOOD}\n{self.BAD}\n\nhttps://youtu.be/later")
         reports = [
             UrlReport(self.GOOD, "One", (ItemResult(ItemStatus.SAVED, "One", self.GOOD),)),

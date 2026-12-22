@@ -285,6 +285,41 @@ class TestHistoryLines:
         assert lines[-1] == ("Course: Failed 60", "error", "url")
 
 
+A, B, C = "https://youtu.be/aaaaaaaaaaa", "https://youtu.be/bbbbbbbbbbb", "https://youtu.be/ccc"
+
+
+class TestLinksInTheBox:
+    @pytest.mark.parametrize(
+        ("text", "links"),
+        [
+            (f"{A}\n{B}\n", [A, B]),
+            (f"  {A}  {B}\t{C}", [A, B, C]),
+            (f"{A}{B}", [A, B]),  # pasted at the end of the first one
+            (f"{A}, {B};", [A, B]),
+            (f"{A}\n\n{B}\n{A}", [A, B]),
+            (f"look: {A}", ["look:", A]),  # not dropped without a word
+            ("https://www.youtube.com/watch?v=x&list=PLx", None),
+            ("", []),
+            (" \n\n ", []),
+        ],
+    )
+    def test_splitting(self, text: str, links: list[str] | None) -> None:
+        assert gui.split_links(text) == ([text] if links is None else links)
+
+    @pytest.mark.parametrize(
+        ("text", "left"),
+        [
+            (f"{A}\n{B}\n{C}\n", f"{A}\n{C}"),
+            (f"{A} {B}\n{C}", f"{A}\n{C}"),
+            (f"{A}{B}{C}", f"{A} {C}"),
+            (f"{B}\n{B}", ""),
+            (f"{B}x\n  my note", f"{B}x\n  my note"),
+        ],
+    )
+    def test_taking_one_out(self, text: str, left: str) -> None:
+        assert gui.without_links(text, {B}) == left
+
+
 class TestTrackChildProcesses:
     """The context manager that replaced the UnboundLocalError-prone try/finally."""
 
@@ -363,17 +398,26 @@ _SLEEP = [sys.executable, "-c", "import time; time.sleep(60)"]
 
 
 class TestEndingChildProcesses:
-    @pytest.mark.parametrize("button", ["_cancel_download", "_on_closing"])
-    def test_cancel_and_close_end_what_is_running(self, button: str) -> None:
+    @staticmethod
+    def _busy_app(proc: subprocess.Popen[bytes]) -> gui.App:
         app = gui.App.__new__(gui.App)
         app._download_active = True
+        app._closing = False
         app._cancel_event = threading.Event()
         app._close_retries = 0
         app._procs_lock = threading.Lock()
-        app._child_procs = {subprocess.Popen(_SLEEP)}
+        app._child_procs = {proc}
         app._set_status = lambda *_args: None  # type: ignore[method-assign]
         app.after = lambda *_args: ""  # type: ignore[method-assign, assignment]
-        (proc,) = app._child_procs
+        return app
+
+    @pytest.mark.parametrize("button", ["_cancel_download", "_on_closing"])
+    def test_cancel_and_close_end_what_is_running(
+        self, button: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(gui.messagebox, "askyesno", lambda *_args: True)
+        proc = subprocess.Popen(_SLEEP)
+        app = self._busy_app(proc)
         try:
             getattr(app, button)()
             assert proc.wait(10) != 0
@@ -381,6 +425,30 @@ class TestEndingChildProcesses:
             proc.kill()
         assert app._cancel_event.is_set()
         assert app._child_procs == set()
+
+    def test_the_window_stays_if_the_user_thinks_better_of_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[str] = []
+
+        def answer(title: str, _text: str) -> bool:
+            asked.append(title)
+            return len(asked) > 1
+
+        monkeypatch.setattr(gui.messagebox, "askyesno", answer)
+        proc = subprocess.Popen(_SLEEP)
+        try:
+            app = self._busy_app(proc)
+            app._on_closing()
+            assert not app._cancel_event.is_set()
+            assert proc.poll() is None
+            for _ in range(3):  # yes, and then it comes back until the worker is done
+                app._on_closing()
+            assert app._cancel_event.is_set()
+            assert len(asked) == 2
+        finally:
+            proc.kill()
+            proc.wait()
 
 
 class TestStartupStatus:

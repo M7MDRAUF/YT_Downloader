@@ -169,6 +169,8 @@ class _HeadlessApp(gui.App):
         self._thumb_photo = None
         self._queue_total = 0
         self._retry = []
+        self._links_seen = set()
+        self._closing = False
         self._progress_determinate = False
         self._close_retries = 0
         self._child_procs = set()

@@ -289,19 +289,42 @@ def history_lines(report: UrlReport) -> list[tuple[str, str, str]]:
     return lines
 
 
+# Two links pasted one after the other often have nothing in between.
+_LINK_END_RE = re.compile(r"\s+|(?=https?://)")
+
+
+def split_links(text: str) -> list[str]:
+    """The links in *text*, or whatever else is written there, each one once."""
+    parts = (part.strip(",;") for part in _LINK_END_RE.split(text))
+    return list(dict.fromkeys(part for part in parts if part))
+
+
+def without_links(text: str, done: set[str]) -> str:
+    """*text* without the links in *done*. Lines that have none stay as they are."""
+    lines = []
+    for line in text.splitlines():
+        links = split_links(line)
+        left = [link for link in links if link not in done]
+        if len(left) == len(links):
+            lines.append(line)
+        elif left:
+            lines.append(" ".join(left))
+    return "\n".join(lines).strip()
+
+
 @dataclass(frozen=True)
 class _Job:
     """One link to download."""
 
     url: str
     playlist: bool
-    # The line of the URL box to take out once this is done. Empty if that
-    # line stands for more than this, and has to stay.
-    line: str
+    # The link to take out of the URL box once this is done. Empty if that one
+    # stands for more than this, and has to stay.
+    typed: str
 
 
 def _left_over(jobs: Sequence[_Job], reports: Sequence[UrlReport]) -> tuple[list[_Job], set[str]]:
-    """What to run on "Retry failed", and which lines may leave the URL box.
+    """What to run on "Retry failed", and which links may leave the URL box.
 
     There is a report for every job, unless Cancel ended the run early.
     """
@@ -310,18 +333,18 @@ def _left_over(jobs: Sequence[_Job], reports: Sequence[UrlReport]) -> tuple[list
     for i, job in enumerate(jobs):
         report = reports[i] if i < len(reports) else None
         if report is None or report.cancelled:
-            keep.add(job.line)
-            if job.url != job.line:
+            keep.add(job.typed)
+            if job.url != job.typed:
                 retry.append(job)  # a video of a playlist: Download cannot start it alone
         for item in report.items if report else ():
             if item.status is not ItemStatus.FAILED:
                 continue
-            keep.add(job.line)
-            again = replace(job, line="") if report and report.cancelled else job
+            keep.add(job.typed)
+            again = replace(job, typed="") if report and report.cancelled else job
             if job.playlist and item.url != job.url:
                 again = replace(again, url=item.url, playlist=False)
             retry.append(again)
-    return retry, {job.line for job in jobs} - keep
+    return retry, {job.typed for job in jobs} - keep
 
 
 def startup_status(update_result: UpdateResult | None, ejs_status: str) -> tuple[str, str]:
@@ -458,6 +481,8 @@ class App(tk.Tk):
 
         self._queue_total: int = 0
         self._retry: list[_Job] = []  # what "Retry failed" would run
+        self._links_seen: set[str] = set()  # not to be pasted again by themselves
+        self._closing = False
         self._progress_determinate: bool = False
         self._close_retries: int = 0
         self._child_procs: set[subprocess.Popen[bytes]] = set()
@@ -473,16 +498,43 @@ class App(tk.Tk):
         self._set_status(*startup_status(update_result, describe_ejs_status()))
         self._center()
 
-        self.bind(
-            "<Return>",
-            lambda e: (
-                None
-                if isinstance(e.widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox))
-                else self._start_download()
-            ),
-        )
+        self._bind_keys()
+        self.url_text.focus_set()
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
         threading.Thread(target=self._fetch_version, daemon=True).start()
+
+    def _bind_keys(self) -> None:
+        """Everything can be done without a mouse, and Enter does what the thing
+        that has the focus is for."""
+        for enter in ("Return", "KP_Enter"):
+            self.url_text.bind(f"<{enter}>", self._on_enter)
+            # More specific than the one above, so this keeps its usual meaning.
+            self.url_text.bind(f"<Shift-{enter}>", lambda _event: None)
+            self.hist_list.bind(f"<{enter}>", self._open_history_entry)
+            self.bind_class("Button", f"<{enter}>", self._press_button)
+        # A text field takes Tab for itself, and there was no way out of it.
+        self.url_text.bind("<<NextWindow>>", self._focus_next)
+        self.url_text.bind("<<PrevWindow>>", self._focus_previous)
+        self.hist_list.bind("<FocusIn>", self._select_history_entry)
+        self.hist_list.bind("<Double-1>", self._open_history_entry)
+
+    @staticmethod
+    def _press_button(event: Any) -> None:
+        event.widget.invoke()
+
+    @staticmethod
+    def _focus_next(event: Any) -> str:
+        event.widget.tk_focusNext().focus_set()
+        return "break"  # or the field would add a tab character
+
+    @staticmethod
+    def _focus_previous(event: Any) -> str:
+        event.widget.tk_focusPrev().focus_set()
+        return "break"
+
+    def _on_enter(self, _event: Any) -> str:
+        self._start_download()
+        return "break"
 
     # ------------------------------------------------------------------
     # TTK styles
@@ -547,7 +599,7 @@ class App(tk.Tk):
 
         tk.Label(
             card,
-            text="YouTube URL(s) \u2014 one per line",
+            text="YouTube links \u2014 Shift+Enter for a new line",
             bg=BG_CARD,
             fg=TXT_MUTED,
             font=FONT_LABEL,
@@ -947,7 +999,6 @@ class App(tk.Tk):
         self.hist_list.pack(side="left", fill="both", expand=True, padx=6, pady=6)
         scrollbar.pack(side="right", fill="y", pady=6)
 
-        self.hist_list.bind("<Double-1>", self._history_dblclick)
         self._refresh_history_ui()
 
     # ------------------------------------------------------------------
@@ -1023,6 +1074,9 @@ class App(tk.Tk):
         from staying open indefinitely if the download thread blocks.
         """
         if self._download_active:
+            if not self._closing and not self._really_close():
+                return
+            self._closing = True
             self._stop_worker()
             self._close_retries += 1
             if self._close_retries < 25:
@@ -1030,6 +1084,14 @@ class App(tk.Tk):
                 return
         self._destroyed = True
         self.destroy()
+
+    @staticmethod
+    def _really_close() -> bool:
+        return messagebox.askyesno(
+            "Close While Downloading?",
+            "A download is still running. Close the app and cancel it?\n\n"
+            "Videos that are already saved stay.",
+        )
 
     def _stop_worker(self) -> None:
         """Make the download end soon, whatever it is doing.
@@ -1058,30 +1120,41 @@ class App(tk.Tk):
         self.status_lbl.configure(fg=colors.get(state, TXT_MUTED))
 
     def _get_urls(self) -> list[str]:
-        raw = self.url_text.get("1.0", "end").strip()
-        return [u.strip() for u in raw.splitlines() if u.strip()]
+        return split_links(self.url_text.get("1.0", "end"))
+
+    def _clipboard_text(self) -> str:
+        try:
+            return self.clipboard_get().strip()
+        except tk.TclError:  # empty, or no text
+            return ""
 
     def _paste_url(self) -> None:
-        try:
-            text = self.clipboard_get().strip()
-            self.url_text.delete("1.0", "end")
-            self.url_text.insert("1.0", text)
-        except Exception:  # noqa: S110
-            pass
+        text = self._clipboard_text()
+        if not text:
+            return
+        self._links_seen.update(split_links(text))
+        written = self.url_text.get("1.0", "end-1c")
+        between = "\n" if written and not written.endswith("\n") else ""
+        self.url_text.insert("end", between + text)
+        self.url_text.see("end")
+        self.url_text.focus_set()
 
     def _auto_paste(self, _event: Any) -> None:
+        """Put the links from the clipboard into an empty box, each only once.
+
+        The clipboard still holds a link after it has been downloaded, or after
+        the user has taken it out again.
+        """
         if self.url_text.get("1.0", "end").strip():
             return
-        try:
-            text = self.clipboard_get().strip()
-            # Only auto-paste lines that pass URL validation
-            valid_lines = [
-                ln for ln in text.splitlines() if ln.strip() and is_valid_url(ln.strip())
-            ]
-            if valid_lines:
-                self.url_text.insert("1.0", "\n".join(valid_lines))
-        except Exception:  # noqa: S110
-            pass
+        links = [
+            link
+            for link in split_links(self._clipboard_text())
+            if is_valid_url(link) and link not in self._links_seen
+        ]
+        if links:
+            self._links_seen.update(links)
+            self.url_text.insert("1.0", "\n".join(links))
 
     def _browse_folder(self) -> None:
         folder = filedialog.askdirectory(initialdir=resolve_folder(self.dir_var.get()))
@@ -1123,6 +1196,11 @@ class App(tk.Tk):
     # History
     # ------------------------------------------------------------------
     def _clear_history(self) -> None:
+        if not self._history or not messagebox.askyesno(
+            "Clear the History?",
+            "Remove every entry from the list?\n\nThe files you downloaded are not touched.",
+        ):
+            return
         self._history.clear()
         if not save_history(self._history):
             self._set_status("Warning: could not save history", "error")
@@ -1144,7 +1222,12 @@ class App(tk.Tk):
                 self.hist_list.insert("end", f"  {prefix}{ts}   {title}")
                 self.hist_list.itemconfig(idx, fg=color)  # type: ignore[call-arg]
 
-    def _history_dblclick(self, _event: Any) -> None:
+    def _select_history_entry(self, _event: Any) -> None:
+        """Show where the arrow keys start from."""
+        if not self.hist_list.curselection():  # type: ignore[no-untyped-call]
+            self.hist_list.selection_set("active")
+
+    def _open_history_entry(self, _event: Any) -> None:
         sel: tuple[int, ...] = self.hist_list.curselection()  # type: ignore[assignment]
         if not sel:
             return
@@ -1338,6 +1421,7 @@ class App(tk.Tk):
         self._download_active = True
         self._cancel_event.clear()
 
+        self._links_seen.update(job.typed for job in jobs)
         self._queue_total = len(jobs)
         self._progress_determinate = False
 
@@ -1496,7 +1580,9 @@ class App(tk.Tk):
         one question, and nothing waits for the answer.
         """
         asked_for = sum(item.wants_sign_in for report in reports for item in report.items)
-        if options.use_cookies or not asked_for or any(report.cancelled for report in reports):
+        if options.use_cookies or not asked_for or self._closing:
+            return
+        if any(report.cancelled for report in reports):
             return
         videos = "this video" if asked_for == 1 else f"{asked_for} of these videos"
         if messagebox.askyesno(
@@ -1513,11 +1599,11 @@ class App(tk.Tk):
 
     def _take_out_urls(self, done: set[str]) -> None:
         """Take *done* out of the URL box. More may have been typed meanwhile."""
-        lines = self.url_text.get("1.0", "end").splitlines()
-        left = [line for line in lines if line.strip() not in done]
-        if len(left) < len(lines):
-            self.url_text.delete("1.0", "end")
-            self.url_text.insert("1.0", "\n".join(left).strip())
+        if done.isdisjoint(self._get_urls()):
+            return  # and leave the cursor where it is
+        text = without_links(self.url_text.get("1.0", "end"), done)
+        self.url_text.delete("1.0", "end")
+        self.url_text.insert("1.0", text)
 
     def _on_error(self, msg: str) -> None:
         self.progress.configure(mode="determinate", value=0)

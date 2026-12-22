@@ -490,8 +490,8 @@ class TestStatusLine:
     def test_a_folder_that_cannot_be_made(self, tube: Tube, tmp_path: pathlib.Path) -> None:
         in_the_way = tmp_path / "file"
         in_the_way.touch()
-        video = tube.video("Intro", progressive("first"))
-        with open_window([video.url, video.url], in_the_way / "videos") as window:
+        urls = [tube.video(name, progressive(name)).url for name in ("One", "Two")]
+        with open_window(urls, in_the_way / "videos") as window:
             run = window.download()
             assert run.state == "error"
             assert "Failed 2" in run.status
@@ -716,6 +716,15 @@ class TestUrlBox:
         run = run_gui([video.url for video in videos], out, cancel=cancel)
         assert run.urls_left == [videos[1].url, videos[2].url]
         assert not run.can_retry  # Download does the same
+
+    def test_two_links_on_one_line(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(3)]
+        videos[1].media[0].status = 403
+        one, two, three = (video.url for video in videos)
+        run = run_gui([f"{one} {two}{three}", one], out)
+        assert tube.names(run.files) == ["clip-0", "clip-2"]
+        assert tube.extracted == [video.id for video in videos]  # and none of them twice
+        assert run.urls_left == [two]
 
 
 class TestHistory:
