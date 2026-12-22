@@ -752,8 +752,9 @@ class TestADownload:
         app.dir_var.set(str(out))
         app.format_var.set(gui.FORMAT_LABELS[preset])
         with local_tube() as tube:
-            video = tube.live("Show")
-            video.segments[9].hold(lambda: app.after(0, app._on_closing))
+            # As with YouTube: ffmpeg does not listen until the pause is over.
+            video = tube.live("Show", pause=5)
+            video.segments[2].hold(lambda: app.after(0, app._on_closing))
             app.url_text.insert("1.0", video.url)
             app.after(0, app._start_download)
             began = time.monotonic()
@@ -761,10 +762,14 @@ class TestADownload:
         assert time.monotonic() - began < 20
         (recording,) = out.iterdir()
         # There may have been no time to make it an MP3.
-        assert recording.suffix in ((".mp4",) if preset == "best" else (".mp4", ".mp3"))
+        assert recording.suffix in ((".mp4",) if preset == "best" else (".m4a", ".mp3"))
+        # Windows needs the end that ffmpeg gives the file.
+        assert recording.suffix == ".mp3" or b"mfra" in recording.read_bytes()
         seconds, codecs = probe(recording)
-        assert seconds >= 5
-        assert codecs in (["aac", "h264"], ["mp3"])
+        assert seconds >= 2
+        assert (
+            codecs == {".mp4": ["aac", "h264"], ".m4a": ["aac"], ".mp3": ["mp3"]}[recording.suffix]
+        )
 
     def test_a_yes_to_the_sign_in_runs_it_again(
         self,

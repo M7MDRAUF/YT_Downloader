@@ -1102,8 +1102,9 @@ class App(tk.Tk):
     def _on_closing(self) -> None:
         """Handle window close: cancel active download first, then destroy.
 
-        Forces destroy after ~5 seconds (25 retries) to prevent the window
-        from staying open indefinitely if the download thread blocks.
+        Forces destroy after ~10 seconds (50 retries) to prevent the window
+        from staying open indefinitely if the download thread blocks. An ffmpeg
+        that records a live stream can need most of them (engine.py).
         """
         if self._download_active:
             if not self._closing and not self._really_close():
@@ -1111,7 +1112,7 @@ class App(tk.Tk):
             self._closing = True
             self._stop_worker()
             self._close_retries += 1
-            if self._close_retries < 25:
+            if self._close_retries < 50:
                 self.after(200, self._on_closing)
                 return
         self._destroyed = True

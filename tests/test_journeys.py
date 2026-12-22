@@ -207,10 +207,13 @@ class TestLiveStream:
         # The index ffmpeg writes last. Without it Windows plays nothing.
         assert name.endswith(".mp3") or b"mfra" in run.files[name]
 
-    def test_stopping_it_keeps_it(self, tube: Tube, out: pathlib.Path, get: FrontEnd) -> None:
+    @pytest.mark.parametrize("preset", ["best", "mp4", "480p"])
+    def test_stopping_it_keeps_it(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd, preset: str
+    ) -> None:
         video, cancel = tube.live("Show"), Cancel()
         video.segments[9].hold(cancel)
-        run = get(video.url, out, cancel=cancel)
+        run = get(video.url, out, format_preset=preset, cancel=cancel)
         assert run.ok, run.text
         assert "Download complete" in run.text
         assert "The recording was stopped here" in run.text
@@ -246,9 +249,10 @@ class TestLiveStream:
             assert before.items() <= run.files.items()
         assert len(run.files) == 2
 
-    def test_vp9_can_be_shown_too(self, tube: Tube, out: pathlib.Path) -> None:
+    @pytest.mark.parametrize("apart", [True, False])
+    def test_vp9_can_be_shown_too(self, tube: Tube, out: pathlib.Path, apart: bool) -> None:
         # yt-dlp would put it into MPEG-TS, which no player recognises it in.
-        video, cancel = tube.live("Show", codec="vp9"), Cancel()
+        video, cancel = tube.live("Show", codec="vp9", apart=apart), Cancel()
         video.segments[9].hold(cancel)
         run = run_gui(video.url, out, cancel=cancel)
         (name,) = run.files
@@ -286,6 +290,28 @@ class TestLiveStream:
         assert not run.ok
         assert "Download cancelled." in run.text
         assert run.files == {}
+
+    def test_in_a_playlist_it_is_left_out(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd
+    ) -> None:
+        lessons = [tube.video(name, progressive(name)) for name in ("first", "last")]
+        videos = [lessons[0], tube.live("Show"), lessons[1]]
+        run = get(tube.playlist("Course", videos).url, out, playlist=True)
+        assert run.ok, run.text
+        assert tube.names(run.files) == ["first", "last"]
+        assert "live streams are left out of a list" in run.text.lower()
+
+    def test_retry_failed_does_not_start_it(self, tube: Tube, out: pathlib.Path) -> None:
+        lesson = tube.video("Lesson", progressive("lesson"))
+        lesson.media[0].status = 404
+        listing = tube.playlist("Course", [lesson, tube.live("Show")])
+        with open_window(listing.url, out, playlist=True) as window:
+            assert window.download().can_retry
+            lesson.media[0].status = 200
+            tube.extracted.clear()
+            run = window.retry()
+        assert run.ok, run.text
+        assert tube.extracted == [lesson.id]
 
 
 def _contents(folder: pathlib.Path) -> dict[str, bytes]:
