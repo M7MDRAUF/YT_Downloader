@@ -28,6 +28,7 @@ from tests.helpers import (
     PipCall,
     canonical,
     pip_report,
+    wheel_name,
 )
 from updater import CommandResult, Outcome, PackageChange, UpdateResult
 
@@ -992,6 +993,191 @@ class TestBrokenUpdateIsNotRetried:
         assert run_update(pip, state_path=state).outcome is Outcome.FAILED
         pip.failing_pins.clear()
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+
+class PowerCutError(BaseException):
+    """Ends the update where it is: nothing after it runs, as in a power cut."""
+
+
+class TestInterruptedInstall:
+    @staticmethod
+    def _cut_off(pip: FakePip, state: pathlib.Path) -> None:
+        """An update whose install changed yt-dlp and never got any further."""
+
+        def runner(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel, stop_when)
+            if pip.kinds()[-1] == "install":
+                raise PowerCutError
+            return result
+
+        with pytest.raises(PowerCutError):
+            updater.update_dependencies(
+                runner=runner, version_of=pip.version_of, log_path=None, state_path=str(state)
+            )
+        pip.calls.clear()
+
+    def test_is_on_record_only_while_it_runs(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        recorded: dict[str, bool] = {}
+
+        def progress(message: str, _skippable: bool) -> None:
+            recorded[message.split()[0]] = bool(updater.read_state(str(state)).get("installing"))
+
+        assert run_update(pip, progress, state_path=str(state)).outcome is Outcome.UPDATED
+        assert recorded == {
+            "Checking": False,
+            "Downloading": False,
+            "Installing": True,
+            "Verifying": True,
+        }
+        assert updater.read_state(str(state)) == {}
+
+    def test_that_left_yt_dlp_broken_is_found_at_the_next_start(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        self._cut_off(pip, state)
+        for _start in range(2):  # and again, until it is repaired
+            result = run_update(pip, state_path=str(state))
+            assert result.outcome is Outcome.BROKEN
+            assert "interrupted" in result.message
+            assert pip.kinds() == ["self-test"]  # tested first; pip would call it up to date
+            pip.calls.clear()
+
+    def test_that_did_no_harm_is_forgotten(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        self._cut_off(pip, state)
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.CURRENT
+        assert pip.kinds() == ["self-test", "check"]
+        pip.calls.clear()
+        run_update(pip, state_path=str(state))
+        assert pip.kinds() == ["check"]
+
+    def test_an_error_during_the_install_counts_as_one(self, tmp_path: pathlib.Path) -> None:
+        # The update never raises, but then nobody knows what is installed.
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+
+        def fail_at_the_install(message: str, _skippable: bool) -> None:
+            if message.startswith("Installing"):
+                raise RuntimeError("boom")
+
+        assert run_update(pip, fail_at_the_install, state_path=str(state)).outcome is Outcome.FAILED
+        assert "installing" in updater.read_state(str(state))
+
+
+class TestRollbackWithoutTheNetwork:
+    """The connection that brought a bad update may be gone when it has to be
+    undone, and then the app would be left broken."""
+
+    @staticmethod
+    def _bad_update_then_offline(pip: FakePip, state: pathlib.Path) -> UpdateResult:
+        pip.calls.clear()
+        return run_update(pip, _offline_from(pip, "Installing"), state_path=str(state))
+
+    def test_uses_the_wheels_of_the_last_update(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "yt-dlp-ejs": "0.8.0"},
+            latest={"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
+        pip.latest = {"yt-dlp": "2026.9.20", "yt-dlp-ejs": "0.9.1"}
+        assert self._bad_update_then_offline(pip, state).outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"}
+        assert pip.kinds().count("install") == 2  # no attempt over the network
+
+    def test_uses_the_wheels_bundled_with_the_windows_app(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundled = tmp_path / "wheels"
+        bundled.mkdir()
+        (bundled / wheel_name("yt-dlp", "2026.6.9")).write_bytes(b"PK")
+        monkeypatch.setenv(updater.BUNDLED_WHEELS_ENV, str(bundled))
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        result = self._bad_update_then_offline(pip, tmp_path / "venv" / "state.json")
+        assert result.outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_without_any_local_wheel_it_fails(self, tmp_path: pathlib.Path) -> None:
+        # The control for the two above.
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        result = self._bad_update_then_offline(pip, tmp_path / "state.json")
+        assert result.outcome is Outcome.BROKEN
+
+    def test_falls_back_to_the_index(self, tmp_path: pathlib.Path) -> None:
+        # certifi has no kept wheel: it was never updated by the app.
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "certifi": "2026.2.25"},
+            latest={"yt-dlp": "2026.8.19", "certifi": "2026.2.25"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
+        pip.latest = {"yt-dlp": "2026.9.20", "certifi": "2026.7.22"}
+        pip.calls.clear()
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.8.19", "certifi": "2026.2.25"}
+        _new, offline, online = [call.cmd for call in pip.calls if call.kind == "install"]
+        assert "--no-index" in offline
+        assert "--no-index" not in online
+
+    def test_keeps_one_wheel_per_package(self, tmp_path: pathlib.Path) -> None:
+        # In the environment, beside the state file; the versions now installed.
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "yt-dlp-ejs": "0.8.0"},
+            latest={"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"},
+        )
+        run_update(pip, state_path=str(state))
+        pip.latest["yt-dlp"] = "2026.9.20"
+        run_update(pip, state_path=str(state))
+        assert sorted(path.name for path in (tmp_path / updater.KEPT_WHEELS).iterdir()) == [
+            wheel_name("yt-dlp", "2026.9.20"),
+            wheel_name("yt-dlp-ejs", "0.9.0"),
+        ]
+
+    def test_an_update_that_was_undone_keeps_the_old_wheels(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        run_update(pip, state_path=str(state))
+        pip.latest["yt-dlp"] = "2026.9.20"
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.ROLLED_BACK
+        kept = [path.name for path in (tmp_path / updater.KEPT_WHEELS).iterdir()]
+        assert kept == [wheel_name("yt-dlp", "2026.8.19")]
+
+    def test_wheels_that_cannot_be_kept_do_not_fail_the_update(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        (tmp_path / updater.KEPT_WHEELS).write_text("a file is in the way", encoding="utf-8")
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        result = run_update(pip, state_path=str(tmp_path / "state.json"))
+        assert result.outcome is Outcome.UPDATED
 
 
 _BROKEN_APP_OPTIONS = {

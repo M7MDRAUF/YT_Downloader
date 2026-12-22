@@ -17,7 +17,9 @@ are the parts that change nothing:
    yt-dlp in a fresh interpreter. If pip fails part-way or that self-test
    fails, put the previous versions back. Skip cannot stop this phase: an
    interrupted install can leave a package half removed. Only a last-resort
-   timeout (``INSTALL_TIMEOUT``) ends a pip that has stopped responding.
+   timeout (``INSTALL_TIMEOUT``) ends a pip that has stopped responding. A
+   power cut still can: the state file says an install is running, and the
+   next start tests what it left before anything else.
 
 All phases take wheels only: resolving a source-only release runs its build
 code, which an unattended update must never do. Only a virtual environment
@@ -34,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,11 +53,17 @@ DISABLE_FLAG = "--no-update"
 DISABLE_ENV = "YT_DOWNLOADER_NO_UPDATE"
 LOG_FILE = os.path.join(DATA_DIR, "update.log")
 # What the next start needs to know: the nightly channel (see
-# _follows_nightly) and an update that failed its self-test. Both describe
-# one environment, so the file lives in it: the Windows app's venv and a
-# pip-installed copy share DATA_DIR but not their packages. (An environment
-# built afresh starts without it, and tries a held-back release once more.)
-STATE_FILE = os.path.join(sys.prefix, "yt-downloader-update-state.json")
+# _follows_nightly), an update that failed its self-test, and an install that
+# never finished. All describe one environment, so the file lives in it: the
+# Windows app's venv and a pip-installed copy share DATA_DIR but not their
+# packages.
+STATE_NAME = "yt-downloader-update-state.json"
+STATE_FILE = os.path.join(sys.prefix, STATE_NAME)
+# Beside it, the wheels the last updates installed: what a rollback needs, when
+# the connection that brought a bad update may be gone. The Windows app
+# (windows/bootstrap.py) names the folder with the ones it came with, too.
+KEPT_WHEELS = "yt-downloader-wheels"
+BUNDLED_WHEELS_ENV = "YT_DOWNLOADER_WHEELS"
 
 # The check only reads the index, so it can be given up on; pip's own
 # --timeout/--retries below bound each network call inside it.
@@ -568,9 +577,7 @@ def update_dependencies(
     turns either off.
     """
     log_path = LOG_FILE if log_path is _DEFAULT_PATH else log_path
-    state_path = STATE_FILE if state_path is _DEFAULT_PATH else state_path
-    state = _read_state(state_path) if state_path else {}
-    before = dict(state)
+    state = _State(STATE_FILE if state_path is _DEFAULT_PATH else state_path)
     log = _UpdateLog()
     try:
         result = _update(
@@ -583,22 +590,46 @@ def update_dependencies(
         )
     except Exception as exc:
         result = UpdateResult(Outcome.FAILED, f"Update failed: {exc}")
-        state = before  # half-updated bookkeeping is worse than none
-    if state_path and state != before:
-        with contextlib.suppress(OSError, TypeError, ValueError):
-            atomic_write_json(state_path, state)
+        state.revert()  # half-updated bookkeeping is worse than none
+    state.save()
     if log_path:
         log.write(log_path, result)
     return result
 
 
-def _read_state(path: str) -> dict[str, Any]:
+def read_state(path: str) -> dict[str, Any]:
+    """What a state file holds; nothing if it is missing or unreadable."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+class _State:
+    """The state file's contents (see STATE_FILE), written back on save()."""
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        self.data = read_state(path) if path else {}
+        self._saved = dict(self.data)
+
+    def save(self) -> bool:
+        """Write what has changed. False if that failed or there is no file."""
+        if self.path is None:
+            return False
+        if self.data != self._saved:
+            try:
+                atomic_write_json(self.path, self.data)
+            except (OSError, TypeError, ValueError):
+                return False
+            self._saved = dict(self.data)
+        return True
+
+    def revert(self) -> None:
+        """Back to what the file holds."""
+        self.data = dict(self._saved)
 
 
 def _follows_nightly(current: str | None, state: Mapping[str, Any]) -> bool:
@@ -621,9 +652,21 @@ def _update(
     runner: Runner,
     version_of: VersionLookup,
     log: "_UpdateLog",
-    state: dict[str, Any],
+    state: _State,
 ) -> UpdateResult:
-    nightly = _follows_nightly(version_of("yt-dlp"), state)
+    if "installing" in state.data:
+        # The last install never got as far as its own self-test. The check
+        # would not notice: it reads versions, not whether the files are there.
+        progress("Checking the interrupted update\u2026", False)
+        if not _self_test(runner, log):
+            return UpdateResult(  # still on record: tested again until it is repaired
+                Outcome.BROKEN,
+                "An interrupted update left yt-dlp broken. "
+                'Run: python -m pip install --force-reinstall "yt-dlp[default,pin]"',
+            )
+        del state.data["installing"]
+
+    nightly = _follows_nightly(version_of("yt-dlp"), state.data)
     progress("Checking for updates\u2026", True)
     # Whatever happens to the folder afterwards is no reason to report a failed
     # update: Windows can hold on to the files of a pip that was just killed.
@@ -645,7 +688,7 @@ def _update(
             pins = parse_report(f.read())
 
         attempt = sorted([canonical_name(name), version] for name, version in pins)
-        if pins and state.get("held_back") == attempt:
+        if pins and state.data.get("held_back") == attempt:
             # The same versions failed their self-test last time; installing,
             # rolling back and testing twice again on every start helps nobody.
             shown = _summarise([f"{name} {version}" for name, version in pins], 3)
@@ -657,7 +700,13 @@ def _update(
             stopped = _download(pins, wheels, progress, cancel, runner, log)
             if stopped is not None:
                 return stopped  # nothing was changed
-            result = _install(pins, wheels, progress, runner, version_of, log)
+            state.data["installing"] = attempt
+            state.save()
+            kept = os.path.join(os.path.dirname(state.path), KEPT_WHEELS) if state.path else None
+            result = _install(pins, wheels, kept, progress, runner, version_of, log)
+            del state.data["installing"]
+            if kept and result.outcome is Outcome.UPDATED:
+                _keep_wheels(wheels, kept)
         else:
             result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
 
@@ -665,14 +714,14 @@ def _update(
     # back: an install that failed (a locked file, the network) may work
     # next time.
     if result.outcome in (Outcome.ROLLED_BACK, Outcome.BROKEN):
-        state["held_back"] = attempt
+        state.data["held_back"] = attempt
     else:
-        state.pop("held_back", None)
+        state.data.pop("held_back", None)
     now = version_of("yt-dlp")
     if nightly and now is not None and not is_prerelease(now):
-        state["nightly_holdover"] = now
+        state.data["nightly_holdover"] = now
     else:
-        state.pop("nightly_holdover", None)
+        state.data.pop("nightly_holdover", None)
     return result
 
 
@@ -737,6 +786,7 @@ def _download(
 def _install(
     pins: list[tuple[str, str]],
     wheels: str,
+    kept: str | None,
     progress: Progress,
     runner: Runner,
     version_of: VersionLookup,
@@ -766,7 +816,8 @@ def _install(
     # versions of its exact pins (yt-dlp-ejs) — or the new versions do not
     # even import. Both leave a set nobody tested: put the old one back.
     progress("Restoring the previous versions\u2026", False)
-    _restore(before, runner, version_of, log)
+    folders = [d for d in (kept, os.environ.get(BUNDLED_WHEELS_ENV)) if d and os.path.isdir(d)]
+    _restore(before, folders, runner, version_of, log)
     if not _self_test(runner, log):
         return UpdateResult(
             Outcome.BROKEN,
@@ -793,16 +844,48 @@ def _install(
 
 
 def _restore(
-    before: Mapping[str, str | None], runner: Runner, version_of: VersionLookup, log: "_UpdateLog"
+    before: Mapping[str, str | None],
+    folders: Sequence[str],
+    runner: Runner,
+    version_of: VersionLookup,
+    log: "_UpdateLog",
 ) -> None:
-    """Reinstall the previous version of every package the install changed.
+    """Reinstall the previous version of every package the install changed,
+    from the wheels in *folders* if they are all there, otherwise with the
+    package index's help.
     Packages that were new are left in place: nothing else depends on them."""
     previous = [
         (name, old) for name, old in before.items() if old is not None and version_of(name) != old
     ]
-    if previous:
-        cmd = build_install_command(previous, wheels_only=False)
-        log.add("rollback", cmd, runner(cmd, INSTALL_TIMEOUT, None))
+    if not previous:
+        return
+    for index in (False, True) if folders else (True,):
+        cmd = build_install_command(previous, find_links=folders, index=index, wheels_only=False)
+        rollback = runner(cmd, INSTALL_TIMEOUT, None)
+        log.add("rollback", cmd, rollback)
+        if rollback.ok:
+            return
+
+
+def _keep_wheels(installed: str, kept: str) -> None:
+    """Copy the wheels in *installed* to *kept*, in place of the versions they
+    replaced. Failing costs a later rollback its local copy, nothing more."""
+
+    def package(filename: str) -> str:
+        return canonical_name(filename.split("-", 1)[0])
+
+    with contextlib.suppress(OSError):
+        os.makedirs(kept, exist_ok=True)
+        wheels = os.listdir(installed)
+        for wheel in wheels:
+            # Under its own name only once complete: pip trusts what it finds.
+            part = os.path.join(kept, wheel + ".part")
+            shutil.copyfile(os.path.join(installed, wheel), part)
+            os.replace(part, os.path.join(kept, wheel))
+        replaced = {package(wheel) for wheel in wheels}
+        for old in os.listdir(kept):
+            if old not in wheels and package(old) in replaced:
+                os.remove(os.path.join(kept, old))
 
 
 def _self_test(runner: Runner, log: "_UpdateLog") -> bool:
