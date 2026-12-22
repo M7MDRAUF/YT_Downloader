@@ -6,6 +6,7 @@ at the top of this module is standard library or equally dependency-free.
 """
 
 import contextlib
+import ctypes
 import dataclasses
 import io
 import os
@@ -30,6 +31,7 @@ from theme import (
     TXT_MUTED,
     TXT_PRIMARY,
     apply_icon,
+    scaler,
 )
 from updater import Outcome, Progress, UpdateResult
 
@@ -51,6 +53,25 @@ Events = queue.Queue[tuple[str, Any]]
 
 class Splash(Protocol):
     def run(self, events: Events) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Sharp windows
+# ---------------------------------------------------------------------------
+
+
+def make_dpi_aware() -> None:
+    """Tell Windows that this program sizes its windows for the screen by itself.
+
+    Otherwise, on a screen set to 125% or more, it draws them small and stretches
+    the picture, and all text is blurred. Only possible before the first window
+    of the process. For the scale of the main screen: Tk does not follow a window
+    to a screen with another one, so there Windows still has to stretch.
+    """
+    if sys.platform == "win32":
+        # OSError: it has been set before. AttributeError: Windows before 8.1.
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +213,7 @@ class UpdateSplash:
     ) -> None:
         self._cancel = cancel
         self._skippable = skippable
+        make_dpi_aware()  # not only main() opens it: the first-start setup does too
         self.root = tk.Tk()
         try:
             self._build(title, message)
@@ -206,13 +228,14 @@ class UpdateSplash:
         root.configure(bg=BG)
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.skip)
+        px = scaler(root)
 
         body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True, padx=24, pady=20)
+        body.pack(fill="both", expand=True, padx=px(24), pady=px(20))
 
         header = tk.Frame(body, bg=BG)
         header.pack(fill="x")
-        tk.Frame(header, bg=ACCENT, width=4).pack(side="left", fill="y", padx=(0, 10))
+        tk.Frame(header, bg=ACCENT, width=px(4)).pack(side="left", fill="y", padx=(0, px(10)))
         tk.Label(
             header,
             text=title,
@@ -228,10 +251,10 @@ class UpdateSplash:
             bg=BG,
             fg=TXT_MUTED,
             font=FONT_SMALL,
-            wraplength=380,
+            wraplength=px(380),
             justify="left",
             anchor="w",
-        ).pack(fill="x", pady=(14, 8))
+        ).pack(fill="x", pady=(px(14), px(8)))
 
         style = ttk.Style(root)
         style.theme_use("default")
@@ -242,10 +265,10 @@ class UpdateSplash:
             bordercolor=BG_INPUT,
             lightcolor=ACCENT,
             darkcolor=ACCENT,
-            thickness=6,
+            thickness=px(6),
         )
         self.progress = ttk.Progressbar(
-            body, style="Splash.Horizontal.TProgressbar", mode="indeterminate", length=380
+            body, style="Splash.Horizontal.TProgressbar", mode="indeterminate", length=px(380)
         )
         self.progress.pack(fill="x")
         self.progress.start(12)
@@ -263,9 +286,9 @@ class UpdateSplash:
             font=FONT_SMALL,
             cursor="hand2",
             bd=0,
-            padx=16,
+            padx=px(16),
         )
-        self.skip_btn.pack(anchor="e", pady=(14, 0), ipady=4)
+        self.skip_btn.pack(anchor="e", pady=(px(14), 0), ipady=px(4))
         if not self._skippable:
             self.skip_btn.configure(state="disabled")
 
@@ -402,6 +425,7 @@ def main(
     advisory lock is released when the file object is closed.
     """
     args = sys.argv[1:] if argv is None else list(argv)
+    make_dpi_aware()
     repair_marker = _repair_marker()
     try:
         lock = acquire_instance_lock()
