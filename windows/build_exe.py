@@ -29,7 +29,6 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-import tomllib
 from collections.abc import Iterator
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,9 +36,18 @@ if REPO not in sys.path:  # run as a script: make the app's modules importable
     sys.path.insert(0, REPO)
 
 from updater import installed_version, is_prerelease  # noqa: E402
+from version import __version__  # noqa: E402
 
 NAME = "YT Downloader"
-APP_MODULES = ("config.py", "download.py", "gui.py", "launcher.py", "theme.py", "updater.py")
+APP_MODULES = (
+    "config.py",
+    "download.py",
+    "gui.py",
+    "launcher.py",
+    "theme.py",
+    "updater.py",
+    "version.py",
+)
 
 # Parts of a CPython install the app never uses (paths relative to it,
 # lower-case, forward slashes).
@@ -140,11 +148,6 @@ def check_runtime(runtime: str) -> None:
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or exc
         raise SystemExit(f"The runtime in {runtime} is not usable:\n{detail}") from exc
-
-
-def _version() -> str:
-    with open(os.path.join(REPO, "pyproject.toml"), "rb") as f:
-        return str(tomllib.load(f)["project"]["version"])
 
 
 def _run(cmd: list[str], **kwargs: object) -> None:
@@ -279,7 +282,7 @@ def build(out: str, channel: str, make_zip: bool) -> str:
     """Build the app folder under *out*; return the path to the executable."""
     if sys.platform != "win32":
         raise SystemExit("The Windows build has to run on Windows.")
-    version = _version()
+    version = __version__
     root = os.path.join(out, NAME)
     fresh_folder(root)
 
