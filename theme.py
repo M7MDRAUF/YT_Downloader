@@ -24,6 +24,7 @@ TXT_MUTED = "#8b949e"
 TXT_SUCCESS = "#3fb950"
 TXT_ERROR = "#f85149"
 TXT_WARN = "#d29922"
+TXT_LINK = "#58a6ff"
 BORDER = "#30363d"
 BORDER_FIELD = "#6e7681"  # around what can be used: 3:1 against both sides
 
@@ -45,6 +46,7 @@ FONT_INPUT = (_FONT, 12)
 FONT_BTN = (_FONT, 12, "bold")
 FONT_SMALL = (_FONT, 10)
 FONT_HIST = (_FONT, 10)
+FONT_LINK = (_FONT, 10, "underline")
 
 # Beside the modules in both the repository and the Windows build; a plain
 # `pip install .` does not ship it, and the windows simply keep Tk's default.

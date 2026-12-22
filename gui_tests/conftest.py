@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from tests.helpers import cookie_stores_locked
+from tests.helpers import cookie_stores_locked, no_network
 
 
 def _why_tk_is_unusable() -> str | None:
@@ -74,10 +74,9 @@ def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path)
     monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
     monkeypatch.setattr(updater, "LOG_FILE", str(tmp_path / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(tmp_path / "update_state.json"))
+    monkeypatch.setattr(updater, "RELEASE_FILE", str(tmp_path / "app-release.json"))
+    monkeypatch.setattr(updater, "_fetch_latest_release", no_network)
     monkeypatch.setattr(gui, "missing_tools", list)  # whatever this computer lacks
-    # Its thread holds on to the window, and gives up on a main loop that does
-    # not run, as in most tests, only after a second.
-    monkeypatch.setattr(gui.App, "_fetch_version", lambda _self: None)
     # A failed start of the Windows app deletes the file this variable names.
     monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
 

@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -68,10 +69,12 @@ from theme import (
     FONT_HIST,
     FONT_INPUT,
     FONT_LABEL,
+    FONT_LINK,
     FONT_SMALL,
     FONT_SUB,
     FONT_TITLE,
     TXT_ERROR,
+    TXT_LINK,
     TXT_MUTED,
     TXT_PRIMARY,
     TXT_SUCCESS,
@@ -79,7 +82,8 @@ from theme import (
     apply_icon,
     scaler,
 )
-from updater import UpdateResult
+from updater import UpdateResult, newer_app_release
+from version import __version__
 
 _has_pil: bool | None = None  # None = not yet checked
 _Image: Any = None
@@ -503,7 +507,9 @@ class App(tk.Tk):
         self.deiconify()
         self.url_text.focus_set()
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
-        threading.Thread(target=self._fetch_version, daemon=True).start()
+        if update_result is not None:  # None: the user has switched updates off
+            looking = threading.Thread(target=self._look_for_new_version, daemon=True)
+            self.after(0, looking.start)  # it needs the main loop to show what it finds
 
     def _bind_keys(self) -> None:
         """Everything can be done without a mouse, and Enter does what the thing
@@ -679,9 +685,25 @@ class App(tk.Tk):
         tk.Label(titles, text="YouTube Downloader", bg=BG, fg=TXT_PRIMARY, font=FONT_TITLE).pack(
             anchor="w"
         )
-        self.subtitle_var = tk.StringVar(value="Paste a link, then press Enter or click Download")
-        tk.Label(titles, textvariable=self.subtitle_var, bg=BG, fg=TXT_MUTED, font=FONT_SUB).pack(
-            anchor="w"
+        hint = "Paste a link, then press Enter or click Download"
+        tk.Label(titles, text=hint, bg=BG, fg=TXT_MUTED, font=FONT_SUB).pack(anchor="w")
+
+        versions = tk.Frame(header, bg=BG)
+        versions.pack(side="right", anchor="n", pady=(self._px(8), 0))
+        text = f"Version {__version__}  \u2022  yt-dlp {get_ydl_version()}"
+        tk.Label(versions, text=text, bg=BG, fg=TXT_MUTED, font=FONT_SMALL).pack(anchor="e")
+        # Shown by _show_new_version().
+        self.new_version_btn = self._button(
+            versions,
+            "",
+            lambda: None,
+            bg=BG,
+            fg=TXT_LINK,
+            activebackground=BG,
+            font=FONT_LINK,
+            padx=0,
+            pady=0,
+            highlightbackground=BG,
         )
 
     def _build_links(self) -> None:
@@ -944,17 +966,20 @@ class App(tk.Tk):
             self._set_status("Warning: could not save settings", "error")
 
     # ------------------------------------------------------------------
-    # Version check
+    # New version of the app
     # ------------------------------------------------------------------
-    def _fetch_version(self) -> None:
-        try:
-            ver = get_ydl_version()
-        except Exception:
-            ver = "unknown"
-        self._safe_after(0, self._show_version, ver)
+    def _look_for_new_version(self) -> None:
+        """On a thread of its own: it can take seconds."""
+        release = newer_app_release()
+        if release is not None:
+            self._safe_after(0, self._show_new_version, *release)
 
-    def _show_version(self, ver: str) -> None:
-        self.subtitle_var.set(f"Paste a URL, press Enter or click Download  \u2022  yt-dlp {ver}")
+    def _show_new_version(self, version: str, url: str) -> None:
+        """A line to click, and nothing to answer: the app works as it is."""
+        self.new_version_btn.configure(
+            text=f"Version {version} is available", command=lambda: webbrowser.open(url)
+        )
+        self.new_version_btn.pack(anchor="e")
 
     # ------------------------------------------------------------------
     # Helpers

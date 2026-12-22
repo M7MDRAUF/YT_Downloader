@@ -3,6 +3,7 @@
 import io
 import pathlib
 import sys
+import threading
 import time
 import tkinter as tk
 from collections.abc import Callable, Iterator
@@ -10,6 +11,7 @@ from collections.abc import Callable, Iterator
 import pytest
 
 import config
+import download
 import gui
 import launcher
 import updater
@@ -18,6 +20,7 @@ from gui_tests.helpers import cut_off, find_widget
 from tests.media import hls, local_tube, progressive
 from theme import TXT_ERROR, TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
+from version import __version__
 
 CHECKBOX = "Update yt-dlp & dependencies at startup"
 
@@ -114,6 +117,66 @@ class TestSignInCheckbox:
         assert make_app(None).cookies_var.get() is True
         checkbox.invoke()
         assert config.load_config()["use_cookies"] is False
+
+
+class TestVersions:
+    PAGE = "https://github.com/M7MDRAUF/YT_Downloader/releases/tag/v9.9.9"
+    ON = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+
+    @staticmethod
+    def _run_for_a_moment(app: gui.App) -> None:
+        app.after(300, app.quit)
+        app.mainloop()
+
+    @staticmethod
+    def _buttons(app: gui.App) -> list[str]:
+        return [app.new_version_btn.cget("text")] if app.new_version_btn.winfo_manager() else []
+
+    def test_both_versions_are_shown(
+        self, make_app: Callable[[UpdateResult | None], gui.App]
+    ) -> None:
+        text = f"Version {__version__}  \u2022  yt-dlp {download.get_ydl_version()}"
+        assert find_widget(make_app(None), tk.Label, text).winfo_ismapped()
+
+    def test_a_newer_one_is_a_line_to_click(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        asked_on: list[threading.Thread] = []
+        opened: list[str] = []
+
+        def newer_app_release() -> tuple[str, str]:
+            asked_on.append(threading.current_thread())
+            return "9.9.9", self.PAGE
+
+        monkeypatch.setattr(gui, "newer_app_release", newer_app_release)
+        monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+        app = make_app(self.ON)
+        self._run_for_a_moment(app)
+        assert self._buttons(app) == ["Version 9.9.9 is available"]
+        assert cut_off(app) == []
+        assert opened == []  # not by itself
+        app.new_version_btn.invoke()
+        assert opened == [self.PAGE]
+        assert asked_on != [threading.main_thread()]
+
+    def test_nothing_is_shown_without_one(
+        self, make_app: Callable[[UpdateResult | None], gui.App]
+    ) -> None:
+        app = make_app(self.ON)  # and GitHub cannot be reached
+        self._run_for_a_moment(app)
+        assert self._buttons(app) == []
+
+    def test_nobody_is_asked_when_updates_are_off(
+        self,
+        make_app: Callable[[UpdateResult | None], gui.App],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        asked: list[str] = []
+        monkeypatch.setattr(gui, "newer_app_release", lambda: asked.append("asked"))
+        self._run_for_a_moment(make_app(None))
+        assert asked == []
 
 
 class TestEveryButtonCanBeSeen:

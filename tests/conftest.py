@@ -15,7 +15,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from tests.helpers import FakeBrowsers, cookie_stores_locked
+from tests.helpers import FakeBrowsers, cookie_stores_locked, no_network
 from tests.media import Tube, local_tube
 
 
@@ -113,12 +113,15 @@ def browsers(monkeypatch: pytest.MonkeyPatch) -> FakeBrowsers:
 def _no_real_update_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Keep the updater's log and state out of the real data directory and venv."""
+    """Keep the updater's log and state out of the real data directory and venv,
+    and do not ask GitHub about new versions."""
     import updater
 
     scratch = tmp_path_factory.mktemp("update-files")
     monkeypatch.setattr(updater, "LOG_FILE", str(scratch / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(scratch / "update_state.json"))
+    monkeypatch.setattr(updater, "RELEASE_FILE", str(scratch / "app-release.json"))
+    monkeypatch.setattr(updater, "_fetch_latest_release", no_network)
 
 
 @pytest.fixture(autouse=True)

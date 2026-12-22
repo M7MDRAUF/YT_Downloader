@@ -1260,7 +1260,7 @@ def _fetch_latest_release() -> Any:
 def newer_app_release(
     record_path: str = _DEFAULT_PATH,
     *,
-    fetch: Callable[[], Any] = _fetch_latest_release,
+    fetch: Callable[[], Any] | None = None,  # default: _fetch_latest_release
     now: Callable[[], float] = time.time,
 ) -> tuple[str, str] | None:
     """(version, page address) of a release newer than this one, else None.
@@ -1277,7 +1277,7 @@ def newer_app_release(
             record.data["checked"] = now()
             if not record.save():
                 return None
-            release = fetch()
+            release = (fetch or _fetch_latest_release)()
             record.data["version"] = str(release["tag_name"]).removeprefix("v")
             record.data["url"] = str(release["html_url"])
             record.save()

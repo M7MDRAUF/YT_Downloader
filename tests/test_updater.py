@@ -40,6 +40,10 @@ from tests.helpers import (
 )
 from updater import CommandResult, Outcome, PackageChange, UpdateResult
 
+# Before the fixtures in conftest.py put something else in their place.
+REAL_RELEASE_FILE = updater.RELEASE_FILE
+real_fetch = updater._fetch_latest_release
+
 
 def versions(mapping: dict[str, str]) -> Callable[[str], str | None]:
     """An installed-version lookup over *mapping*, matching names like pip does."""
@@ -2065,7 +2069,7 @@ class TestNewerAppRelease:
         assert not os.path.exists(updater.STATE_FILE)
 
     def test_the_record_lives_in_the_data_folder(self) -> None:
-        assert os.path.dirname(updater.RELEASE_FILE) == os.path.dirname(config.CONFIG_FILE)
+        assert os.path.dirname(REAL_RELEASE_FILE) == os.path.dirname(config.CONFIG_FILE)
 
     def test_the_request_says_nothing_about_the_user(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[tuple[Any, float]] = []
@@ -2075,7 +2079,7 @@ class TestNewerAppRelease:
             return io.BytesIO(b'{"tag_name": "v1.3.0"}')
 
         monkeypatch.setattr(updater.urllib.request, "urlopen", urlopen)
-        assert updater._fetch_latest_release() == {"tag_name": "v1.3.0"}
+        assert real_fetch() == {"tag_name": "v1.3.0"}
         [(request, timeout)] = seen
         assert request.full_url == (
             "https://api.github.com/repos/M7MDRAUF/YT_Downloader/releases/latest"

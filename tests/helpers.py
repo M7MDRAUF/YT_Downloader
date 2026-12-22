@@ -21,6 +21,12 @@ from packaging.version import Version
 
 from updater import CommandResult
 
+
+def no_network() -> None:
+    """In place of anything that would ask a server."""
+    raise OSError("tests may not use the network")
+
+
 # ---------------------------------------------------------------------------
 # Browsers
 # ---------------------------------------------------------------------------
