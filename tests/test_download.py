@@ -10,10 +10,16 @@ from typing import Any
 
 import pytest
 import yt_dlp
+from yt_dlp import cookies as browser_cookies
+from yt_dlp.utils import DownloadError
 
 import download
 import engine
 from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport
+from tests.helpers import SIGNED_IN, FakeBrowsers
+
+# Before any fixture puts something else in its place.
+REAL_EXTRACT = browser_cookies.extract_cookies_from_browser
 
 
 class TestIsValidUrl:
@@ -453,46 +459,92 @@ class TestHasFfmpeg:
         download.has_ffmpeg.cache_clear()
 
 
-class TestGetCookiesBrowser:
-    def test_returns_first_successful_browser(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+class TestReadSignIn:
+    """Which browser the YouTube sign-in comes from, and what is taken along."""
+
+    @pytest.fixture(autouse=True)
+    def _with_deno(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(download, "_find_deno", lambda: "/fake/deno")
+
+    @staticmethod
+    def _cookies(jar: Any) -> list[str]:
+        return sorted(f"{cookie.domain} {cookie.name}" for cookie in jar or ())
+
+    def test_only_the_cookies_of_youtube_are_taken(self, browsers: FakeBrowsers) -> None:
+        elsewhere = (
+            ".google.com SID",
+            "mail.google.com COMPASS",
+            ".bank.example session",
+            ".notyoutube.com LOGIN_INFO",
+            "youtube.com.evil.example LOGIN_INFO",
+        )
+        browsers.cookies = {"firefox": (*SIGNED_IN, *elsewhere, "www.youtube.com ST-1")}
+        cookies, warning = download.read_sign_in()
+        assert self._cookies(cookies) == [*SIGNED_IN, "www.youtube.com ST-1"]
+        assert warning == ""
+
+    def test_firefox_comes_first_and_the_rest_stay_closed(self, browsers: FakeBrowsers) -> None:
+        browsers.cookies = {"chrome": SIGNED_IN, "firefox": SIGNED_IN}
+        assert download.read_sign_in().cookies is not None
+        assert browsers.opened == ["firefox"]
+
+    @pytest.mark.parametrize(
+        "firefox",
+        [
+            FileNotFoundError("could not find firefox cookies database"),
+            PermissionError(13, "in use"),
+            DownloadError("Could not copy Chrome cookie database"),
+            (),
+            (".example.org LOGIN_INFO", ".example.org SAPISID"),
+            # Everyone who has opened YouTube has these; they are no sign-in.
+            (".youtube.com VISITOR_INFO1_LIVE", ".youtube.com PREF"),
+            # What is left after signing out (see _has_auth_cookies in yt-dlp).
+            (".youtube.com __Secure-3PAPISID",),
+        ],
+    )
+    def test_a_browser_that_is_not_signed_in_is_passed_over(
+        self, browsers: FakeBrowsers, firefox: Any
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", False)
-        monkeypatch.setattr(download, "_cookies_browser_cache", None)
+        browsers.cookies = {"firefox": firefox, "edge": SIGNED_IN}
+        cookies, warning = download.read_sign_in()
+        assert self._cookies(cookies) == list(SIGNED_IN)
+        assert warning == ""
+        assert browsers.opened == ["firefox", "chrome", "edge"]
 
-        class _OK:
-            def __init__(self, opts: dict[str, object]) -> None:
-                self.cookiejar = object()
-
-            def __enter__(self) -> "_OK":
-                return self
-
-            def __exit__(self, *_e: object) -> None:
-                return None
-
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _OK)
-        assert download.get_cookies_browser() == download._BROWSERS[0]
-
-    def test_returns_none_when_all_fail(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+    def test_without_any_there_is_a_warning(
+        self, browsers: FakeBrowsers, capfd: pytest.CaptureFixture[str]
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", False)
-        monkeypatch.setattr(download, "_cookies_browser_cache", None)
+        cookies, warning = download.read_sign_in()
+        assert cookies is None
+        assert "Firefox" in warning
+        assert browsers.opened == list(download._BROWSERS)
+        assert capfd.readouterr() == ("", "")
 
-        def _boom(_opts: dict[str, object]) -> None:
-            raise RuntimeError("locked")
+    def test_the_answer_is_not_kept(self, browsers: FakeBrowsers) -> None:
+        assert download.read_sign_in().cookies is None
+        browsers.cookies = {"firefox": SIGNED_IN}
+        assert download.read_sign_in().cookies is not None
+        browsers.cookies = {}
+        assert download.read_sign_in().cookies is None
 
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", _boom)
-        assert download.get_cookies_browser() is None
-
-    def test_positive_result_is_cached(
-        self, monkeypatch: pytest.MonkeyPatch, real_cookie_probe: object
+    def test_a_missing_javascript_runtime_is_mentioned(
+        self, browsers: FakeBrowsers, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(download, "_cookies_browser_checked", True)
-        monkeypatch.setattr(download, "_cookies_browser_cache", "firefox")
-        # Would raise if the cache were not consulted first.
-        monkeypatch.setattr(download.yt_dlp, "YoutubeDL", None)
-        assert download.get_cookies_browser() == "firefox"
+        monkeypatch.setattr(download, "_find_deno", lambda: None)
+        browsers.cookies = {"firefox": SIGNED_IN}
+        cookies, warning = download.read_sign_in()
+        assert cookies is not None
+        assert "Deno" in warning
+
+    def test_yt_dlp_itself_is_quiet_about_a_missing_browser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        """The real function, in a home folder with no browser in it."""
+        monkeypatch.setattr(browser_cookies, "extract_cookies_from_browser", REAL_EXTRACT)
+        for name in ("APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE", "XDG_CONFIG_HOME"):
+            monkeypatch.setenv(name, str(tmp_path))
+        assert download.read_sign_in().cookies is None
+        assert capfd.readouterr() == ("", "")
 
 
 class TestTerminalEvents:
@@ -543,6 +595,7 @@ class TestBuildArgParser:
                 "--sponsorblock",
                 "--playlist",
                 "--prefer-direct",
+                "--use-cookies",
             ]
         )
         assert args.url == "https://youtu.be/x"
@@ -552,6 +605,7 @@ class TestBuildArgParser:
         assert args.sponsorblock
         assert args.playlist
         assert args.prefer_direct_formats
+        assert args.use_cookies
 
     def test_defaults_are_off(self) -> None:
         args = download.build_arg_parser().parse_args(["u"])
@@ -560,6 +614,7 @@ class TestBuildArgParser:
         assert not args.sponsorblock
         assert not args.playlist
         assert not args.prefer_direct_formats
+        assert not args.use_cookies
 
     def test_rejects_unknown_preset(self) -> None:
         with pytest.raises(SystemExit):
@@ -659,10 +714,11 @@ class TestMain:
             [
                 *("https://youtu.be/abc", "-o", "out", "-f", "720p"),
                 *("--subtitles", "--sponsorblock", "--playlist", "--prefer-direct"),
+                "--use-cookies",
             ]
         )
         assert fake_engine.url == "https://youtu.be/abc"
-        assert fake_engine.options == DownloadOptions("out", "720p", True, True, True, True)
+        assert fake_engine.options == DownloadOptions("out", "720p", True, True, True, True, True)
 
     def test_does_not_prompt_when_piped(
         self, monkeypatch: pytest.MonkeyPatch, fake_engine: FakeEngine
@@ -787,26 +843,19 @@ class TestPromptRobustness:
         assert fake_engine.options.output_dir == "downloads"
 
 
-class TestCookiesBranch:
-    """The cookies-found branch of build_ydl_opts.
+class TestTheOptionsOpenNoBrowser:
+    """The self-test after an update builds them too (updater.py)."""
 
-    The autouse hermeticity fixture stubs get_cookies_browser to return None,
-    which left this line unexercised — the one real coverage cost of keeping
-    the suite out of the developer's cookie stores.
-    """
+    def test_whatever_is_asked_for(self) -> None:
+        opts = download.build_ydl_opts(playlist=True, subtitles=True, sponsorblock=True)
+        assert "cookiesfrombrowser" not in opts
+        assert "cookiefile" not in opts
 
-    def test_sets_cookiesfrombrowser_when_a_browser_is_found(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(download, "get_cookies_browser", lambda: "firefox")
-        opts = download.build_ydl_opts()
-        assert opts["cookiesfrombrowser"] == ("firefox",)
-
-    def test_omits_cookiesfrombrowser_when_none_found(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
-        assert "cookiesfrombrowser" not in download.build_ydl_opts()
+    def test_control_a_test_that_opens_one_is_caught(self, cookie_stores: list[str]) -> None:
+        # Not by the refusal alone: the app takes that for a missing browser.
+        assert download.read_sign_in().cookies is None
+        assert cookie_stores == list(download._BROWSERS)
+        cookie_stores.clear()
 
 
 class TestBundledEjsDetection:

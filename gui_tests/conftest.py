@@ -19,6 +19,8 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
+from tests.helpers import cookie_stores_locked
+
 
 def _why_tk_is_unusable() -> str | None:
     if not hasattr(tk.Tk, "mainloop"):
@@ -47,9 +49,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(autouse=True)
 def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
-    """Never read or write the real settings, history, lock or cookie stores."""
+    """Never read or write the real settings, history or lock."""
     import config
-    import download
     import gui
     import launcher
     import updater
@@ -57,11 +58,18 @@ def _isolated_user_data(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path)
     monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / ".yt_config.json"))
     monkeypatch.setattr(gui, "HISTORY_FILE", str(tmp_path / ".yt_history.json"))
     monkeypatch.setattr(launcher, "_LOCK_FILE", str(tmp_path / ".yt_gui.lock"))
-    monkeypatch.setattr(download, "get_cookies_browser", lambda: None)
     monkeypatch.setattr(updater, "LOG_FILE", str(tmp_path / "update.log"))
     monkeypatch.setattr(updater, "STATE_FILE", str(tmp_path / "update_state.json"))
     # A failed start of the Windows app deletes the file this variable names.
     monkeypatch.delenv(launcher.REPAIR_MARKER_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_browser_cookies() -> Iterator[None]:
+    """Fail a test that tried to open a real browser's cookies."""
+    with cookie_stores_locked() as opened:
+        yield
+    assert not opened, f"the test tried to open the cookies of {', '.join(opened)}"
 
 
 @pytest.fixture

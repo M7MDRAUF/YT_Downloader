@@ -20,9 +20,11 @@ from collections.abc import Iterator
 
 import pytest
 
-import download
+from tests.helpers import SIGNED_IN, FakeBrowsers
 from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, open_window, run_cli, run_gui
 from tests.media import (
+    AGE_CHECK,
+    BOT_CHECK,
     PRIVATE,
     REMOVED,
     HarnessError,
@@ -312,12 +314,8 @@ class TestChannelLink:
 
 @pytest.fixture(scope="module")
 def mix_run(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GuiRun]:
-    """A Mix downloaded once for both tests below, as 200 videos take a while.
-
-    Fixtures of this scope run before the one that stubs the cookie probe.
-    """
-    with pytest.MonkeyPatch.context() as patch, local_tube() as tube:
-        patch.setattr(download, "get_cookies_browser", lambda: None)
+    """A Mix downloaded once for both tests below, as 200 videos take a while."""
+    with local_tube() as tube:
         mix = tube.mix("My Mix", lambda n: tube.video(f"Song {n}", progressive(f"{n}", size=64)))
         yield run_gui(mix.url, tmp_path_factory.mktemp("mix"), playlist=True)
 
@@ -588,6 +586,101 @@ class TestRetryFailed:
                 patch.setattr(tube, "listings", {})
                 assert window.download().can_retry
             assert len(window.retry().files) == 2
+
+
+class TestSignIn:
+    """Videos that YouTube shows only to someone it knows."""
+
+    @pytest.fixture(autouse=True)
+    def _signed_in(self, browsers: FakeBrowsers, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("download._find_deno", lambda: "/fake/deno")
+        browsers.cookies = {"firefox": SIGNED_IN}
+
+    def test_the_window_asks_once_and_yes_retries_what_failed(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        videos = [
+            tube.video("One", progressive("first")),
+            tube.video("Two", progressive("second"), sign_in=AGE_CHECK),
+            tube.video("Three", progressive("third"), sign_in=BOT_CHECK),
+        ]
+        with open_window([video.url for video in videos], out, answer=True) as window:
+            run = window.download()
+            assert run.ok, run.text
+            assert len(run.questions) == 1
+            assert "ban" in run.questions[0]
+            assert run.urls_left == []
+            assert tube.names(run.files) == ["first", "second", "third"]
+            # Only what had failed was tried again, with one look at the browser.
+            assert tube.extracted == [video.id for video in (*videos, *videos[1:])]
+            assert browsers.opened == ["firefox"]
+            assert window.settings()["use_cookies"] is True
+
+    def test_no_leaves_everything_as_it_is(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), sign_in=AGE_CHECK)
+        with open_window(video.url, out, answer=False) as window:
+            run = window.download()
+            assert len(run.questions) == 1
+            assert run.state == "error"
+            assert "sign in" in run.status
+            assert run.can_retry
+            assert run.urls_left == [video.url]
+            assert browsers.opened == []
+            assert window.settings()["use_cookies"] is False
+
+    def test_there_is_no_question_when_it_would_not_help(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        private = tube.video("Secret", unavailable=PRIVATE)
+        assert run_gui(private.url, out, answer=True).questions == []
+        browsers.cookies = {}
+        adult = tube.video("Intro", progressive("first"), sign_in=AGE_CHECK)
+        run = run_gui(adult.url, out, answer=True, use_cookies=True)
+        assert run.questions == []
+        assert run.state == "error"
+        assert "Firefox" in run.status
+
+    def test_nor_after_a_cancel(self, tube: Tube, out: pathlib.Path) -> None:
+        adult = tube.video("One", progressive("first"), sign_in=AGE_CHECK)
+        other, cancel = tube.video("Two", progressive("second")), Cancel()
+        other.page.hold(cancel)
+        run = run_gui([adult.url, other.url], out, answer=True, cancel=cancel)
+        assert run.questions == []
+
+    def test_one_look_at_the_browser_for_a_whole_queue(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        videos = [
+            tube.video(f"Clip {n}", progressive(f"clip-{n}"), sign_in=BOT_CHECK) for n in range(3)
+        ]
+        with open_window([video.url for video in videos], out, use_cookies=True) as window:
+            run = window.download()
+            assert run.ok, run.text
+            assert browsers.opened == ["firefox"]
+            # The next batch looks again: the user may have signed out.
+            window.type(videos[0].url)
+            window.download()
+            assert browsers.opened == ["firefox", "firefox"]
+
+    def test_a_sign_in_that_cannot_be_read_stops_nothing(
+        self, tube: Tube, out: pathlib.Path, get: FrontEnd, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"firefox": PermissionError(13, "in use")}
+        run = get(tube.video("Intro", progressive("first")).url, out, use_cookies=True)
+        assert run.ok, run.text
+        assert "Firefox" in run.text
+
+    def test_the_command_names_its_option(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        video = tube.video("Intro", progressive("first"), sign_in=BOT_CHECK)
+        run = run_cli([video.url], out)
+        assert run.exit_code == 1
+        assert "--use-cookies" in run.text
+        assert browsers.opened == []
+        assert run_cli([video.url, "--use-cookies"], out).ok
 
 
 class TestUrlBox:

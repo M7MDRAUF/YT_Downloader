@@ -52,6 +52,9 @@ _DEFAULTS: dict[str, Any] = {
     "sponsorblock": False,
     "playlist": False,
     "prefer_direct_formats": False,
+    # Whoever has these cookies can act as the user on YouTube, so the user
+    # decides (see read_sign_in in download.py).
+    "use_cookies": False,
     # Upgrade yt-dlp and its dependencies on every GUI start (see updater.py).
     "auto_update": True,
 }

@@ -364,6 +364,7 @@ class TestAutoUpdateCheckbox:
         app.sponsor_var = _Var(False)  # type: ignore[assignment]
         app.playlist_var = _Var(False)  # type: ignore[assignment]
         app.prefer_direct_var = _Var(False)  # type: ignore[assignment]
+        app.cookies_var = _Var(False)  # type: ignore[assignment]
         app.auto_update_var = _Var(True)  # type: ignore[assignment]
         return app
 

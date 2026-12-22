@@ -92,6 +92,20 @@ class TestAutoUpdateCheckbox:
         assert make_app(None).auto_update_var.get() is False
 
 
+class TestSignInCheckbox:
+    def test_off_by_default_and_saved_at_once(
+        self, make_app: Callable[[UpdateResult | None], gui.App]
+    ) -> None:
+        app = make_app(None)
+        assert app.cookies_var.get() is False
+        checkbox = find_widget(app, tk.Checkbutton, f"{gui.SIGN_IN_OPTION} (cookies)")
+        checkbox.invoke()
+        assert config.load_config()["use_cookies"] is True
+        assert make_app(None).cookies_var.get() is True
+        checkbox.invoke()
+        assert config.load_config()["use_cookies"] is False
+
+
 class TestAfterADownload:
     GOOD = "https://youtu.be/good"
     BAD = "https://youtu.be/bad"

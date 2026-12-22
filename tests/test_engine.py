@@ -22,7 +22,10 @@ from yt_dlp.utils import PostProcessingError, ThrottledDownload
 import download
 import engine
 from engine import DownloadOptions, ItemResult, ItemStatus, UrlReport, download_url, summarise
+from tests.helpers import SIGNED_IN, FakeBrowsers
 from tests.media import (
+    AGE_CHECK,
+    BOT_CHECK,
     PRIVATE,
     REMOVED,
     Tube,
@@ -766,6 +769,88 @@ class TestSubtitleLanguages:
         assert list(chosen or {}) == expected
 
 
+class TestSignIn:
+    """The browser's YouTube sign-in, which YouTube wants for some videos."""
+
+    @pytest.fixture(autouse=True)
+    def _with_deno(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(download, "_find_deno", lambda: "/fake/deno")
+
+    def test_no_browser_is_opened_unless_asked_to(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"firefox": SIGNED_IN}
+        report = fetch(tube.video("Intro", progressive("first")).url, out)
+        assert statuses(report) == [SAVED]
+        assert browsers.opened == []
+        assert tube.cookies == [set()]
+
+    def test_yt_dlp_gets_the_cookies_of_youtube_alone(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"firefox": (*SIGNED_IN, ".google.com SID", ".bank.example session")}
+        video = tube.video("Intro", progressive("first"), sign_in=AGE_CHECK)
+        report = fetch(video.url, out, use_cookies=True)
+        assert statuses(report) == [SAVED]
+        assert report.notice == ""
+        assert tube.cookies == [{".youtube.com"}]
+
+    def test_a_sign_in_that_was_read_before_is_used(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"firefox": SIGNED_IN}
+        sign_in = download.read_sign_in()
+        browsers.opened.clear()
+        for name in ("One", "Two"):
+            video = tube.video(name, progressive(name), sign_in=BOT_CHECK)
+            report = download_url(
+                video.url,
+                DownloadOptions(str(out), use_cookies=True),
+                Listener(),
+                threading.Event(),
+                sign_in,
+            )
+            assert statuses(report) == [SAVED]
+        assert browsers.opened == []
+
+    def test_the_download_goes_on_without_one(
+        self, tube: Tube, out: pathlib.Path, browsers: FakeBrowsers
+    ) -> None:
+        browsers.cookies = {"firefox": PermissionError(13, "in use")}
+        report = fetch(tube.video("Intro", progressive("first")).url, out, use_cookies=True)
+        assert statuses(report) == [SAVED]
+        assert "Firefox" in report.notice
+        assert summarise([report]).splitlines()[1:] == [report.notice]
+
+    def test_a_missing_javascript_runtime_is_mentioned(
+        self,
+        tube: Tube,
+        out: pathlib.Path,
+        browsers: FakeBrowsers,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(download, "_find_deno", lambda: None)
+        browsers.cookies = {"firefox": SIGNED_IN}
+        report = fetch(tube.video("Intro", progressive("first")).url, out, use_cookies=True)
+        assert "Deno" in report.notice
+
+    @pytest.mark.parametrize(
+        ("fields", "wanted"),
+        [
+            ({"sign_in": BOT_CHECK}, True),
+            ({"sign_in": AGE_CHECK}, True),
+            ({"unavailable": PRIVATE}, False),  # being signed in rarely helps
+            ({"unavailable": REMOVED}, False),
+        ],
+    )
+    def test_which_failures_it_would_help(
+        self, tube: Tube, out: pathlib.Path, fields: dict[str, Any], wanted: bool
+    ) -> None:
+        report = fetch(tube.video("Intro", progressive("first"), **fields).url, out)
+        assert statuses(report) == [FAILED]
+        assert report.items[0].wants_sign_in is wanted
+
+
 class TestOptions:
     def test_they_reach_yt_dlp(self, out: pathlib.Path) -> None:
         options = DownloadOptions(
@@ -803,7 +888,7 @@ class TestOptions:
 
 
 _BROKEN_HINT = "YouTube changed something and yt-dlp can't handle it yet."
-_BOT_HINT = "Sign in to YouTube in Firefox or Chrome, then retry."
+_BOT_HINT = "YouTube wants you to sign in for this video."
 _ACCESS_HINT = "This video isn't accessible"
 _RATE_HINT = "YouTube is rate-limiting requests."
 _REPORT_TAIL = (
@@ -841,6 +926,18 @@ class TestFriendlyError:
                 _BOT_HINT,
                 "[youtube] abc: Sign in to confirm you're not a bot",
             ),
+            (
+                f"ERROR: [youtube] abc: {AGE_CHECK}",
+                _BOT_HINT,
+                "[youtube] abc: Sign in to confirm your age. This video may be inappropriate for "
+                "some users.",
+            ),
+            (
+                "ERROR: [youtube:tab] WL: Login details are needed to download this content. "
+                "Use --cookies-from-browser or --cookies for the authentication",
+                _BOT_HINT,
+                "[youtube:tab] WL: Login details are needed to download this content.",
+            ),
             ("ERROR: [youtube] abc: Private video", _ACCESS_HINT, "[youtube] abc: Private video"),
             (
                 "ERROR: [youtube] abc: Video unavailable",
@@ -871,6 +968,27 @@ class TestFriendlyError:
         result = engine.friendly_error(raw)
         assert hint in result
         assert result.endswith(f"(Reason: {reason})")
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            BOT_CHECK,
+            AGE_CHECK,
+            PRIVATE,
+            "Join this channel to get access to members-only content like this video",
+        ],
+    )
+    def test_names_the_option_that_would_help(self, raw: str) -> None:
+        hint = engine.friendly_error(raw)
+        assert "Use my browser's YouTube sign-in" in hint
+        assert "--use-cookies" in hint
+        assert "--cookies-from-browser" not in hint  # which is not an option of this app
+        assert len(hint) <= 300
+
+    @pytest.mark.parametrize("raw", [BOT_CHECK, AGE_CHECK, PRIVATE, REMOVED])
+    def test_but_not_when_it_is_on_or_no_use(self, raw: str) -> None:
+        hint = engine.friendly_error(raw, use_cookies=raw != REMOVED)
+        assert "--use-cookies" not in hint
 
     def test_strips_report_boilerplate(self) -> None:
         result = engine.friendly_error(
@@ -948,6 +1066,10 @@ class TestSummarise:
     def test_notices_and_warnings_follow(self) -> None:
         report = _report(_item(SAVED, warnings=("No subtitles",)), notice="only the first 200")
         assert summarise([report]).splitlines()[1:] == ["only the first 200", "No subtitles"]
+
+    def test_the_same_notice_is_given_once(self) -> None:
+        reports = [_report(_item(SAVED), notice="No sign-in")] * 2
+        assert summarise(reports) == "Saved 2\nNo sign-in"
 
     def test_the_same_warning_is_given_once(self) -> None:
         items = [_item(SAVED, warnings=("No subtitles",))] * 3

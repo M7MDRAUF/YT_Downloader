@@ -14,17 +14,19 @@ import sys
 import sysconfig
 import threading
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import yt_dlp
+from yt_dlp import cookies as browser_cookies
+from yt_dlp.cookies import YoutubeDLCookieJar
 
 # ---------------------------------------------------------------------------
 # Constants — single source of truth for ydl options
 # ---------------------------------------------------------------------------
 
-# Firefox first: Chrome triggers noisy DPAPI errors on Windows even when it
-# ultimately falls back.  Putting Firefox first avoids those spurious ERRORs.
+# Firefox first: on Windows, Chrome and the browsers made from it encrypt their
+# cookies in a way that no other program can undo.
 _BROWSERS: tuple[str, ...] = (
     "firefox",
     "chrome",
@@ -159,32 +161,72 @@ def is_mix_url(url: str) -> bool:
     return lists[0].startswith("RD")
 
 
-def get_cookies_browser() -> str | None:
-    """Return the first browser whose cookie store is accessible, or None.
+# ---------------------------------------------------------------------------
+# The browser's YouTube sign-in
+# ---------------------------------------------------------------------------
 
-    Only positive results are cached — if no browser is found, the next call
-    will probe again (the browser may have been temporarily locked or updating).
+# What the option is called, in the window and on the command line.
+SIGN_IN_OPTION = "Use my browser's YouTube sign-in"
+
+_NO_SIGN_IN = (
+    "No browser on this computer gave a YouTube sign-in, so the download went on without one. "
+    "Sign in to YouTube in Firefox, then retry."
+)
+_NO_RUNTIME = (
+    "Downloads with a sign-in need Deno, which was not found. Get it from https://deno.com."
+)
+
+
+class SignIn(NamedTuple):
+    """The YouTube sign-in of a browser, for one batch of downloads."""
+
+    cookies: YoutubeDLCookieJar | None
+    warning: str = ""  # for the user, when it will not work
+
+
+def read_sign_in() -> SignIn:
+    """Read the sign-in of the first browser that is signed in to YouTube.
+
+    Never raises: without a sign-in most videos can still be downloaded. It
+    can take seconds, so call it once per batch and not from the main thread.
+    Nothing is kept for the next batch, by which time the user may have signed
+    in, or out.
     """
-    global _cookies_browser_cache, _cookies_browser_checked
-    if _cookies_browser_checked:
-        return _cookies_browser_cache
-    for browser in _BROWSERS:
-        try:
-            with yt_dlp.YoutubeDL(
-                {"cookiesfrombrowser": (browser,), "quiet": True, "no_warnings": True}
-            ) as ydl:
-                _ = ydl.cookiejar  # triggers cookie load
-            _cookies_browser_cache = browser
-            _cookies_browser_checked = True
-            return browser
-        except Exception:  # noqa: S112 — intentional: probe browsers in order
-            continue
-    # Don't cache negative results — allow retry on next download
-    return None
+    cookies = next(filter(None, map(_youtube_cookies, _BROWSERS)), None)
+    if cookies is None:
+        return SignIn(None, _NO_SIGN_IN)
+    # With an account, yt-dlp asks YouTube only for formats whose addresses
+    # take JavaScript to work out.
+    return SignIn(cookies, "" if _find_deno() else _NO_RUNTIME)
 
 
-_cookies_browser_cache: str | None = None
-_cookies_browser_checked: bool = False
+def _youtube_cookies(browser: str) -> YoutubeDLCookieJar | None:
+    """The youtube.com cookies in *browser*, if it is signed in there.
+
+    No others leave this function. Those are all that yt-dlp's YouTube
+    extractor reads (``_youtube_cookies`` in its _base.py), and a browser holds
+    the sign-ins to everything else too.
+    """
+    try:
+        # Not through YoutubeDL, which prints an error for every browser that
+        # is not installed. By default this says nothing.
+        everything = browser_cookies.extract_cookies_from_browser(browser)
+    except Exception:  # not installed, locked, encrypted, unknown to this yt-dlp
+        return None
+    jar = YoutubeDLCookieJar()
+    for cookie in everything:
+        if f".{cookie.domain}".endswith(".youtube.com"):
+            jar.set_cookie(cookie)
+    return jar if _is_signed_in(jar) else None
+
+
+def _is_signed_in(jar: YoutubeDLCookieJar) -> bool:
+    """What yt-dlp asks too (``_has_auth_cookies``). Everyone who has ever
+    opened YouTube has some cookies of it."""
+    names = {cookie.name for cookie in jar.get_cookies_for_url("https://www.youtube.com")}
+    return "LOGIN_INFO" in names and not names.isdisjoint(
+        {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -424,9 +466,8 @@ def build_ydl_opts(
         # progress bar, and a non-ASCII title in that output crashes the worker
         # thread outright when stdout is redirected to a file.
         opts["noprogress"] = True
-    browser = get_cookies_browser()
-    if browser:
-        opts["cookiesfrombrowser"] = (browser,)
+    # No "cookiesfrombrowser", which hands yt-dlp every cookie the browser has:
+    # see read_sign_in().
     return opts
 
 
@@ -498,6 +539,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="prefer_direct_formats",
         action="store_true",
         help="Prefer direct HTTP formats over segmented transports",
+    )
+    parser.add_argument(
+        "--use-cookies",
+        action="store_true",
+        help="Use your browser's YouTube sign-in, for videos that need one. yt-dlp warns "
+        "that YouTube can ban an account for this, above all after many downloads",
     )
     return parser
 
@@ -589,9 +636,6 @@ def _run(args: argparse.Namespace) -> int:
         "Save folder [press Enter for 'downloads']: ", "downloads"
     )
 
-    if not get_cookies_browser():
-        print("Warning: No browser cookies found. Download may be blocked by YouTube.")
-
     # Not at the top of the file: engine imports the options from here.
     from engine import DownloadOptions, ItemStatus, download_url, summarise
 
@@ -602,6 +646,7 @@ def _run(args: argparse.Namespace) -> int:
         sponsorblock=args.sponsorblock,
         playlist=args.playlist,
         prefer_direct_formats=args.prefer_direct_formats,
+        use_cookies=args.use_cookies,
     )
     print(f"\nFetching info for: {url}")
     print(f"Saving to: {os.path.abspath(output_dir)}")

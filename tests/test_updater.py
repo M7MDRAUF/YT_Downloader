@@ -1786,10 +1786,7 @@ _BROKEN_APP_OPTIONS = {
 def _fake_app(root: pathlib.Path, options: str, setup: str = "") -> str:
     """An app directory whose download.py builds *options*, after running *setup*."""
     (root / "download.py").write_text(
-        f"{setup}\ndef get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
-        f"def build_ydl_opts(quiet=False):\n"
-        f"    assert get_cookies_browser() is None\n"
-        f"    return {options}\n",
+        f"{setup}\ndef build_ydl_opts(quiet=False):\n    return {options}\n",
         encoding="utf-8",
     )
     return str(root)

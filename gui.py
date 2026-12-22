@@ -34,6 +34,7 @@ from urllib.request import Request, urlopen
 from config import DATA_DIR, atomic_write_json, load_config, save_config
 from download import (
     FORMAT_LABELS,
+    SIGN_IN_OPTION,
     _make_stdout_lenient,
     classify_stream_type,
     describe_ejs_status,
@@ -41,6 +42,7 @@ from download import (
     has_ffmpeg,
     is_playlist_url,
     is_valid_url,
+    read_sign_in,
 )
 from engine import (
     DownloadOptions,
@@ -682,6 +684,24 @@ class App(tk.Tk):
             font=FONT_SMALL,
         ).pack(side="left")
 
+        cookies_row = tk.Frame(opts_inner, bg=BG_CARD)
+        cookies_row.pack(fill="x", pady=(6, 0))
+
+        # Saved on toggle: someone who switches it off means now.
+        self.cookies_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            cookies_row,
+            text=f"{SIGN_IN_OPTION} (cookies)",
+            variable=self.cookies_var,
+            command=self._save_current_config,
+            bg=BG_CARD,
+            fg=TXT_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TXT_PRIMARY,
+            font=FONT_SMALL,
+        ).pack(side="left")
+
         # ── Thumbnail preview (hidden initially) ──────────────────────
         self.thumb_frame = tk.Frame(self, bg=BG)
         self.thumb_label = tk.Label(self.thumb_frame, bg=BG)
@@ -899,6 +919,7 @@ class App(tk.Tk):
         self.sponsor_var.set(bool(cfg.get("sponsorblock", False)))
         self.playlist_var.set(bool(cfg.get("playlist", False)))
         self.prefer_direct_var.set(bool(cfg.get("prefer_direct_formats", False)))
+        self.cookies_var.set(bool(cfg.get("use_cookies", False)))
         self.auto_update_var.set(bool(cfg.get("auto_update", True)))
 
     def _save_current_config(self) -> None:
@@ -910,6 +931,7 @@ class App(tk.Tk):
                 "sponsorblock": self.sponsor_var.get(),
                 "playlist": self.playlist_var.get(),
                 "prefer_direct_formats": self.prefer_direct_var.get(),
+                "use_cookies": self.cookies_var.get(),
                 "auto_update": self.auto_update_var.get(),
             }
         )
@@ -1291,6 +1313,7 @@ class App(tk.Tk):
             subtitles=self.sub_var.get(),
             sponsorblock=self.sponsor_var.get(),
             prefer_direct_formats=self.prefer_direct_var.get(),
+            use_cookies=self.cookies_var.get(),
         )
 
         # UI state
@@ -1313,6 +1336,11 @@ class App(tk.Tk):
         reports: list[UrlReport] = []
         try:
             with _track_child_processes(self._child_procs, self._procs_lock, self._cancel_event):
+                sign_in = None
+                if options.use_cookies:
+                    reading = "Reading the sign-in from your browser\u2026"
+                    self._safe_after(0, self._set_status, reading, "loading")
+                    sign_in = read_sign_in()
                 for i, job in enumerate(jobs, 1):
                     position = f" \u2014 URL {i} / {len(jobs)}" if len(jobs) > 1 else ""
                     self._safe_after(0, self._reset_progress_for_url)
@@ -1324,6 +1352,7 @@ class App(tk.Tk):
                         replace(options, playlist=job.playlist),
                         _WindowEvents(self, i),
                         self._cancel_event,
+                        sign_in,
                     )
                     reports.append(report)
                     self._safe_after(0, self._add_report, report, options.output_dir)
@@ -1349,6 +1378,8 @@ class App(tk.Tk):
                 self._child_procs.difference_update(
                     {p for p in self._child_procs if p.poll() is not None}
                 )
+        # Last, because a yes starts the next run, for which this one has to be over.
+        self._safe_after(0, self._offer_sign_in, options, reports)
 
     # ------------------------------------------------------------------
     # Result handlers
@@ -1419,6 +1450,28 @@ class App(tk.Tk):
             self.url_text.focus_set()
         else:
             self._set_status(message if on_disk else f"\u274c  {message}", "error")
+
+    def _offer_sign_in(self, options: DownloadOptions, reports: list[UrlReport]) -> None:
+        """Ask whether to use the browser's sign-in, if YouTube wanted one.
+
+        Here and not at the first video that needs it: a whole queue then gets
+        one question, and nothing waits for the answer.
+        """
+        asked_for = sum(item.wants_sign_in for report in reports for item in report.items)
+        if options.use_cookies or not asked_for or any(report.cancelled for report in reports):
+            return
+        videos = "this video" if asked_for == 1 else f"{asked_for} of these videos"
+        if messagebox.askyesno(
+            "Use Your YouTube Sign-in?",
+            f"YouTube wants you to sign in for {videos}.\n\n"
+            "Use the YouTube sign-in from your browser and try again? Only the cookies of "
+            "YouTube are used, and only to talk to YouTube.\n\n"
+            "The makers of yt-dlp warn that YouTube can ban an account for this, for a time or "
+            "for good, above all after many downloads.\n\n"
+            f'This stays on until you untick "{SIGN_IN_OPTION}".',
+        ):
+            self.cookies_var.set(True)
+            self._retry_failed()  # which saves the settings
 
     def _take_out_urls(self, done: set[str]) -> None:
         """Take *done* out of the URL box. More may have been typed meanwhile."""

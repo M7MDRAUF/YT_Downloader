@@ -58,6 +58,16 @@ from yt_dlp.utils import ExtractorError, parse_qs
 # What YouTube answers for videos nobody can download, as yt-dlp reports it.
 PRIVATE = "Private video. Sign in if you've been granted access to this video"
 REMOVED = "Video unavailable. This video has been removed by the uploader"
+# And for those it wants to know the viewer of, with yt-dlp's own advice.
+_LOGIN_ADVICE = (
+    ". Use --cookies-from-browser or --cookies for the authentication. "
+    "See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  "
+    "for how to manually pass cookies"
+)
+BOT_CHECK = f"Sign in to confirm you\u2019re not a bot{_LOGIN_ADVICE}"
+AGE_CHECK = (
+    f"Sign in to confirm your age. This video may be inappropriate for some users{_LOGIN_ADVICE}"
+)
 
 _HOST = "127.0.0.1"
 _DEFAULT_SIZE = 4096
@@ -274,6 +284,7 @@ class Video:
     id: str
     title: str
     unavailable: str
+    sign_in: str  # what YouTube says to someone who is not signed in
     page: Route  # extraction asks for the page first
     player: Route  # and then for the player data
     formats: list[dict[str, Any]] = field(default_factory=list)
@@ -306,6 +317,7 @@ class Tube:
         self.videos: dict[str, Video] = {}
         self.listings: dict[str, Listing] = {}
         self.extracted: list[str] = []  # the id of every video resolved, in order
+        self.cookies: list[set[str]] = []  # which ones yt-dlp had for each, by domain
         self.ydl_params: dict[str, Any] = {}  # laid over whatever the app passes
 
     @property
@@ -325,6 +337,7 @@ class Tube:
         *streams: Stream,
         subtitles: Mapping[str, str] | None = None,
         unavailable: str = "",
+        sign_in: str = "",
     ) -> Video:
         """Publish a video. *subtitles* maps a language to the name of its content."""
         video_id = f"video{len(self.videos):06d}"  # 11 characters, like the real ones
@@ -332,6 +345,7 @@ class Tube:
             video_id,
             title,
             unavailable,
+            sign_in,
             page=self._serve(f"/{video_id}/page", b"<html></html>", "text/html"),
             player=self._serve(f"/{video_id}/player", b"{}", "application/json"),
         )
@@ -456,8 +470,12 @@ class YoutubeIE(InfoExtractor):
             raise ExtractorError("No such video", expected=True)
         self._download_webpage(self.tube.address(video.page), video_id)
         self._download_webpage(self.tube.address(video.player), video_id, "Downloading player")
+        ydl: Any = self._downloader  # type: ignore[attr-defined]
+        self.tube.cookies.append({cookie.domain for cookie in ydl.cookiejar})
         if video.unavailable:
             raise ExtractorError(video.unavailable, expected=True, video_id=video_id)
+        if video.sign_in and "LOGIN_INFO" not in self._get_cookies("https://www.youtube.com"):
+            raise ExtractorError(video.sign_in, expected=True, video_id=video_id)
         return {
             "id": video_id,
             "title": video.title,

@@ -180,6 +180,7 @@ class _HeadlessApp(gui.App):
             "sponsor_var": options.pop("sponsorblock"),
             "playlist_var": options.pop("playlist"),
             "prefer_direct_var": options.pop("prefer_direct_formats"),
+            "cookies_var": options.pop("use_cookies"),
             "auto_update_var": True,
             "status_var": "",
         }
@@ -247,6 +248,10 @@ class Window:
         """Press Download and wait until it is done. See ``run_gui``."""
         return self._press(self._app._start_download, **moments)
 
+    def settings(self) -> dict[str, Any]:
+        """What the next start of the app would find."""
+        return config.load_config()
+
     def retry(self, **moments: Any) -> GuiRun:
         """The same for "Retry failed"."""
         if not _is_shown(self._app.retry_btn):
@@ -298,6 +303,7 @@ def open_window(
     sponsorblock: bool = False,
     playlist: bool = False,
     prefer_direct_formats: bool = False,
+    use_cookies: bool = False,
     answer: bool = False,
 ) -> Iterator[Window]:
     """Open the window with *urls* in the box and the options set.
@@ -310,6 +316,7 @@ def open_window(
         "sponsorblock": sponsorblock,
         "playlist": playlist,
         "prefer_direct_formats": prefer_direct_formats,
+        "use_cookies": use_cookies,
     }
     app = _HeadlessApp([urls] if isinstance(urls, str) else urls, output_dir, options)
     # Only gui's own view of the module: the server and yt-dlp need real threads.
@@ -392,6 +399,7 @@ class FrontEnd(Protocol):
         format_preset: str = ...,
         subtitles: bool = ...,
         playlist: bool = ...,
+        use_cookies: bool = ...,
         cancel: Cancel | None = ...,
     ) -> Run: ...
 
@@ -403,9 +411,11 @@ def _cli_front_end(
     format_preset: str = "best",
     subtitles: bool = False,
     playlist: bool = False,
+    use_cookies: bool = False,
     cancel: Cancel | None = None,
 ) -> Run:
     flags = ["--subtitles"] * subtitles + ["--playlist"] * playlist
+    flags += ["--use-cookies"] * use_cookies
     return run_cli([url, "-f", format_preset, *flags], output_dir, cancel=cancel)
 
 
