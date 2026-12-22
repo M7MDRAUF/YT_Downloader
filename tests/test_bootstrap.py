@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import sys
 import threading
+import time
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
@@ -556,6 +557,36 @@ class TestLaunch:
         monkeypatch.setattr(launcher, "GUI_LOG", str(tmp_path / "missing folder" / "gui.log"))
         process = bootstrap._launch([sys.executable, "-c", "print(1)"], str(tmp_path), os.environ)
         assert process.wait(timeout=60) == 0
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="how Windows treats a file in use")
+    def test_a_second_start_keeps_the_log_of_the_copy_that_runs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        log, go_on = tmp_path / "gui.log", tmp_path / "go on"
+        monkeypatch.setattr(launcher, "GUI_LOG", str(log))
+
+        def start(code: str) -> Any:
+            return bootstrap._launch([sys.executable, "-c", code], str(tmp_path), os.environ)
+
+        running = start(
+            "import os, time\n"
+            "print('before', flush=True)\n"
+            f"while not os.path.exists({str(go_on)!r}): time.sleep(0.01)\n"
+            "print('after')"
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while "before" not in log.read_text(encoding="utf-8"):
+                assert time.monotonic() < deadline, "the first copy never started"
+                time.sleep(0.01)
+            assert start("pass").wait(timeout=60) == 0  # finds the lock taken, and ends
+        finally:
+            go_on.touch()
+            assert running.wait(timeout=60) == 0
+        assert log.read_text(encoding="utf-8").split() == ["before", "after"]
+
+        assert start("print('new')").wait(timeout=60) == 0  # control: nothing runs now
+        assert log.read_text(encoding="utf-8").split() == ["new"]
 
     def test_runs_in_the_given_folder_with_the_given_environment(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
