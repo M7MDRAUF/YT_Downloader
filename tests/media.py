@@ -297,6 +297,8 @@ class Video:
     media: list[Route] = field(default_factory=list)  # one per stream, in order
     segments: list[Route] = field(default_factory=list)  # of its HLS stream
     subtitles: dict[str, Route] = field(default_factory=dict)  # by language
+    automatic: dict[str, Route] = field(default_factory=dict)  # captions made by YouTube
+    page_incomplete: bool = False  # what is around the video, which yt-dlp can do without
 
     @property
     def url(self) -> str:
@@ -311,6 +313,7 @@ class Listing:
     title: str
     url: str
     videos: Callable[[], Iterator[Video]]
+    breaks_off_after: int | None = None  # videos; what comes next arrives incomplete
 
 
 class Tube:
@@ -342,10 +345,15 @@ class Tube:
         title: str,
         *streams: Stream,
         subtitles: Mapping[str, str] | None = None,
+        automatic: Mapping[str, str] | None = None,
         unavailable: str = "",
         sign_in: str = "",
     ) -> Video:
-        """Publish a video. *subtitles* maps a language to the name of its content."""
+        """Publish a video. *subtitles* maps a language to the name of its content.
+
+        So does *automatic*, where YouTube lists its translations too: "ar-en"
+        is the Arabic one of the English subtitles.
+        """
         video_id = f"video{len(self.videos):06d}"  # 11 characters, like the real ones
         video = Video(
             video_id,
@@ -357,10 +365,11 @@ class Tube:
         )
         for number, stream in enumerate(streams):
             self._publish_stream(video, number, stream)
-        for language, name in (subtitles or {}).items():
-            body = f"1\n00:00:00,000 --> 00:00:01,000\n{name}\n".encode()
-            self._names[body] = name
-            video.subtitles[language] = self._serve(f"/{video_id}/{language}.srt", body)
+        for tracks, wanted in ((video.subtitles, subtitles), (video.automatic, automatic)):
+            for language, name in (wanted or {}).items():
+                body = f"1\n00:00:00,000 --> 00:00:01,000\n{name}\n".encode()
+                self._names[body] = name
+                tracks[language] = self._serve(f"/{video_id}/{language}.srt", body)
         self.videos[video_id] = video
         return video
 
@@ -480,6 +489,8 @@ class YoutubeIE(InfoExtractor):
         self.tube.cookies.append({cookie.domain for cookie in ydl.cookiejar})
         if video.unavailable:
             raise ExtractorError(video.unavailable, expected=True, video_id=video_id)
+        if video.page_incomplete:
+            _warn_of_incomplete_data(self)
         if video.sign_in and "LOGIN_INFO" not in self._get_cookies("https://www.youtube.com"):
             raise ExtractorError(video.sign_in, expected=True, video_id=video_id)
         return {
@@ -488,11 +499,23 @@ class YoutubeIE(InfoExtractor):
             "duration": 61,
             # yt-dlp edits what it is given, and a video can be extracted twice.
             "formats": [dict(fmt) for fmt in video.formats],
-            "subtitles": {
-                language: [{"url": self.tube.address(route), "ext": "srt"}]
-                for language, route in video.subtitles.items()
-            },
+            "subtitles": self._tracks(video.subtitles),
+            "automatic_captions": self._tracks(video.automatic),
         }
+
+    def _tracks(self, routes: Mapping[str, Route]) -> dict[str, list[dict[str, Any]]]:
+        # YouTube asks for impersonation, which needs a package few people have.
+        # yt-dlp then warns, and does without.
+        return {
+            language: [{"url": self.tube.address(route), "ext": "srt", "impersonate": True}]
+            for language, route in routes.items()
+        }
+
+
+def _warn_of_incomplete_data(extractor: Any) -> None:
+    """What yt-dlp does with an answer that is incomplete however often it asks."""
+    for retry in extractor.RetryManager(fatal=False):
+        retry.error = ExtractorError("Incomplete data received", expected=True)
 
 
 class YoutubeTabIE(InfoExtractor):
@@ -513,8 +536,15 @@ class YoutubeTabIE(InfoExtractor):
         if video_id and not self._yes_playlist(list_id, video_id):
             return self._entry(self.tube.videos[video_id])
         listing = self.tube.listings[list_id]
-        entries: Any = (self._entry(video) for video in listing.videos())
+        entries: Any = self._entries(listing)
         return self.playlist_result(entries, list_id, listing.title)
+
+    def _entries(self, listing: Listing) -> Iterator[dict[str, Any]]:
+        for number, video in enumerate(listing.videos()):
+            if number == listing.breaks_off_after:
+                _warn_of_incomplete_data(self)
+                return  # as if this had been the end
+            yield self._entry(video)
 
     @staticmethod
     def _entry(video: Video) -> dict[str, Any]:

@@ -169,6 +169,10 @@ def _self_test_script(app_dir: str) -> str:
     yt-dlp knows. The names used for that are private, so a yt-dlp that lacks
     one or changed its arguments is not at fault, and the step is left out. Any
     other error is one, also without the app's options.
+
+    Last, engine.py downloads something from this machine to itself. It needs
+    more of yt-dlp than options, private parts included, and an app whose
+    engine cannot be imported does not even open to say so.
     """
     return (
         "import sys\n"
@@ -203,6 +207,8 @@ def _self_test_script(app_dir: str) -> str:
         "    print(f'player URLs not checked: {exc!r}', file=sys.stderr)\n"
         "else:\n"
         "    build_player_urls(opts)\n"
+        "import engine\n"
+        "engine.self_test()\n"
         "print(yt_dlp.version.__version__)\n"
     )
 
@@ -1191,10 +1197,15 @@ def _keep_wheels(installed: str, kept: str) -> None:
 
 
 def _self_test(run: _Run) -> bool:
-    """Import yt-dlp and build a YoutubeDL with the app's own options and its
-    YouTube extractor in a fresh interpreter (see _self_test_script)."""
+    """Try the app's own options and a download on the installed yt-dlp, in a
+    fresh interpreter (see _self_test_script)."""
     cmd = [sys.executable, "-P", "-c", _SELF_TEST]
-    return run.command("self-test", cmd, SELF_TEST_TIMEOUT).ok
+    result = run.command("self-test", cmd, SELF_TEST_TIMEOUT)
+    if result.timed_out:
+        # On a slow PC the first import after an update, which compiles
+        # everything, can take that long. The second finds it done.
+        result = run.command("self-test", cmd, SELF_TEST_TIMEOUT)
+    return result.ok
 
 
 def _is_yt_dlp(name: str) -> bool:

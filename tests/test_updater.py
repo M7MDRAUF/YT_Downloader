@@ -1787,8 +1787,20 @@ _BROKEN_APP_OPTIONS = {
 }
 
 
+def _sabotaged_app(root: pathlib.Path, setup: str) -> str:
+    """The app itself, in an interpreter where *setup* has changed yt-dlp."""
+    for name in ("download.py", "engine.py"):
+        source = (pathlib.Path(updater._APP_DIR) / name).read_text(encoding="utf-8")
+        (root / name).write_text(source, encoding="utf-8")
+    (root / "yt_dlp_changes.py").write_text(setup, encoding="utf-8")
+    path = root / "download.py"
+    path.write_text(f"import yt_dlp_changes\n{path.read_text('utf-8')}", encoding="utf-8")
+    return str(root)
+
+
 def _fake_app(root: pathlib.Path, options: str, setup: str = "") -> str:
     """An app directory whose download.py builds *options*, after running *setup*."""
+    (root / "engine.py").write_text("def self_test():\n    pass\n", encoding="utf-8")
     (root / "download.py").write_text(
         f"{setup}\ndef build_ydl_opts(quiet=False):\n    return {options}\n",
         encoding="utf-8",
@@ -1806,6 +1818,42 @@ class TestSelfTest:
         run_update(pip)
         tests = [call.cmd for call in pip.calls if call.kind == "self-test"]
         assert tests == [[sys.executable, "-P", "-c", updater._SELF_TEST]]
+
+    @pytest.mark.parametrize(
+        ("timeouts", "outcome", "version"),
+        [(1, Outcome.UPDATED, "2026.8.19"), (2, Outcome.ROLLED_BACK, "2026.6.9")],
+    )
+    def test_one_that_timed_out_is_run_once_more(
+        self, timeouts: int, outcome: Outcome, version: str
+    ) -> None:
+        # The first run after an update compiles everything it imports, which
+        # can take a slow PC longer than the time there is. The second does not.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        left = [True] * timeouts
+
+        def runner(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel, stop_when)
+            if pip.calls[-1].kind == "self-test" and left:
+                left.pop()
+                return CommandResult(returncode=1, stdout="", stderr="", timed_out=True)
+            return result
+
+        assert run_update(pip, runner=runner).outcome is outcome
+        assert pip.installed == {"yt-dlp": version}
+
+    def test_one_that_failed_is_not_run_again(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        assert run_update(pip).outcome is Outcome.ROLLED_BACK
+        assert pip.kinds()[-4:] == ["install", "self-test", "install", "self-test"]
 
     def test_script_uses_the_apps_own_options(self) -> None:
         assert (pathlib.Path(updater._APP_DIR) / "download.py").is_file()
@@ -1894,6 +1942,57 @@ class TestSelfTest:
         result = self._run_with_variant(tmp_path, "recommended", setup)
         assert not result.ok
         assert "KeyError: 'tv'" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("change", "complaint"),
+        [
+            (
+                "import yt_dlp.postprocessor.modify_chapters as module\n"
+                "module.EditChaptersPP = module.__dict__.pop('ModifyChaptersPP')\n",
+                "ModifyChaptersPP",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "YoutubeDL.handle_trouble = YoutubeDL.trouble\n"
+                "YoutubeDL.report_error = YoutubeDL.handle_trouble\n"
+                "del YoutubeDL.trouble\n",
+                "trouble",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "YoutubeDL.process_info = lambda self, info_dict: None\n",
+                "without a file",
+            ),
+            (
+                "from yt_dlp import YoutubeDL\n"
+                "real = YoutubeDL.process_ie_result\n"
+                "YoutubeDL.process_ie_result = lambda self, result, download: real(\n"
+                "    self, result, download)\n",
+                "takes 3 positional arguments",
+            ),
+        ],
+        ids=["import gone", "method renamed", "nothing saved", "argument gone"],
+    )
+    def test_a_yt_dlp_the_engine_cannot_use_fails(
+        self, tmp_path: pathlib.Path, change: str, complaint: str
+    ) -> None:
+        """Importing download.py alone let all of these through, and the app
+        could not start or download again, at every start from then on."""
+        script = updater._self_test_script(_sabotaged_app(tmp_path, change))
+        result = updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+        assert not result.ok
+        assert complaint in result.stderr
+
+    def test_the_engine_gets_a_download_through(self, tmp_path: pathlib.Path) -> None:
+        script = updater._self_test_script(_sabotaged_app(tmp_path, ""))
+        result = updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+        assert result.ok, result.stderr
+        assert "not checked" not in result.stderr
+        assert "engine.self_test()" in script
 
     def test_failing_app_options_roll_the_update_back(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

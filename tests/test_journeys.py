@@ -444,6 +444,22 @@ class TestSponsorBlock:
         assert len(run.files) == 1
         assert _seconds(out / next(iter(run.files))) == pytest.approx(4, abs=1)
 
+    @needs_ffmpeg
+    def test_a_video_that_was_there_is_left_alone(
+        self, tube: Tube, tmp_path: pathlib.Path, out: pathlib.Path
+    ) -> None:
+        video = tube.video(
+            "Intro",
+            video_only("picture", real_picture(tmp_path, seconds=8)),
+            audio_only("sound", real_sound(tmp_path, 440, seconds=8)),
+        )
+        tube.sponsors(video, (2, 6))
+        whole = run_gui(video.url, out).files
+        run = run_gui(video.url, out, sponsorblock=True)
+        assert run.ok, run.text
+        assert run.files == whole
+        assert "new downloads" in run.status
+
 
 def _seconds(video: pathlib.Path) -> float:
     ffprobe = shutil.which("ffprobe") or "ffprobe"
@@ -522,7 +538,8 @@ class TestRetryFailed:
         assert not run.can_retry
         assert run.urls_left == []
         assert tube.names(run.files) == ["first", "second"]
-        assert tube.extracted == [good.id, bad.id, bad.id]
+        # The 403 makes the app look the video up twice the first time.
+        assert tube.extracted == [good.id, bad.id, bad.id, bad.id]
 
     def test_of_a_playlist_it_runs_the_videos_that_failed(
         self, tube: Tube, out: pathlib.Path
@@ -543,7 +560,7 @@ class TestRetryFailed:
         assert run.ok, run.text
         assert run.urls_left == []
         assert len(run.files) == 4
-        assert tube.extracted[4:] == [videos[1].id, videos[3].id, videos[3].id]
+        assert not {videos[0].id, videos[2].id} & set(tube.extracted[6:])
 
     def test_a_playlist_that_was_cancelled_stays_to_be_finished(
         self, tube: Tube, out: pathlib.Path
@@ -587,6 +604,40 @@ class TestRetryFailed:
                 patch.setattr(tube, "listings", {})
                 assert window.download().can_retry
             assert len(window.retry().files) == 2
+
+    def test_a_link_that_leads_to_another_stays_a_playlist(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp turns this into youtube.com/watch?v=...&list=..., and that is
+        # the address the failure is about.
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(3)]
+        listing = tube.playlist("Course", videos)
+        link = f"https://youtu.be/{videos[0].id}?list={listing.id}"
+        with open_window(link, out, playlist=True) as window:
+            with monkeypatch.context() as patch:
+                patch.setattr(tube, "listings", {})
+                assert window.download().can_retry
+            run = window.retry()
+        assert run.ok, run.text
+        assert len(run.files) == 3
+        assert run.urls_left == []
+
+    def test_a_playlist_that_breaks_off_is_not_complete(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(4)]
+        listing = tube.playlist("Course", videos)
+        listing.breaks_off_after = 2
+        with open_window(listing.url, out, playlist=True) as window:
+            run = window.download()
+            assert run.state == "error"
+            assert "stopped listing" in run.status
+            assert run.urls_left == [listing.url]
+            listing.breaks_off_after = None
+            run = window.retry()
+        assert run.ok, run.text
+        assert run.status == "Saved 2 \u00b7 already there 2"
+        assert run.urls_left == []
 
 
 # On Windows, Chrome and the browsers made from it let no other program read theirs.
@@ -812,7 +863,8 @@ class TestUrlBox:
         one, two, three = (video.url for video in videos)
         run = run_gui([f"{one} {two}{three}", one], out)
         assert tube.names(run.files) == ["clip-0", "clip-2"]
-        assert tube.extracted == [video.id for video in videos]  # and none of them twice
+        # One is typed twice and looked up once. Two is, after its 403.
+        assert tube.extracted == [videos[n].id for n in (0, 1, 1, 2)]
         assert run.urls_left == [two]
 
 

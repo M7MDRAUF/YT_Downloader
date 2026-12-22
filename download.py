@@ -407,6 +407,12 @@ def resolve_folder(text: str) -> str:
 # 200 bytes leave a title of 100 Arabic letters whole, and the name with
 # yt-dlp's own additions below the 255 bytes that Linux allows.
 _FILE_NAME = "%(title).200B [%(id)s]%(quality_tag& {}|)s.%(ext)s"
+# A finished MP3, once engine.py has put ".mp3" at the end, and its subtitles.
+_MP3_NAME = "%(title).200B [%(id)s].%(ext)s"
+# What it is made from, and from there on the MP3 until it is finished. Not
+# just "Title [id].m4a": yt-dlp's own name for it, so that file can be the
+# user's. With the format, so that one is not resumed with the rest of another.
+_MP3_SOURCE_NAME = "%(title).200B [%(id)s].source-%(format_id)s.%(ext)s"
 
 # The languages to get subtitles in, by the code YouTube uses.
 SUBTITLE_LANGUAGES = {"en": "English", "ar": "Arabic"}
@@ -438,10 +444,11 @@ def build_ydl_opts(
     deno_path = _find_deno()
     remote_components = _default_remote_components()
 
+    folder = output_dir.replace("%", "%%")  # which is only a percent sign there
+
     opts: dict[str, Any] = {
         "format": fmt,
-        # A percent sign in the name of the folder is only that.
-        "outtmpl": os.path.join(output_dir.replace("%", "%%"), _FILE_NAME),
+        "outtmpl": os.path.join(folder, _FILE_NAME),
         "noplaylist": not playlist,
         # A missing video must not end the rest of a playlist. engine.py picks
         # the errors up: nothing else would mention them.
@@ -468,6 +475,10 @@ def build_ydl_opts(
         # video complete with a hole in it.
         "skip_unavailable_fragments": False,
         "socket_timeout": 30,
+        # A virus scanner opens every finished file, and then yt-dlp cannot give
+        # it its name. Its own attempts are over in no time, these in 3 seconds.
+        "file_access_retries": 6,
+        "retry_sleep_functions": {"file_access": lambda n: 0.05 * 2**n},
         # Use a larger initial buffer on fast connections while still letting
         # yt-dlp resize dynamically as needed.
         "buffersize": _DEFAULT_BUFFER_SIZE,
@@ -535,6 +546,10 @@ def build_ydl_opts(
 
     # Audio-only: FFmpegExtractAudio must be LAST postprocessor
     if is_audio:
+        opts["outtmpl"] = {
+            "default": os.path.join(folder, _MP3_SOURCE_NAME),
+            "subtitle": os.path.join(folder, _MP3_NAME),
+        }
         opts.setdefault("postprocessors", []).append(
             {
                 "key": "FFmpegExtractAudio",
