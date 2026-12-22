@@ -1,0 +1,57 @@
+Third-party software in the YT Downloader Windows app
+=====================================================
+
+YT Downloader itself is under the MIT License (see LICENSE). This folder also
+contains the software below, each under its own licence. None of it is
+modified; the parts of Python that the app does not use are left out.
+
+
+FFmpeg 9.1 -- bin\ffmpeg.exe and bin\ffprobe.exe (x64 app only)
+
+  Licence:     GPL-3.0-or-later, GNU General Public License version 3 or later
+               (the text is in bin\FFMPEG-LICENSE.txt)
+  Build:       "essentials" static build by Gyan Doshi,
+               https://www.gyan.dev/ffmpeg/builds/
+  Taken from:  https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip
+  SHA-256:     b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd
+  Source code: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+               (commit https://github.com/FFmpeg/FFmpeg/commit/74e4393595)
+
+  Both programs also contain the libraries listed, each with its exact
+  version, at the end of bin\FFMPEG-README.txt, which gives the build's
+  configuration too. The source code of the ones under the GPL, at the version
+  built in:
+
+    x264 0.165.3223            https://code.videolan.org/videolan/x264/-/tree/0480cb05
+    x265 4.3-107-g0aa41217     https://github.com/Multicorewareinc/x265/tree/0aa41217
+    vid.stab 1.1.0-291-ge2445c4
+                               https://github.com/georgmartius/vid.stab/tree/e2445c4
+    Rubber Band 4.0.0-2-ge4296ac
+                               https://github.com/breakfastquay/rubberband/tree/e4296ac
+    Xvid 1.3.7                 https://labs.xvid.com/source/
+
+  The publisher's release page for this build:
+  https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+
+  YT Downloader runs ffmpeg and ffprobe as separate programs; you may replace
+  the two files with your own build.
+
+
+Deno -- a wheel in wheels\ (x64 app only)
+
+  Licence:     MIT License (in the wheel, *.dist-info\licenses)
+  Source code: https://github.com/denoland/deno
+
+
+Python -- runtime\
+
+  Licence:     Python Software Foundation License, and the licences of the
+               libraries Python includes (runtime\LICENSE.txt)
+  Source code: https://www.python.org/downloads/source/
+
+
+Python packages -- the other wheels in wheels\
+
+  yt-dlp, yt-dlp-ejs, the packages they need, Pillow and pip. Each wheel is a
+  zip file that carries its own licence in its *.dist-info folder. Their source
+  code is at https://pypi.org under the package's name.

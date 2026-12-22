@@ -127,6 +127,32 @@ jobs:
         if: runner.os == 'Windows'
         run: python -m pytest gui_tests -v --tb=short
 
+  # The portable app: built, then started for the first time as on a PC with
+  # no Python, ffmpeg or Deno. release.yml builds the released one this way.
+  windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # The build copies this Python into the app. So nothing is installed into
+      # it, and it is the version the app is developed on.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      # The launcher needs gcc and windres. The runner image comes with
+      # MinGW-w64 but does not promise to have it on PATH; without either tool
+      # build_exe.py stops and says so.
+      - name: Build
+        run: |
+          $env:PATH += ';C:\mingw64\bin;C:\msys64\ucrt64\bin;C:\Strawberry\c\bin'
+          python windows/build_exe.py --channel stable
+
+      - name: First start
+        shell: bash
+        run: python windows/check_build.py dist/*.zip
+
   packaging:
     runs-on: ubuntu-latest
     steps:
