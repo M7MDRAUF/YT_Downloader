@@ -60,7 +60,8 @@ APP_MODULES = (
 
 # The ffmpeg shipped in bin/. A numbered release, never a rolling "latest" file:
 # the digest has to stay true. For a newer one, take the digest from the
-# release page (gyan.dev publishes the same) and update NOTICES as well.
+# release page (gyan.dev publishes the same) and update NOTICES as well, its
+# GPL libraries' versions included (they are at the end of the archive's README).
 FFMPEG_VERSION = "9.1"
 FFMPEG_URL = (
     "https://github.com/GyanD/codexffmpeg/releases/download/"
@@ -74,6 +75,8 @@ _FFMPEG_FILES = {
     "bin/ffmpeg.exe": "ffmpeg.exe",
     "bin/ffprobe.exe": "ffprobe.exe",
     "LICENSE": "FFMPEG-LICENSE.txt",
+    # Lists the libraries linked into both programs, with their versions.
+    "README.txt": "FFMPEG-README.txt",
 }
 NOTICES = os.path.join(REPO, "windows", "THIRD-PARTY-NOTICES.txt")
 # Verified downloads, kept for the next build; git ignores build/.
@@ -241,7 +244,7 @@ def verified_archive(url: str, sha256: str, folder: str, fetch: Fetch = _fetch) 
 
 
 def unpack_ffmpeg(archive: str, dest: str) -> None:
-    """Unpack ffmpeg, ffprobe and their licence, and nothing else, into *dest*."""
+    """Unpack _FFMPEG_FILES, and nothing else, into *dest*."""
     os.makedirs(dest, exist_ok=True)
     with zipfile.ZipFile(archive) as source:
         members = {name.partition("/")[2]: name for name in source.namelist()}

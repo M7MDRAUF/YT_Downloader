@@ -6,6 +6,7 @@ these cover the decisions inside it.
 
 import hashlib
 import pathlib
+import re
 import sys
 import tomllib
 import zipfile
@@ -296,7 +297,9 @@ class TestVerifiedArchive:
 
 
 class TestUnpackFfmpeg:
-    def test_ships_the_two_programs_and_their_licence(self, tmp_path: pathlib.Path) -> None:
+    def test_ships_the_two_programs_with_their_licence_and_readme(
+        self, tmp_path: pathlib.Path
+    ) -> None:
         archive = tmp_path / "ffmpeg.zip"
         make_ffmpeg_zip(archive)
         build_exe.unpack_ffmpeg(str(archive), str(tmp_path / "bin"))
@@ -305,9 +308,13 @@ class TestUnpackFfmpeg:
             "ffmpeg.exe": "the bin/ffmpeg.exe",
             "ffprobe.exe": "the bin/ffprobe.exe",
             "FFMPEG-LICENSE.txt": "the LICENSE",
+            # Names the exact version of every library linked into the two.
+            "FFMPEG-README.txt": "the README.txt",
         }
 
-    @pytest.mark.parametrize("missing", ["bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE"])
+    @pytest.mark.parametrize(
+        "missing", ["bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE", "README.txt"]
+    )
     def test_an_archive_without_one_of_them_stops_the_build(
         self, tmp_path: pathlib.Path, missing: str
     ) -> None:
@@ -349,6 +356,17 @@ class TestThirdPartyNotices:
         assert build_exe.FFMPEG_SHA256 in notices
         assert build_exe.FFMPEG_LICENCE in notices
         assert build_exe.FFMPEG_SOURCE_URL in notices
+
+    def test_names_every_ffmpeg_file_shipped(self) -> None:
+        notices = pathlib.Path(build_exe.NOTICES).read_text(encoding="utf-8")
+        for name in build_exe._FFMPEG_FILES.values():
+            assert f"bin\\{name}" in notices
+
+    @pytest.mark.parametrize("library", ["x264", "x265", "Xvid", "vid.stab", "Rubber Band"])
+    def test_says_where_the_source_of_each_gpl_library_is(self, library: str) -> None:
+        # FFmpeg's own source is not all of it: these are linked in as well.
+        notices = pathlib.Path(build_exe.NOTICES).read_text(encoding="utf-8")
+        assert re.search(rf"^ +{re.escape(library)} .*\n? +https://", notices, re.MULTILINE)
 
 
 class TestWriteChecksum:
