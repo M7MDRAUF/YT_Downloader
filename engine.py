@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, NamedTuple, Protocol
@@ -60,7 +60,7 @@ from download import (
 class ItemStatus(StrEnum):
     SAVED = "saved"  # downloaded now, and the whole file is there
     PRESENT = "present"  # it was there before this attempt
-    UNAVAILABLE = "unavailable"  # private or deleted, in a list: retrying is no use
+    UNAVAILABLE = "unavailable"  # private, deleted or live, in a list: retrying is no use
     FAILED = "failed"  # it did not work, and may on a retry
 
 
@@ -250,6 +250,8 @@ def summarise(reports: Sequence[UrlReport]) -> str:
         reasons = {item.reason for item in items if item.status is ItemStatus.FAILED}
         if len(reasons) == 1:
             lines += reasons
+        if any(item.reason == _LIVE_IN_A_LIST for item in items):
+            lines.append(_LIVE_IN_A_LIST)
     # Once: two links can have the same thing to say.
     lines += dict.fromkeys(line for report in reports for line in report.notice.splitlines())
     warnings = Counter(warning for item in items for warning in item.warnings)
@@ -284,6 +286,16 @@ def quality_tag(info: Mapping[str, Any]) -> str:
     if info.get("vcodec") == "none" or not height:
         return ""
     return f"{min(height, info.get('width') or height)}p"
+
+
+def _name_the_sound(formats: Iterable[dict[str, Any]]) -> None:
+    """Say that the sound of YouTube's HLS streams is AAC, which yt-dlp leaves open.
+
+    With a codec it does not know it makes an MKV, and H.264 with AAC is an MP4.
+    """
+    for fmt in formats:
+        if fmt.get("vcodec") == "none" and fmt.get("ext") == "mp4" and not fmt.get("acodec"):
+            fmt["acodec"] = "mp4a"
 
 
 def _is_h264(info: Mapping[str, Any]) -> bool:
@@ -418,11 +430,19 @@ class _Problem(NamedTuple):
 # A live stream is recorded into an MP4 made of fragments, each complete in
 # itself: what was recorded can be played however the recording ended. yt-dlp's
 # own choice, MPEG-TS, holds no VP9, and a plain MP4 is lost without its end.
-_FRAGMENTED = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1"]
+# The header waits for the first fragment (delay_moov): what a player needs to
+# know about AAC only comes with the sound itself.
+_FRAGMENTED = ["-movflags", "+frag_keyframe+empty_moov+delay_moov+default_base_moof"]
+_FRAGMENTED += ["-flush_packets", "1"]
+# A fragment begins with a whole picture. Sound alone would stay in memory.
+_EVERY_2_SECONDS = ["-frag_duration", "2000000"]
 _ADTS_TO_MP4 = ["-bsf:a", "aac_adtstoasc"]
-_STOP_SECONDS = 3.0  # that ffmpeg gets; a closing window waits for 5
+# That ffmpeg gets. It does not listen while it waits for the next segment, which
+# with YouTube is up to 5. A closing window waits for 10.
+_STOP_SECONDS = 7.0
 _STOPPED = "The recording was stopped here."
 _STREAM_ENDED = "The recording ends here: the stream was over, or the connection to it was lost."
+_LIVE_IN_A_LIST = "Live streams are left out of a list. To record one, paste its own link."
 
 
 def _ask_to_stop(process: Any) -> None:
@@ -641,6 +661,7 @@ class EngineYDL(yt_dlp.YoutubeDL):
         if kind in ("playlist", "multi_video") and self._list_title is None:
             self._list_title = str(ie_result.get("title") or self._link.title)
         if kind not in ("url", "url_transparent"):
+            _name_the_sound(ie_result.get("formats") or ())
             return super().process_ie_result(ie_result, download, extra_info, *args, **kwargs)
         self._settle()
         url = str(ie_result.get("url") or self._link.url)
@@ -657,6 +678,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
         url = str(info_dict.get("webpage_url") or self._target.url)
         title = str(info_dict.get("title") or url)
         self._target = _Target(title, url, self._target.listed)
+        if info_dict.get("is_live") and self._target.listed:
+            # It would go on until the disk is full, and nothing after it be saved.
+            self.add_problem(_LIVE_IN_A_LIST, unavailable=True)
+            self._settle()
+            return
         self._warnings.clear()
         self._new_subtitles = False
         self._events.video(title, str(info_dict.get("thumbnail") or ""))
@@ -664,6 +690,8 @@ class EngineYDL(yt_dlp.YoutubeDL):
             self._name_missing_subtitles(info_dict)
 
         self._live, self._recorded = bool(info_dict.get("is_live")), False
+        if self._live:
+            info_dict["ext"] = "mp4"  # what _record() makes, whatever yt-dlp would merge into
         planned, final = self._name_files(info_dict)
         self._let_go()  # of the video before this one
         self._release = _claim(final)
@@ -684,7 +712,11 @@ class EngineYDL(yt_dlp.YoutubeDL):
             extra["hls_use_mpegts"] = False
             sound = str(info_dict.get("acodec") or "aac").split(".")[0]
             extra["external_downloader_args"] = {
-                "ffmpeg_o": [*(_ADTS_TO_MP4 if sound in ("aac", "mp4a") else []), *_FRAGMENTED]
+                "ffmpeg_o": [
+                    *_FRAGMENTED,
+                    *(_EVERY_2_SECONDS if info_dict.get("vcodec") == "none" else []),
+                    *(_ADTS_TO_MP4 if sound in ("aac", "mp4a") else []),
+                ]
             }
         params.update(extra)
         try:

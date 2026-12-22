@@ -8,8 +8,9 @@ The words the app, its code and its documentation use, each for one thing.
 was downloaded.
 
 **Unavailable**: a video of a playlist that is private, deleted, for members
-only or blocked in this country. Trying again gives the same answer. It does not
-count as a failure of the playlist.
+only or blocked in this country. Trying again gives the same answer. So is a
+stream that is live right now: it would have no end. It does not count as a
+failure of the playlist.
 
 **Failed**: not saved, for a reason that may be gone on the next attempt. A
 single link that is private counts as failed too, since nothing came of it.

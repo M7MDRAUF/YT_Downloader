@@ -297,38 +297,57 @@ _LIVE_SEGMENTS = 80  # of a second each
 _LIVE_SPEED = 20  # of them in a second
 
 
-@functools.lru_cache(maxsize=2)
-def _live_parts(codec: str) -> tuple[list[str], tuple[bytes, ...]]:
-    """(what a playlist begins with, the segments) of a stream with sound."""
-    encoder = {
-        "h264": ["-c:v", "libx264", "-preset", "ultrafast"],
-        "vp9": ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"],
-    }[codec]
+@functools.lru_cache
+def _live_parts(content: str) -> tuple[list[str], tuple[bytes, ...]]:
+    """(what a playlist begins with, the segments) of "h264", "aac" or "h264+aac"."""
+    made_as = {
+        "h264": ("testsrc=size=160x90:rate=10", "-c:v libx264 -preset ultrafast -g 10"),
+        "vp9": (
+            "testsrc=size=160x90:rate=10",
+            "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 10",
+        ),
+        "aac": ("sine=frequency=440", "-c:a aac"),
+    }
+    # YouTube has VP9 in fragmented MP4 and everything else in MPEG-TS.
+    fragmented = "vp9" in content
     with tempfile.TemporaryDirectory() as folder:
-        # YouTube has VP9 in fragmented MP4 and everything else in MPEG-TS.
-        kind = ["-hls_segment_type", "fmp4"] if codec == "vp9" else []
         command = ["ffmpeg", "-loglevel", "error"]
-        for source in ("testsrc=size=160x90:rate=10", "sine=frequency=440"):
-            command += ["-f", "lavfi", "-i", f"{source}:duration={_LIVE_SEGMENTS}"]
-        command += [*encoder, "-g", "10", "-c:a", "aac", "-hls_time", "1", "-hls_list_size", "0"]
+        for codec in content.split("+"):
+            command += ["-f", "lavfi", "-i", f"{made_as[codec][0]}:duration={_LIVE_SEGMENTS}"]
+        for codec in content.split("+"):
+            command += made_as[codec][1].split()
+        command += ["-hls_time", "1", "-hls_list_size", "0"]
+        kind = ["-hls_segment_type", "fmp4"] if fragmented else []
         subprocess.run([*command, *kind, "index.m3u8"], cwd=folder, check=True, timeout=60)
         lines = pathlib.Path(folder, "index.m3u8").read_text().splitlines()
-        names = [line for line in lines if not line.startswith("#")]
+        names = [line for line in lines if not line.startswith("#")][:_LIVE_SEGMENTS]
         parts = [pathlib.Path(folder, name).read_bytes() for name in names]
-        head = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:1"]
-        if codec == "vp9":
+        head = ["#EXTM3U", "#EXT-X-VERSION:7"]
+        if fragmented:
             head.append('#EXT-X-MAP:URI="init.mp4"')
             parts.append(pathlib.Path(folder, "init.mp4").read_bytes())
     return head, tuple(parts)
 
 
 def probe(video: pathlib.Path) -> tuple[float, list[str]]:
-    """(seconds, codecs) of a file that has to play."""
-    command = ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name"]
-    result = subprocess.run(
-        [*command, "-of", "json", str(video)], check=True, capture_output=True, text=True
-    )
+    """(seconds, codecs) of a file that has to play.
+
+    So its name has to say what it is: some players go by that. And there has to
+    be sound. ffmpeg plays an AAC without its setup data, which others do not.
+    """
+    entries = "format=duration,format_name:stream=codec_name,extradata_size"
+    command = ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "json", str(video)]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
     found = json.loads(result.stdout)
+    kind = {".mkv": "matroska"}.get(video.suffix, video.suffix[1:])
+    assert kind in found["format"]["format_name"].split(","), f"{video.name}: {found}"
+    for stream in found["streams"]:
+        assert stream["codec_name"] != "aac" or stream.get("extradata_size"), found
+    command = ["ffmpeg", "-i", str(video), "-map", "0:a", "-af", "volumedetect", "-f", "null", "-"]
+    result = subprocess.run(command, check=True, capture_output=True, text=True, errors="replace")
+    volume = re.search(r"mean_volume: (\S+) dB", result.stderr)
+    assert volume, result.stderr
+    assert float(volume[1]) > -40, result.stderr
     codecs = sorted(stream["codec_name"] for stream in found["streams"])
     return float(found["format"]["duration"]), codecs
 
@@ -355,10 +374,11 @@ class Video:
     page_incomplete: bool = False  # what is around the video, which yt-dlp can do without
     is_live: bool = False
     live_since: list[float] = field(default_factory=list)  # clear it to begin again
+    live_routes: list[Route] = field(default_factory=list)
 
     def drop(self) -> None:
         """Lose the connection to a live stream, for good."""
-        for route in (*self.media, *self.segments):
+        for route in self.live_routes:
             route.dropped = True
 
     @property
@@ -434,13 +454,30 @@ class Tube:
         self.videos[video_id] = video
         return video
 
-    def live(self, title: str, codec: str = "h264") -> Video:
+    def live(self, title: str, codec: str = "h264", *, apart: bool = True, pause: int = 1) -> Video:
         """A live stream that nobody ends. ``segments[n].hold()`` waits for its
-        n-th second. A test in which nobody stops it is told so in the end."""
-        head, parts = _live_parts(codec)
+        n-th second. A test in which nobody stops it is told so in the end.
+
+        YouTube has the picture and the sound *apart*, and yt-dlp does not know
+        the codec of the sound then. ffmpeg waits *pause* seconds before it asks
+        for more, which with YouTube is five.
+        """
         video = self.video(title)
-        base = f"/{video.id}/live"
         video.is_live = True
+        picture = {**_picture(360), "vcodec": "vp09.00.40.08" if codec == "vp9" else "avc1.4d401f"}
+        if apart:
+            self._publish_live(video, "230", codec, pause, {**picture, "acodec": "none"})
+            self._publish_live(video, "234", "aac", pause, {"vcodec": "none"})
+        else:
+            self._publish_live(video, "93", f"{codec}+aac", pause, {**picture, **_SOUND})
+        return video
+
+    def _publish_live(
+        self, video: Video, format_id: str, content: str, pause: int, fields: Mapping[str, Any]
+    ) -> None:
+        head, parts = _live_parts(content)
+        base = f"/{video.id}/live/{format_id}"
+        # The sound, if that is apart: every preset has it.
         video.segments = [
             self._serve(f"{base}/{n}.ts", part, "video/mp2t")
             for n, part in enumerate(parts[:_LIVE_SEGMENTS])
@@ -452,9 +489,10 @@ class Tube:
             times = video.live_since
             times.append(time.monotonic())  # the first counts
             end = 3 + int((times[-1] - times[0]) * _LIVE_SPEED)
-            lines = [*head, f"#EXT-X-MEDIA-SEQUENCE:{max(0, end - 40)}"]
+            lines = [*head, f"#EXT-X-TARGETDURATION:{pause}"]
+            lines.append(f"#EXT-X-MEDIA-SEQUENCE:{max(0, end - 40)}")
             for n in range(max(0, end - 40), min(end, _LIVE_SEGMENTS)):
-                lines += ["#EXTINF:1.0,", f"{n}.ts"]
+                lines += [f"#EXTINF:{pause}.0,", f"{n}.ts"]
             if end > 2 * _LIVE_SEGMENTS:
                 self.problems.append("nobody stopped the live stream")
                 lines.append("#EXT-X-ENDLIST")
@@ -462,19 +500,18 @@ class Tube:
 
         route = self._serve(f"{base}/index.m3u8", b"", "application/vnd.apple.mpegurl")
         route.make = manifest
-        video.media = [route]
-        video.formats = [
+        video.media.append(route)
+        video.live_routes += [route, *video.segments]
+        video.formats.append(
             {
-                "format_id": "live",
+                "format_id": format_id,
                 "url": self.address(route),
                 "ext": "mp4",
                 "protocol": "m3u8_native",
-                **_picture(360),
-                **_SOUND,
-                "vcodec": "vp09.00.40.08" if codec == "vp9" else "avc1.4d401f",
+                "quality": -1,
+                **fields,
             }
-        ]
-        return video
+        )
 
     def playlist(self, title: str, videos: Sequence[Video]) -> Listing:
         list_id = f"PL{len(self.listings):032d}"

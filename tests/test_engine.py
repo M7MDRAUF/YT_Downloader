@@ -783,6 +783,63 @@ class TestLiveStream:
         video.segments[last].hold(cancel.set)
         return fetch(video.url, out, cancel=cancel, events=events, **options), events
 
+    @staticmethod
+    def _deafen_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> None:
+        # As with a connection that is gone without a word.
+        monkeypatch.setattr(engine, "_STOP_SECONDS", 0.5)
+        monkeypatch.setattr(engine, "_ask_to_stop", lambda _process: None)
+
+    @pytest.mark.parametrize("ending", ["cancel", "lost connection", "killed", "not mended"])
+    @pytest.mark.parametrize(
+        ("preset", "apart"),
+        [("best", True), ("mp4", True), ("480p", True), ("audio", True), ("best", False)],
+    )
+    def test_its_name_says_what_it_is(
+        self,
+        tube: Tube,
+        out: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        preset: str,
+        ending: str,
+        apart: bool,
+    ) -> None:
+        """However it ended: probe() compares the two. And there is sound."""
+        video, cancel = tube.live("Show", apart=apart), threading.Event()
+        video.segments[15].hold(video.drop if ending == "lost connection" else cancel.set)
+        if ending in ("killed", "not mended"):
+            self._deafen_ffmpeg(monkeypatch)
+        if ending == "not mended":
+            monkeypatch.setattr(engine.EngineYDL, "_mend", lambda _self, _path: None)
+        report = fetch(video.url, out, cancel=cancel, format_preset=preset)
+        assert statuses(report) == [SAVED]
+        (name,) = files(out)
+        assert name.endswith(" live.mp3" if preset == "audio" else " 360p live.mp4")
+        seconds, codecs = probe(out / name)
+        assert seconds >= 5
+        assert codecs == (["mp3"] if preset == "audio" else ["aac", "h264"])
+
+    def test_ffmpeg_has_the_time_to_finish(self, tube: Tube, out: pathlib.Path) -> None:
+        # While it waits for the next segment it does not listen.
+        video, cancel = tube.live("Show", pause=5), threading.Event()
+        video.segments[2].hold(cancel.set)
+        report = fetch(video.url, out, cancel=cancel)
+        assert statuses(report) == [SAVED]
+        assert b"mfra" in pathlib.Path(report.items[0].path).read_bytes()
+
+    def test_in_a_list_it_is_left_out(self, tube: Tube, out: pathlib.Path) -> None:
+        # It would go on until the disk is full, and nothing after it be saved.
+        first, last = (tube.video(name, progressive(name)) for name in ("first", "last"))
+        live = tube.live("Show")
+        listing = tube.playlist("Course", [first, live, last])
+        events = Listener()
+        report = fetch(listing.url, out, playlist=True, events=events)
+        assert statuses(report) == [SAVED, UNAVAILABLE, SAVED]
+        assert "paste its own link" in report.items[1].reason
+        assert report.items[1].url == live.url
+        assert events.recorded == []
+        assert not any("/live/" in path for path in tube.requests)
+        assert "paste its own link" in engine.summarise([report])
+
     def test_the_front_end_hears_when_it_begins_and_ends(
         self, tube: Tube, out: pathlib.Path
     ) -> None:
@@ -801,6 +858,7 @@ class TestLiveStream:
         assert (report.cancelled, report.items) == (True, ())
         assert files(out) == []
 
+    @pytest.mark.parametrize("apart", [True, False])
     @pytest.mark.parametrize("ending", [PostProcessingError("disk full"), KeyboardInterrupt()])
     def test_a_conversion_that_fails_leaves_the_recording(
         self,
@@ -808,19 +866,22 @@ class TestLiveStream:
         out: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
         ending: BaseException,
+        apart: bool,
     ) -> None:
         def run(_self: Any, info: dict[str, Any]) -> None:
             pathlib.Path(info["filepath"]).with_suffix(".mp3").write_bytes(b"half")
             raise ending
 
         monkeypatch.setattr(FFmpegExtractAudioPP, "run", run)
-        report, _events = self._record(tube, out, format_preset="audio")
+        video, cancel = tube.live("Show", apart=apart), threading.Event()
+        video.segments[9].hold(cancel.set)
+        report = fetch(video.url, out, cancel=cancel, format_preset="audio")
         assert statuses(report) == [SAVED]
         assert "could not be converted" in report.items[0].warnings[1]
         (name,) = files(out)
-        assert name.endswith(" live.mp4")
+        assert name.endswith(" live.m4a" if apart else " live.mp4")
         assert report.items[0].path == str(out / name)
-        assert probe(out / name)[1] == ["aac", "h264"]
+        assert probe(out / name)[1] == (["aac"] if apart else ["aac", "h264"])
 
     def test_a_repair_that_fails_leaves_the_recording(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -829,7 +890,7 @@ class TestLiveStream:
             raise PostProcessingError("Conversion failed!")
 
         monkeypatch.setattr(FFmpegPostProcessor, "run_ffmpeg", run_ffmpeg)
-        video, cancel = tube.live("Show"), threading.Event()
+        video, cancel = tube.live("Show", apart=False), threading.Event()
         video.formats[0]["stretched_ratio"] = 1.5
         video.segments[9].hold(cancel.set)
         report = fetch(video.url, out, cancel=cancel)
@@ -840,9 +901,7 @@ class TestLiveStream:
     def test_an_ffmpeg_that_does_not_listen_is_ended(
         self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mended: bool
     ) -> None:
-        # As with a connection that is gone without a word.
-        monkeypatch.setattr(engine, "_STOP_SECONDS", 0.5)
-        monkeypatch.setattr(engine, "_ask_to_stop", lambda _process: None)
+        self._deafen_ffmpeg(monkeypatch)
         if not mended:
             real = FFmpegPostProcessor.run_ffmpeg
 
@@ -1139,6 +1198,35 @@ class TestMerge:
             report = fetch(video.url, out)
             assert statuses(report) == [expected], report.items[0].reason
             assert files(out) == [f"Intro [{video.id}] 360p.mkv"]
+
+    @pytest.mark.parametrize(("codec", "made"), [("avc1.4d401f", "mp4"), ("vp09.00.40.08", "mkv")])
+    def test_the_codec_of_the_sound_may_be_unknown(
+        self, tube: Tube, out: pathlib.Path, tmp_path: pathlib.Path, codec: str, made: str
+    ) -> None:
+        # In YouTube's HLS streams it always is, and yt-dlp then makes an MKV.
+        body = real_vp9(tmp_path) if made == "mkv" else real_picture(tmp_path)
+        sound = audio_only("sound", real_sound(tmp_path, 440))
+        video = tube.video(
+            "Intro",
+            video_only("picture", body),
+            dataclasses.replace(sound, ext="mp4", fields={"vcodec": "none"}),
+        )
+        video.formats[0]["vcodec"] = codec
+        assert statuses(fetch(video.url, out, format_preset="mp4")) == [SAVED]
+        (name,) = files(out)
+        assert name.endswith(f".{made}")
+        probe(out / name)
+
+    def test_a_codec_that_is_known_is_left_as_it_is(self) -> None:
+        # Dolby is no AAC, and what a recording does with AAC would end it.
+        formats: list[dict[str, Any]] = [
+            {"ext": "mp4", "vcodec": "none", "acodec": "ec-3"},
+            {"ext": "mhtml", "vcodec": "none", "acodec": "none"},
+            {"ext": "mp4", "vcodec": "avc1", "acodec": None},
+        ]
+        before = [dict(fmt) for fmt in formats]
+        engine._name_the_sound(formats)
+        assert formats == before
 
 
 class TestRepairs:
