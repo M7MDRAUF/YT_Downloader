@@ -54,6 +54,16 @@ def run_update(
     )
 
 
+def _offline_from(pip: FakePip, stage: str) -> updater.Progress:
+    """A progress callback that cuts *pip*'s connection when *stage* begins."""
+
+    def progress(message: str, _skippable: bool) -> None:
+        if message.startswith(stage):
+            pip.offline = NO_DNS
+
+    return progress
+
+
 # ---------------------------------------------------------------------------
 # Switching it on and off
 # ---------------------------------------------------------------------------
@@ -190,6 +200,19 @@ class TestCommands:
         # Resolving a source-only release runs its build code, unattended.
         assert "--only-binary=:all:" in updater.build_check_command(["yt-dlp"], "r.json")
         assert "--only-binary=:all:" in updater.build_install_command([("yt-dlp", "1")])
+
+    def test_download_fetches_exactly_the_checked_wheels(self) -> None:
+        cmd = updater.build_download_command([("yt-dlp", "2026.8.19"), ("idna", "3.21")], "W")
+        assert cmd[:5] == [sys.executable, "-P", "-m", "pip", "download"]
+        assert cmd[cmd.index("--dest") + 1] == "W"
+        assert "--no-deps" in cmd
+        assert "--only-binary=:all:" in cmd
+        assert cmd[-2:] == ["yt-dlp==2026.8.19", "idna==3.21"]
+
+    def test_install_can_be_kept_off_the_network(self) -> None:
+        cmd = updater.build_install_command([("idna", "3.21")], find_links=["A", "B"], index=False)
+        assert "--no-index" in cmd
+        assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--find-links"] == ["A", "B"]
 
     def test_rollback_may_reinstall_a_source_release(self) -> None:
         # The version being restored may exist only as a source release.
@@ -600,7 +623,7 @@ class TestUpdateDependencies:
 
     def test_skip_is_ignored_once_pip_is_installing(self) -> None:
         # Killing pip part-way through an install can leave a package half
-        # removed, so only the check may be abandoned.
+        # removed, so only the check and the download may be abandoned.
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
         cancel = threading.Event()
 
@@ -611,7 +634,8 @@ class TestUpdateDependencies:
         result = run_update(pip, progress=press_skip_when_installing, cancel=cancel)
         assert result.outcome is Outcome.UPDATED
         assert pip.installed == {"yt-dlp": "2026.8.19"}
-        assert [call.cancel for call in pip.calls if call.kind != "check"] == [None, None]
+        assert pip.kinds() == ["check", "download", "install", "self-test"]
+        assert [call.cancel for call in pip.calls] == [cancel, cancel, None, None]
 
     def test_install_progress_names_a_few_packages_not_all(self) -> None:
         # The splash label must not grow a line per package.
@@ -619,15 +643,84 @@ class TestUpdateDependencies:
         pip = FakePip(installed=dict.fromkeys(latest, "1"), latest=latest)
         messages: list[str] = []
         run_update(pip, progress=lambda message, _skippable: messages.append(message))
-        installing = messages[1]
+        _checking, downloading, installing, _verifying = messages
+        assert downloading.startswith("Downloading 9 updates: yt-dlp, ")
         assert installing.startswith("Installing 9 updates: yt-dlp, ")
         assert installing.endswith(" and 5 more\u2026")
 
-    def test_progress_marks_only_the_check_as_skippable(self) -> None:
+    def test_progress_marks_what_changes_nothing_as_skippable(self) -> None:
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
         seen: list[bool] = []
         run_update(pip, progress=lambda _message, cancellable: seen.append(cancellable))
-        assert seen == [True, False, False]  # check, install, verify
+        assert seen == [True, True, False, False]  # check, download, install, verify
+
+    def test_skipping_the_download_changes_nothing(self, tmp_path: pathlib.Path) -> None:
+        # Used to be out of reach: the download was part of the install, up to
+        # 15 minutes on a slow connection with nothing to press.
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        cancel = threading.Event()
+
+        def press_skip_when_downloading(message: str, skippable: bool) -> None:
+            if message.startswith("Downloading"):
+                assert skippable
+                cancel.set()
+
+        result = run_update(
+            pip, progress=press_skip_when_downloading, cancel=cancel, state_path=str(state)
+        )
+        assert result == UpdateResult(Outcome.SKIPPED, "Update skipped")
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_skip_pressed_as_the_download_finishes_is_honoured(self) -> None:
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        cancel = threading.Event()
+
+        def download_then_skip(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel_event: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel_event, stop_when)
+            if pip.kinds()[-1] == "download":
+                cancel.set()
+            return result
+
+        result = updater.update_dependencies(
+            None, cancel, runner=download_then_skip, version_of=pip.version_of, log_path=None
+        )
+        assert result.outcome is Outcome.SKIPPED
+        assert pip.kinds() == ["check", "download"]
+
+    def test_a_download_that_never_ends_is_given_up(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            download_times_out=True,
+        )
+        result = run_update(pip)
+        assert result.outcome is Outcome.FAILED
+        assert result.message == "Could not download the updates: timed out"
+        assert pip.calls[-1].timeout == updater.DOWNLOAD_TIMEOUT
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_the_connection_is_lost_before_the_download(self) -> None:
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        result = run_update(pip, progress=_offline_from(pip, "Downloading"))
+        assert result.outcome is Outcome.FAILED
+        assert "no connection" in result.message
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_the_install_needs_no_connection(self) -> None:
+        # The part that cannot be skipped never waits for the network.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        assert run_update(pip, progress=_offline_from(pip, "Installing")).outcome is Outcome.UPDATED
+        assert "--no-index" in pip.calls[2].cmd
 
     def test_failed_install_is_undone_completely(self) -> None:
         # pip picks the install order (yt-dlp comes first) and keeps what it
@@ -1038,7 +1131,14 @@ class TestSelfTest:
         assert "unknown extractor" in real[0].stderr
         assert result.outcome is Outcome.ROLLED_BACK
         assert pip.installed == {"yt-dlp": "2026.6.9"}
-        assert pip.kinds() == ["check", "install", "self-test", "install", "self-test"]
+        assert pip.kinds() == [
+            "check",
+            "download",
+            "install",
+            "self-test",
+            "install",
+            "self-test",
+        ]
         held = updater.update_dependencies(
             runner=runner, version_of=pip.version_of, log_path=None, state_path=state
         )

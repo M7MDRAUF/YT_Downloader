@@ -6,18 +6,20 @@ refuses to replace a loaded extension module (brotli, pycryptodomex and
 websockets all ship one), and upgrading a package that is already imported
 leaves the process running a mix of old and new modules.
 
-The upgrade runs in two phases so that the only part that may be abandoned is
-the part that changes nothing:
+The upgrade runs in three phases so that the only parts that may be abandoned
+are the parts that change nothing:
 
 1. **check** — ``pip install --dry-run --report``: resolve the newest versions
    and list what would change. Safe to kill, so Skip and the timeout apply.
-2. **install** — install exactly the versions the check chose, then import
+2. **download** — ``pip download``: fetch exactly the wheels the check chose
+   into a temporary folder. Just as safe to kill, and the only slow part.
+3. **install** — install those files, without the network, then import
    yt-dlp in a fresh interpreter. If pip fails part-way or that self-test
    fails, put the previous versions back. Skip cannot stop this phase: an
    interrupted install can leave a package half removed. Only a last-resort
    timeout (``INSTALL_TIMEOUT``) ends a pip that has stopped responding.
 
-Both phases take wheels only: resolving a source-only release runs its build
+All phases take wheels only: resolving a source-only release runs its build
 code, which an unattended update must never do. Only a virtual environment
 is updated — a Python shared with other programs is left alone.
 
@@ -57,8 +59,11 @@ STATE_FILE = os.path.join(sys.prefix, "yt-downloader-update-state.json")
 # The check only reads the index, so it can be given up on; pip's own
 # --timeout/--retries below bound each network call inside it.
 CHECK_TIMEOUT = 120.0
-# Last resort only. pip's socket timeouts stop a stalled download long before
-# this, and killing an install is exactly what the phase split avoids.
+# Long, for a slow connection: Skip is there for anyone who will not wait.
+DOWNLOAD_TIMEOUT = 900.0
+# Last resort only: killing an install is exactly what the phase split avoids.
+# (A rollback may have to download, and pip's socket timeouts stop a stalled
+# download long before this.)
 INSTALL_TIMEOUT = 900.0
 # The first import after an upgrade compiles every .pyc, which is slow on a
 # synced folder (OneDrive) or a cold disk.
@@ -186,10 +191,10 @@ _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 class Outcome(StrEnum):
     UPDATED = "updated"  # newer versions installed and verified
     CURRENT = "current"  # nothing to update
-    SKIPPED = "skipped"  # the user skipped the check
+    SKIPPED = "skipped"  # the user skipped the check or the download
     UNAVAILABLE = "unavailable"  # this environment must not be touched
     CHECK_FAILED = "check failed"  # the index could not be read; nothing changed
-    FAILED = "failed"  # some or all installs failed; what is installed still works
+    FAILED = "failed"  # the download or an install failed; what is installed still works
     ROLLED_BACK = "rolled back"  # an update failed its self-test and was undone
     BROKEN = "broken"  # an update failed its self-test and could not be undone
     HELD_BACK = "held back"  # the same update failed its self-test last time
@@ -402,19 +407,41 @@ def build_check_command(requirements: Sequence[str], report_path: str) -> list[s
     ]
 
 
+def build_download_command(pins: Sequence[tuple[str, str]], dest: str) -> list[str]:
+    """pip fetching the wheels of exactly *pins* into *dest*, installing nothing."""
+    return [
+        *_PIP,
+        "download",
+        "--no-deps",
+        _WHEELS_ONLY,
+        "--dest",
+        dest,
+        *_PIP_ARGS,
+        *(f"{name}=={version}" for name, version in pins),
+    ]
+
+
 def build_install_command(
-    pins: Sequence[tuple[str, str]], *, wheels_only: bool = True
+    pins: Sequence[tuple[str, str]],
+    *,
+    find_links: Sequence[str] = (),
+    index: bool = True,
+    wheels_only: bool = True,
 ) -> list[str]:
     """pip installing exactly *pins*. --no-deps: the check already resolved the
     full set, and a second resolution could pick different versions.
 
-    A rollback passes ``wheels_only=False``: the version it restores may
-    exist only as a source release, built here the first time.
+    The files come from the folders in *find_links* and, unless *index* is
+    False, from the package index. A rollback passes ``wheels_only=False``:
+    the version it restores may exist only as a source release, built here the
+    first time.
     """
     return [
         *_PIP,
         "install",
         "--no-deps",
+        *([] if index else ["--no-index"]),
+        *(arg for folder in find_links for arg in ("--find-links", folder)),
         *([_WHEELS_ONLY] if wheels_only else []),
         *_PIP_ARGS,
         *(f"{name}=={version}" for name, version in pins),
@@ -598,7 +625,11 @@ def _update(
 ) -> UpdateResult:
     nightly = _follows_nightly(version_of("yt-dlp"), state)
     progress("Checking for updates\u2026", True)
-    with tempfile.TemporaryDirectory(prefix="yt-downloader-update-") as tmp:
+    # Whatever happens to the folder afterwards is no reason to report a failed
+    # update: Windows can hold on to the files of a pip that was just killed.
+    with tempfile.TemporaryDirectory(
+        prefix="yt-downloader-update-", ignore_cleanup_errors=True
+    ) as tmp:
         report_path = os.path.join(tmp, "report.json")
         check = _check(report_path, nightly, cancel, runner, version_of, log)
         # A Skip that lands as pip exits cleanly still counts: the splash
@@ -607,24 +638,28 @@ def _update(
             return UpdateResult(Outcome.SKIPPED, "Update check skipped")
         if not check.ok or _NETWORK_TROUBLE in check.stderr:
             return UpdateResult(
-                Outcome.CHECK_FAILED, f"Could not check for updates: {_check_error(check)}"
+                Outcome.CHECK_FAILED, f"Could not check for updates: {_index_error(check)}"
             )
         # pip writes the report as UTF-8 regardless of the locale.
         with open(report_path, encoding="utf-8") as f:
             pins = parse_report(f.read())
 
-    attempt = sorted([canonical_name(name), version] for name, version in pins)
-    if pins and state.get("held_back") == attempt:
-        # The same versions failed their self-test last time; installing,
-        # rolling back and testing twice again on every start helps nobody.
-        shown = _summarise([f"{name} {version}" for name, version in pins], 3)
-        return UpdateResult(
-            Outcome.HELD_BACK, f"Not reinstalling {shown}: it failed its self-test last time"
-        )
-    if pins:
-        result = _install(pins, progress, runner, version_of, log)
-    else:
-        result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
+        attempt = sorted([canonical_name(name), version] for name, version in pins)
+        if pins and state.get("held_back") == attempt:
+            # The same versions failed their self-test last time; installing,
+            # rolling back and testing twice again on every start helps nobody.
+            shown = _summarise([f"{name} {version}" for name, version in pins], 3)
+            return UpdateResult(
+                Outcome.HELD_BACK, f"Not reinstalling {shown}: it failed its self-test last time"
+            )
+        if pins:
+            wheels = os.path.join(tmp, "wheels")
+            stopped = _download(pins, wheels, progress, cancel, runner, log)
+            if stopped is not None:
+                return stopped  # nothing was changed
+            result = _install(pins, wheels, progress, runner, version_of, log)
+        else:
+            result = UpdateResult(Outcome.CURRENT, "Dependencies are up to date")
 
     # Remember what the next start needs. Only a self-test failure is held
     # back: an install that failed (a locked file, the network) may work
@@ -674,18 +709,42 @@ def _check(
             return check
 
 
+def _download(
+    pins: list[tuple[str, str]],
+    dest: str,
+    progress: Progress,
+    cancel: threading.Event,
+    runner: Runner,
+    log: "_UpdateLog",
+) -> UpdateResult | None:
+    """Fetch the wheels of *pins* into *dest*; None once they are all there,
+    otherwise why the update ends here. Nothing is installed either way."""
+    progress(f"Downloading {_what(pins)}\u2026", True)
+    cmd = build_download_command(pins, dest)
+    # Unlike the check, not stopped at the first lost connection: pip tries
+    # each file twice, and giving up would throw away the ones it already has.
+    download = runner(cmd, DOWNLOAD_TIMEOUT, cancel)
+    log.add("download", cmd, download)
+    if download.cancelled or cancel.is_set():
+        return UpdateResult(Outcome.SKIPPED, "Update skipped")
+    if not download.ok:
+        return UpdateResult(
+            Outcome.FAILED, f"Could not download the updates: {_index_error(download)}"
+        )
+    return None
+
+
 def _install(
     pins: list[tuple[str, str]],
+    wheels: str,
     progress: Progress,
     runner: Runner,
     version_of: VersionLookup,
     log: "_UpdateLog",
 ) -> UpdateResult:
     before = {name: version_of(name) for name, _ in pins}
-    names = [name for name, _ in sorted(pins, key=lambda pin: not _is_yt_dlp(pin[0]))]
-    count = f"{len(pins)} update{'s' if len(pins) != 1 else ''}"
-    progress(f"Installing {count}: {_summarise(names, 4)}\u2026", False)
-    cmd = build_install_command(pins)
+    progress(f"Installing {_what(pins)}\u2026", False)
+    cmd = build_install_command(pins, find_links=[wheels], index=False)
     # No cancel event: this phase must run to completion.
     install = runner(cmd, INSTALL_TIMEOUT, None)
     log.add("install", cmd, install)
@@ -771,16 +830,21 @@ def _summarise(items: Sequence[str], limit: int) -> str:
     return ", ".join(items[:limit]) + (f" and {more} more" if more > 0 else "")
 
 
+def _what(pins: Sequence[tuple[str, str]]) -> str:
+    """Which packages, for a progress message: "2 updates: yt-dlp, certifi"."""
+    names = [name for name, _ in sorted(pins, key=lambda pin: not _is_yt_dlp(pin[0]))]
+    return f"{len(pins)} update{'s' if len(pins) != 1 else ''}: {_summarise(names, 4)}"
+
+
 def _describe(changes: Sequence[PackageChange]) -> str:
     return "Updated " + _summarise([f"{change.name} {change.new}" for change in changes], 3)
 
 
-def _check_error(check: CommandResult) -> str:
-    if check.timed_out:
-        return "timed out"
-    if _NETWORK_TROUBLE in check.stderr:
+def _index_error(result: CommandResult) -> str:
+    """Why a command that reads the package index failed."""
+    if not result.timed_out and _NETWORK_TROUBLE in result.stderr:
         return "no connection to the package index"
-    return _pip_error(check)
+    return _pip_error(result)
 
 
 def _pip_error(result: CommandResult) -> str:
