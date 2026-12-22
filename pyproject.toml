@@ -15,8 +15,9 @@ requires-python = ">=3.11"
 authors = [{ name = "M7MDRAUF" }]
 # yt-dlp[default] pulls in yt-dlp-ejs (EJS challenge solver scripts) which is
 # required for YouTube downloads on modern yt-dlp releases. See README.md.
+# [pin]: the exact dependency versions the yt-dlp team tested a release with.
 # A floor only: the GUI upgrades this whole tree on every start (updater.py).
-dependencies = ["yt-dlp[default]>=2026.12.6"]
+dependencies = ["yt-dlp[default,pin]>=2026.12.6"]
 
 [project.optional-dependencies]
 thumbnails = ["Pillow>=12.3.0"]

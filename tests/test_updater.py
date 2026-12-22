@@ -9,6 +9,7 @@ real process, and its tests use short-lived ``python -c`` children.
 # pyright: reportPrivateUsage=false
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -17,11 +18,20 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import pytest
 
 import updater
-from tests.helpers import FakePip, PipCall, canonical, pip_report
+from tests.helpers import (
+    CONNECT_TIMEOUT,
+    NO_DNS,
+    FakePip,
+    PipCall,
+    canonical,
+    pip_report,
+    wheel_name,
+)
 from updater import CommandResult, Outcome, PackageChange, UpdateResult
 
 
@@ -45,6 +55,16 @@ def run_update(
         log_path=None,
         state_path=state_path,
     )
+
+
+def _offline_from(pip: FakePip, stage: str) -> updater.Progress:
+    """A progress callback that cuts *pip*'s connection when *stage* begins."""
+
+    def progress(message: str, _skippable: bool) -> None:
+        if message.startswith(stage):
+            pip.offline = NO_DNS
+
+    return progress
 
 
 # ---------------------------------------------------------------------------
@@ -99,23 +119,24 @@ class TestIsPrerelease:
 
 class TestRuntimeRequirements:
     def test_stable_user_follows_stable_releases(self) -> None:
+        # From the installed version up: see TestPinnedDependencies.
         assert updater.runtime_requirements(versions({"yt-dlp": "2026.8.19"})) == [
-            "yt-dlp[default]"
+            "yt-dlp[default,pin]>=2026.8.19"
         ]
 
     def test_nightly_user_stays_on_nightly(self) -> None:
         reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.4.10.235301.dev0"}))
-        assert reqs == ["yt-dlp[default]>=2026.4.10.235301.dev0"]
+        assert reqs == ["yt-dlp[default,pin]>=2026.4.10.235301.dev0"]
 
     def test_nightly_channel_for_a_final_release(self) -> None:
         # A stable release that outranked the nightlies still follows
         # nightly: .dev0 below it admits pre-releases and never goes lower.
         reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.9.20"}), nightly=True)
-        assert reqs == ["yt-dlp[default]>=2026.9.20.dev0"]
+        assert reqs == ["yt-dlp[default,pin]>=2026.9.20.dev0"]
 
     def test_installed_optional_package_is_kept_current(self) -> None:
         reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.8.19", "pillow": "12.2.0"}))
-        assert reqs == ["yt-dlp[default]", "Pillow"]
+        assert reqs == ["yt-dlp[default,pin]>=2026.8.19", "Pillow"]
 
     def test_installed_yt_dlp_extras_are_upgraded_through_the_extra(self) -> None:
         # Through the extra, so yt-dlp's own caps apply (curl-cffi<0.17 etc.);
@@ -123,10 +144,21 @@ class TestRuntimeRequirements:
         reqs = updater.runtime_requirements(
             versions({"yt-dlp": "2026.8.19", "curl_cffi": "0.15.0", "deno": "2.7.8"})
         )
-        assert reqs == ["yt-dlp[default,curl-cffi,deno]"]
+        assert reqs == ["yt-dlp[default,curl-cffi,deno,pin,pin-curl-cffi,pin-deno]>=2026.8.19"]
+
+    def test_without_the_pins(self) -> None:
+        reqs = updater.runtime_requirements(
+            versions({"yt-dlp": "2026.8.19", "deno": "2.7.8"}), pinned=False
+        )
+        assert reqs == ["yt-dlp[default,deno]>=2026.8.19"]
+
+    def test_a_local_build_s_label_stays_out_of_the_floor(self) -> None:
+        # ">=1.0+label" is not a valid specifier: pip would reject the command.
+        reqs = updater.runtime_requirements(versions({"yt-dlp": "2026.8.19+mine.1"}))
+        assert reqs == ["yt-dlp[default,pin]>=2026.8.19"]
 
     def test_missing_yt_dlp_gets_installed(self) -> None:
-        assert updater.runtime_requirements(versions({})) == ["yt-dlp[default]"]
+        assert updater.runtime_requirements(versions({})) == ["yt-dlp[default,pin]"]
 
 
 class TestCommands:
@@ -134,7 +166,23 @@ class TestCommands:
 
     def test_check_uses_this_interpreters_pip(self) -> None:
         cmd = updater.build_check_command(["yt-dlp[default]"], "r.json")
-        assert cmd[:4] == [sys.executable, "-m", "pip", "install"]
+        assert cmd[:5] == [sys.executable, "-P", "-m", "pip", "install"]
+
+    @pytest.mark.parametrize(("flags", "planted"), [(["-P"], False), ([], True)])
+    def test_dash_p_keeps_the_current_directory_out(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flags: list[str],
+        planted: bool,
+    ) -> None:
+        # The app is often started from a download folder. Without -P (the
+        # second case), "python -m pip" runs a pip.py lying there.
+        (tmp_path / "pip.py").write_text("print('planted')", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        result = updater.run_command([sys.executable, *flags, "-m", "pip", "--version"])
+        assert result.ok, result.stderr
+        assert ("planted" in result.stdout) is planted
 
     def test_check_never_installs(self) -> None:
         cmd = updater.build_check_command(["yt-dlp[default]"], "r.json")
@@ -156,6 +204,19 @@ class TestCommands:
         assert "--only-binary=:all:" in updater.build_check_command(["yt-dlp"], "r.json")
         assert "--only-binary=:all:" in updater.build_install_command([("yt-dlp", "1")])
 
+    def test_download_fetches_exactly_the_checked_wheels(self) -> None:
+        cmd = updater.build_download_command([("yt-dlp", "2026.8.19"), ("idna", "3.21")], "W")
+        assert cmd[:5] == [sys.executable, "-P", "-m", "pip", "download"]
+        assert cmd[cmd.index("--dest") + 1] == "W"
+        assert "--no-deps" in cmd
+        assert "--only-binary=:all:" in cmd
+        assert cmd[-2:] == ["yt-dlp==2026.8.19", "idna==3.21"]
+
+    def test_install_can_be_kept_off_the_network(self) -> None:
+        cmd = updater.build_install_command([("idna", "3.21")], find_links=["A", "B"], index=False)
+        assert "--no-index" in cmd
+        assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--find-links"] == ["A", "B"]
+
     def test_rollback_may_reinstall_a_source_release(self) -> None:
         # The version being restored may exist only as a source release.
         cmd = updater.build_install_command([("brotli", "1.1.0")], wheels_only=False)
@@ -163,7 +224,7 @@ class TestCommands:
 
     def test_install_applies_exactly_the_checked_versions(self) -> None:
         cmd = updater.build_install_command([("yt-dlp", "2026.8.19"), ("certifi", "2026.7.22")])
-        assert cmd[:4] == [sys.executable, "-m", "pip", "install"]
+        assert cmd[:5] == [sys.executable, "-P", "-m", "pip", "install"]
         assert cmd[-2:] == ["yt-dlp==2026.8.19", "certifi==2026.7.22"]
         assert "--no-deps" in cmd  # no second resolution between check and install
 
@@ -422,7 +483,7 @@ class TestUpdateDependencies:
         # Real pip exits 0 with an empty report when the index is unreachable
         # but the installed versions satisfy the requirements.
         pip = FakePip(
-            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, offline=True
+            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, offline=NO_DNS
         )
         result = run_update(pip)
         assert result.outcome is Outcome.CHECK_FAILED
@@ -433,17 +494,57 @@ class TestUpdateDependencies:
         # Each failed request costs seconds and pip tries every package in
         # turn: a real offline launch sat on the splash for 51 seconds.
         latest = dict.fromkeys(("yt-dlp", "brotli", "certifi", "idna"), "2")
-        pip = FakePip(installed=dict.fromkeys(latest, "1"), latest=latest, offline=True)
+        pip = FakePip(installed=dict.fromkeys(latest, "1"), latest=latest, offline=NO_DNS)
         result = run_update(pip)
         assert result.outcome is Outcome.CHECK_FAILED
         assert "no connection" in result.message
         assert pip.index_requests == 1
 
+    @pytest.mark.parametrize(
+        "cause",
+        [
+            NO_DNS,
+            # Older pips: urllib3 1.x has no error of its own for this.
+            "NewConnectionError('<HTTPSConnection>: Failed to establish a new connection: "
+            "[Errno 11001] getaddrinfo failed')",
+            "NewConnectionError('<HTTPSConnection>: Failed to establish a new connection: "
+            "[Errno -3] Temporary failure in name resolution')",
+            "NewConnectionError('<HTTPSConnection>: Failed to establish a new connection: "
+            "[WinError 10051] A socket operation was attempted to an unreachable network')",
+            CONNECT_TIMEOUT,
+        ],
+        ids=["dns", "dns-urllib3-1", "dns-linux", "no-network", "no-answer"],
+    )
+    def test_offline_start_is_not_checked_twice(self, cause: str) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, offline=cause
+        )
+        assert run_update(pip).outcome is Outcome.CHECK_FAILED
+        assert pip.kinds() == ["check"]
+
+    def test_one_dropped_connection_does_not_cost_the_update(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, dropped_checks=1
+        )
+        assert run_update(pip).outcome is Outcome.UPDATED
+        assert pip.kinds()[:2] == ["check", "check"]
+
+    def test_a_connection_that_keeps_dropping_is_given_up(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, dropped_checks=9
+        )
+        result = run_update(pip)
+        assert result.outcome is Outcome.CHECK_FAILED
+        assert "no connection" in result.message
+        assert pip.kinds() == ["check", "check"]
+        # The second attempt is the same check, not the one without the pins.
+        assert pip.calls[0].cmd[-1] == pip.calls[1].cmd[-1]
+
     def test_connection_failures_count_even_if_pip_exits_cleanly(self) -> None:
         # The stop can lose the race with pip's own exit: after its last
         # failed request pip exits 0 with an empty report straight away.
         pip = FakePip(
-            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, offline=True
+            installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"}, offline=NO_DNS
         )
 
         def pip_outruns_the_stop(
@@ -472,6 +573,15 @@ class TestUpdateDependencies:
         result = run_update(pip)
         assert result.outcome is Outcome.CHECK_FAILED
         assert "Could not find a version that satisfies the requirement" in result.message
+        assert pip.kinds() == ["check", "check"]  # with yt-dlp's pins, then without
+
+    def test_other_check_errors_are_not_retried(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            check_error="ERROR: Exception: something inside pip",
+        )
+        assert run_update(pip).outcome is Outcome.CHECK_FAILED
         assert pip.kinds() == ["check"]
 
     def test_check_timeout_is_reported(self) -> None:
@@ -479,6 +589,7 @@ class TestUpdateDependencies:
         result = run_update(pip)
         assert result.outcome is Outcome.CHECK_FAILED
         assert "timed out" in result.message
+        assert pip.kinds() == ["check"]
 
     def test_skipping_the_check_changes_nothing(self) -> None:
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
@@ -515,7 +626,7 @@ class TestUpdateDependencies:
 
     def test_skip_is_ignored_once_pip_is_installing(self) -> None:
         # Killing pip part-way through an install can leave a package half
-        # removed, so only the check may be abandoned.
+        # removed, so only the check and the download may be abandoned.
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
         cancel = threading.Event()
 
@@ -526,7 +637,8 @@ class TestUpdateDependencies:
         result = run_update(pip, progress=press_skip_when_installing, cancel=cancel)
         assert result.outcome is Outcome.UPDATED
         assert pip.installed == {"yt-dlp": "2026.8.19"}
-        assert [call.cancel for call in pip.calls if call.kind != "check"] == [None, None]
+        assert pip.kinds() == ["check", "download", "install", "self-test"]
+        assert [call.cancel for call in pip.calls] == [cancel, cancel, None, None]
 
     def test_install_progress_names_a_few_packages_not_all(self) -> None:
         # The splash label must not grow a line per package.
@@ -534,15 +646,84 @@ class TestUpdateDependencies:
         pip = FakePip(installed=dict.fromkeys(latest, "1"), latest=latest)
         messages: list[str] = []
         run_update(pip, progress=lambda message, _skippable: messages.append(message))
-        installing = messages[1]
+        _checking, downloading, installing, _verifying = messages
+        assert downloading.startswith("Downloading 9 updates: yt-dlp, ")
         assert installing.startswith("Installing 9 updates: yt-dlp, ")
         assert installing.endswith(" and 5 more\u2026")
 
-    def test_progress_marks_only_the_check_as_skippable(self) -> None:
+    def test_progress_marks_what_changes_nothing_as_skippable(self) -> None:
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
         seen: list[bool] = []
         run_update(pip, progress=lambda _message, cancellable: seen.append(cancellable))
-        assert seen == [True, False, False]  # check, install, verify
+        assert seen == [True, True, False, False]  # check, download, install, verify
+
+    def test_skipping_the_download_changes_nothing(self, tmp_path: pathlib.Path) -> None:
+        # Used to be out of reach: the download was part of the install, up to
+        # 15 minutes on a slow connection with nothing to press.
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        cancel = threading.Event()
+
+        def press_skip_when_downloading(message: str, skippable: bool) -> None:
+            if message.startswith("Downloading"):
+                assert skippable
+                cancel.set()
+
+        result = run_update(
+            pip, progress=press_skip_when_downloading, cancel=cancel, state_path=str(state)
+        )
+        assert result == UpdateResult(Outcome.SKIPPED, "Update skipped")
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_skip_pressed_as_the_download_finishes_is_honoured(self) -> None:
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        cancel = threading.Event()
+
+        def download_then_skip(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel_event: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel_event, stop_when)
+            if pip.kinds()[-1] == "download":
+                cancel.set()
+            return result
+
+        result = updater.update_dependencies(
+            None, cancel, runner=download_then_skip, version_of=pip.version_of, log_path=None
+        )
+        assert result.outcome is Outcome.SKIPPED
+        assert pip.kinds() == ["check", "download"]
+
+    def test_a_download_that_never_ends_is_given_up(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            download_times_out=True,
+        )
+        result = run_update(pip)
+        assert result.outcome is Outcome.FAILED
+        assert result.message == "Could not download the updates: timed out"
+        assert pip.calls[-1].timeout == updater.DOWNLOAD_TIMEOUT
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_the_connection_is_lost_before_the_download(self) -> None:
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        result = run_update(pip, progress=_offline_from(pip, "Downloading"))
+        assert result.outcome is Outcome.FAILED
+        assert "no connection" in result.message
+        assert pip.kinds() == ["check", "download"]
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_the_install_needs_no_connection(self) -> None:
+        # The part that cannot be skipped never waits for the network.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        assert run_update(pip, progress=_offline_from(pip, "Installing")).outcome is Outcome.UPDATED
+        assert "--no-index" in pip.calls[2].cmd
 
     def test_failed_install_is_undone_completely(self) -> None:
         # pip picks the install order (yt-dlp comes first) and keeps what it
@@ -631,7 +812,7 @@ class TestUpdateDependencies:
         )
         result = run_update(pip)
         assert result.outcome is Outcome.BROKEN
-        assert 'pip install -U "yt-dlp[default]"' in result.message
+        assert 'pip install -U "yt-dlp[default,pin]"' in result.message
 
     def test_unexpected_error_never_escapes(self) -> None:
         def exploding_runner(*_args: object, **_kwargs: object) -> CommandResult:
@@ -667,6 +848,65 @@ class TestUpdateDependencies:
             log_path=str(tmp_path / "no-such-dir" / "update.log"),
         )
         assert result.outcome is Outcome.UPDATED
+
+
+class TestPinnedDependencies:
+    """yt-dlp's ``pin`` extra names the exact dependency versions its team
+    tested; the app follows those rather than whatever is newest."""
+
+    def test_dependencies_follow_the_versions_yt_dlp_pins(self) -> None:
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "urllib3": "2.7.0", "idna": "3.22"},
+            latest={"yt-dlp": "2026.8.19", "urllib3": "2.9.0", "idna": "3.22"},
+            pins={"urllib3": "2.8.0", "idna": "3.21"},
+        )
+        assert run_update(pip).outcome is Outcome.UPDATED
+        assert pip.installed == {"yt-dlp": "2026.8.19", "urllib3": "2.8.0", "idna": "3.21"}
+
+    @staticmethod
+    def _pins_cannot_be_met() -> FakePip:
+        # e.g. no wheel yet of a version the two newest releases pin
+        return FakePip(
+            installed={"yt-dlp": "2026.8.19", "brotli": "1.1.0"},
+            latest={"yt-dlp": "2026.9.20", "brotli": "1.2.0"},
+            pins={"brotli": "1.3.0"},
+            unpinnable={"2026.8.19", "2026.9.20"},
+            older=("2026.6.9",),
+        )
+
+    def test_pins_that_cannot_be_met_are_dropped(self) -> None:
+        pip = self._pins_cannot_be_met()
+        assert run_update(pip).outcome is Outcome.UPDATED
+        assert pip.installed == {"yt-dlp": "2026.9.20", "brotli": "1.2.0"}
+        assert pip.kinds()[:2] == ["check", "check"]
+
+    def test_pip_would_otherwise_pick_an_older_yt_dlp(self, tmp_path: pathlib.Path) -> None:
+        # The control for the test above, seen with real pip 26.3 too: without
+        # the floor, an old release whose pins can be met wins.
+        report = tmp_path / "r.json"
+        pip = self._pins_cannot_be_met()
+        assert pip(updater.build_check_command(["yt-dlp[default,pin]"], str(report))).ok
+        assert ("yt-dlp", "2026.6.9") in updater.parse_report(report.read_text(encoding="utf-8"))
+
+    def test_skip_is_not_answered_with_another_check(self) -> None:
+        pip = self._pins_cannot_be_met()
+        cancel = threading.Event()
+
+        def skip_as_the_check_fails(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel_event: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel_event, stop_when)
+            cancel.set()
+            return result
+
+        result = updater.update_dependencies(
+            None, cancel, runner=skip_as_the_check_fails, version_of=pip.version_of, log_path=None
+        )
+        assert result.outcome is Outcome.SKIPPED
+        assert pip.kinds() == ["check"]
 
 
 class TestNightlyChannel:
@@ -744,6 +984,23 @@ class TestBrokenUpdateIsNotRetried:
         assert result.outcome is Outcome.UPDATED
         assert pip.installed == {"yt-dlp": "2026.8.20"}
 
+    def test_a_new_version_of_the_app_tries_it_again(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # What failed may have been an option of the app that it no longer passes.
+        state = str(tmp_path / "state.json")
+        pip = self._broken_once(state)
+        pip.broken.clear()
+        monkeypatch.setattr(updater, "__version__", "99.0")
+        assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
+
+    def test_a_record_without_the_app_s_version_still_counts(self, tmp_path: pathlib.Path) -> None:
+        # A plain list, as it was written before the version was recorded.
+        state = tmp_path / "state.json"
+        state.write_text('{"held_back": [["yt-dlp", "2026.8.19"]]}', encoding="utf-8")
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.HELD_BACK
+
     def test_a_failed_install_is_retried(self, tmp_path: pathlib.Path) -> None:
         # Unlike a broken release, a locked file is usually gone next time.
         state = str(tmp_path / "state.json")
@@ -757,6 +1014,191 @@ class TestBrokenUpdateIsNotRetried:
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
 
 
+class PowerCutError(BaseException):
+    """Ends the update where it is: nothing after it runs, as in a power cut."""
+
+
+class TestInterruptedInstall:
+    @staticmethod
+    def _cut_off(pip: FakePip, state: pathlib.Path) -> None:
+        """An update whose install changed yt-dlp and never got any further."""
+
+        def runner(
+            cmd: Sequence[str],
+            timeout: float | None,
+            cancel: threading.Event | None,
+            stop_when: Callable[[str], bool] | None = None,
+        ) -> CommandResult:
+            result = pip(cmd, timeout, cancel, stop_when)
+            if pip.kinds()[-1] == "install":
+                raise PowerCutError
+            return result
+
+        with pytest.raises(PowerCutError):
+            updater.update_dependencies(
+                runner=runner, version_of=pip.version_of, log_path=None, state_path=str(state)
+            )
+        pip.calls.clear()
+
+    def test_is_on_record_only_while_it_runs(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        recorded: dict[str, bool] = {}
+
+        def progress(message: str, _skippable: bool) -> None:
+            recorded[message.split()[0]] = bool(updater.read_state(str(state)).get("installing"))
+
+        assert run_update(pip, progress, state_path=str(state)).outcome is Outcome.UPDATED
+        assert recorded == {
+            "Checking": False,
+            "Downloading": False,
+            "Installing": True,
+            "Verifying": True,
+        }
+        assert updater.read_state(str(state)) == {}
+
+    def test_that_left_yt_dlp_broken_is_found_at_the_next_start(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        self._cut_off(pip, state)
+        for _start in range(2):  # and again, until it is repaired
+            result = run_update(pip, state_path=str(state))
+            assert result.outcome is Outcome.BROKEN
+            assert "interrupted" in result.message
+            assert pip.kinds() == ["self-test"]  # tested first; pip would call it up to date
+            pip.calls.clear()
+
+    def test_that_did_no_harm_is_forgotten(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        self._cut_off(pip, state)
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.CURRENT
+        assert pip.kinds() == ["self-test", "check"]
+        pip.calls.clear()
+        run_update(pip, state_path=str(state))
+        assert pip.kinds() == ["check"]
+
+    def test_an_error_during_the_install_counts_as_one(self, tmp_path: pathlib.Path) -> None:
+        # The update never raises, but then nobody knows what is installed.
+        state = tmp_path / "state.json"
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+
+        def fail_at_the_install(message: str, _skippable: bool) -> None:
+            if message.startswith("Installing"):
+                raise RuntimeError("boom")
+
+        assert run_update(pip, fail_at_the_install, state_path=str(state)).outcome is Outcome.FAILED
+        assert "installing" in updater.read_state(str(state))
+
+
+class TestRollbackWithoutTheNetwork:
+    """The connection that brought a bad update may be gone when it has to be
+    undone, and then the app would be left broken."""
+
+    @staticmethod
+    def _bad_update_then_offline(pip: FakePip, state: pathlib.Path) -> UpdateResult:
+        pip.calls.clear()
+        return run_update(pip, _offline_from(pip, "Installing"), state_path=str(state))
+
+    def test_uses_the_wheels_of_the_last_update(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "yt-dlp-ejs": "0.8.0"},
+            latest={"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
+        pip.latest = {"yt-dlp": "2026.9.20", "yt-dlp-ejs": "0.9.1"}
+        assert self._bad_update_then_offline(pip, state).outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"}
+        assert pip.kinds().count("install") == 2  # no attempt over the network
+
+    def test_uses_the_wheels_bundled_with_the_windows_app(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundled = tmp_path / "wheels"
+        bundled.mkdir()
+        (bundled / wheel_name("yt-dlp", "2026.6.9")).write_bytes(b"PK")
+        monkeypatch.setenv(updater.BUNDLED_WHEELS_ENV, str(bundled))
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        result = self._bad_update_then_offline(pip, tmp_path / "venv" / "state.json")
+        assert result.outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.6.9"}
+
+    def test_without_any_local_wheel_it_fails(self, tmp_path: pathlib.Path) -> None:
+        # The control for the two above.
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.8.19")},
+        )
+        result = self._bad_update_then_offline(pip, tmp_path / "state.json")
+        assert result.outcome is Outcome.BROKEN
+
+    def test_falls_back_to_the_index(self, tmp_path: pathlib.Path) -> None:
+        # certifi has no kept wheel: it was never updated by the app.
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "certifi": "2026.2.25"},
+            latest={"yt-dlp": "2026.8.19", "certifi": "2026.2.25"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.UPDATED
+        pip.latest = {"yt-dlp": "2026.9.20", "certifi": "2026.7.22"}
+        pip.calls.clear()
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.ROLLED_BACK
+        assert pip.installed == {"yt-dlp": "2026.8.19", "certifi": "2026.2.25"}
+        _new, offline, online = [call.cmd for call in pip.calls if call.kind == "install"]
+        assert "--no-index" in offline
+        assert "--no-index" not in online
+
+    def test_keeps_one_wheel_per_package(self, tmp_path: pathlib.Path) -> None:
+        # In the environment, beside the state file; the versions now installed.
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9", "yt-dlp-ejs": "0.8.0"},
+            latest={"yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.9.0"},
+        )
+        run_update(pip, state_path=str(state))
+        pip.latest["yt-dlp"] = "2026.9.20"
+        run_update(pip, state_path=str(state))
+        assert sorted(path.name for path in (tmp_path / updater.KEPT_WHEELS).iterdir()) == [
+            wheel_name("yt-dlp", "2026.9.20"),
+            wheel_name("yt-dlp-ejs", "0.9.0"),
+        ]
+
+    def test_an_update_that_was_undone_keeps_the_old_wheels(self, tmp_path: pathlib.Path) -> None:
+        state = tmp_path / "state.json"
+        pip = FakePip(
+            installed={"yt-dlp": "2026.6.9"},
+            latest={"yt-dlp": "2026.8.19"},
+            broken={("yt-dlp", "2026.9.20")},
+        )
+        run_update(pip, state_path=str(state))
+        pip.latest["yt-dlp"] = "2026.9.20"
+        assert run_update(pip, state_path=str(state)).outcome is Outcome.ROLLED_BACK
+        kept = [path.name for path in (tmp_path / updater.KEPT_WHEELS).iterdir()]
+        assert kept == [wheel_name("yt-dlp", "2026.8.19")]
+
+    def test_wheels_that_cannot_be_kept_do_not_fail_the_update(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        (tmp_path / updater.KEPT_WHEELS).write_text("a file is in the way", encoding="utf-8")
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        result = run_update(pip, state_path=str(tmp_path / "state.json"))
+        assert result.outcome is Outcome.UPDATED
+
+
 _BROKEN_APP_OPTIONS = {
     "unknown extractor": "{'extractor_args': {'no-such-extractor': {'x': ['1']}}}",
     "malformed extractor args": "{'extractor_args': {'youtube': {'player_js_variant': 'main'}}}",
@@ -764,10 +1206,10 @@ _BROKEN_APP_OPTIONS = {
 }
 
 
-def _fake_app(root: pathlib.Path, options: str) -> str:
-    """An app directory whose download.py builds *options*."""
+def _fake_app(root: pathlib.Path, options: str, setup: str = "") -> str:
+    """An app directory whose download.py builds *options*, after running *setup*."""
     (root / "download.py").write_text(
-        f"def get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
+        f"{setup}\ndef get_cookies_browser():\n    raise AssertionError('probed browsers')\n\n"
         f"def build_ydl_opts(quiet=False):\n"
         f"    assert get_cookies_browser() is None\n"
         f"    return {options}\n",
@@ -785,7 +1227,7 @@ class TestSelfTest:
         pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
         run_update(pip)
         tests = [call.cmd for call in pip.calls if call.kind == "self-test"]
-        assert tests == [[sys.executable, "-c", updater._SELF_TEST]]
+        assert tests == [[sys.executable, "-P", "-c", updater._SELF_TEST]]
 
     def test_script_uses_the_apps_own_options(self) -> None:
         assert (pathlib.Path(updater._APP_DIR) / "download.py").is_file()
@@ -817,6 +1259,52 @@ class TestSelfTest:
         )
         assert not result.ok
 
+    @staticmethod
+    def _run_with_variant(
+        root: pathlib.Path, variant: str, setup: str = ""
+    ) -> updater.CommandResult:
+        options = f"{{'extractor_args': {{'youtube': {{'player_js_variant': ['{variant}']}}}}}}"
+        script = updater._self_test_script(_fake_app(root, options, setup))
+        return updater.run_command(
+            [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
+        )
+
+    @pytest.mark.parametrize("variant", ["main", "tcl"])
+    def test_a_player_variant_that_breaks_every_download_fails(
+        self, tmp_path: pathlib.Path, variant: str
+    ) -> None:
+        # The original incident: 'main' was a valid name that built fine, and
+        # then raised KeyError for the one player yt-dlp wants as "tcl" (its
+        # signature timestamps have 8 digits, not 5). 'tcl' fails the other way.
+        result = self._run_with_variant(tmp_path, variant)
+        assert not result.ok
+        assert f"KeyError: '{variant}'" in result.stderr
+
+    def test_a_player_variant_that_works_passes(self, tmp_path: pathlib.Path) -> None:
+        result = self._run_with_variant(tmp_path, "actual")
+        assert result.ok, result.stderr
+        assert "not checked" not in result.stderr
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "del YoutubeIE._construct_player_url",
+            "YoutubeIE._construct_player_url = lambda self, url: url",
+            "del YoutubeIE._PLAYER_JS_VARIANT_MAP",
+        ],
+        ids=["method gone", "signature changed", "variant names gone"],
+    )
+    def test_a_yt_dlp_changed_inside_is_no_failure(
+        self, tmp_path: pathlib.Path, change: str
+    ) -> None:
+        # The player URL is built by a private method: a yt-dlp that renamed it
+        # is not broken, and must not be held back. ('main' would fail above.)
+        setup = f"from yt_dlp.extractor.youtube import YoutubeIE\n{change}\n"
+        result = self._run_with_variant(tmp_path, "main", setup)
+        assert result.ok, result.stderr
+        assert "player URLs not checked" in result.stderr
+        assert result.stdout.strip()  # still reports the yt-dlp version
+
     def test_failing_app_options_roll_the_update_back(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -833,7 +1321,7 @@ class TestSelfTest:
             cancel: threading.Event | None,
             stop_when: Callable[[str], bool] | None = None,
         ) -> CommandResult:
-            if list(cmd[1:2]) == ["-c"] and pip.installed["yt-dlp"] == "2026.8.19":
+            if "-c" in cmd[1:3] and pip.installed["yt-dlp"] == "2026.8.19":
                 pip.calls.append(PipCall("self-test", list(cmd), timeout, cancel, stop_when))
                 real.append(updater.run_command(cmd, timeout))
                 return real[-1]
@@ -847,7 +1335,14 @@ class TestSelfTest:
         assert "unknown extractor" in real[0].stderr
         assert result.outcome is Outcome.ROLLED_BACK
         assert pip.installed == {"yt-dlp": "2026.6.9"}
-        assert pip.kinds() == ["check", "install", "self-test", "install", "self-test"]
+        assert pip.kinds() == [
+            "check",
+            "download",
+            "install",
+            "self-test",
+            "install",
+            "self-test",
+        ]
         held = updater.update_dependencies(
             runner=runner, version_of=pip.version_of, log_path=None, state_path=state
         )
@@ -866,6 +1361,144 @@ class TestStateBelongsToTheEnvironment:
         copy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(copy)
         assert pathlib.Path(copy.STATE_FILE).parent == pathlib.Path(sys.prefix)
+
+
+class TestNewerAppRelease:
+    PAGE = "https://github.com/M7MDRAUF/YT_Downloader/releases/tag/"
+    DAY = 24 * 60 * 60.0
+
+    @pytest.fixture(autouse=True)
+    def _version(self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+        monkeypatch.setattr(updater, "__version__", "1.2.0")
+        self.state = tmp_path / "state.json"
+        self.asked = 0
+
+    def ask(self, answer: Any = None, now: float = 1_000_000.0) -> tuple[str, str] | None:
+        """newer_app_release() at *now*, with *answer* played by GitHub: a tag,
+        a whole response, or an exception to raise."""
+
+        def fetch() -> Any:
+            self.asked += 1
+            if isinstance(answer, Exception):
+                raise answer
+            if isinstance(answer, str):
+                return {"tag_name": answer, "html_url": self.PAGE + answer}
+            return answer
+
+        return updater.newer_app_release(str(self.state), fetch=fetch, now=lambda: now)
+
+    @pytest.mark.parametrize(
+        ("tag", "newer"),
+        [
+            ("v1.2.1", True),
+            ("1.10.0", True),  # by number, not by text: "1.10" < "1.2"
+            ("v2", True),
+            ("v1.2.0.1", True),
+            ("v1.2.0", False),
+            ("v1.2", False),
+            ("v1.1.9", False),
+            ("nightly", False),
+            ("v1.3.0-rc1", False),
+            ("", False),
+        ],
+    )
+    def test_only_a_strictly_newer_version(self, tag: str, newer: bool) -> None:
+        expected = (tag.removeprefix("v"), self.PAGE + tag) if newer else None
+        assert self.ask(tag) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://github.com/M7MDRAUF/YT_Downloader.evil/releases/tag/v9",
+            "https://github.com/someone/YT_Downloader/releases/tag/v9",
+            "https://github.com.example.org/M7MDRAUF/YT_Downloader/releases",
+            "https://github.com/M7MDRAUF/YT_Downloader/../../someone/else",
+            "https://github.com/M7MDRAUF/YT_Downloader/%2e%2e/%2e%2e/someone/else",
+            "http://github.com/M7MDRAUF/YT_Downloader/releases/tag/v9",
+            "https://github.com/M7MDRAUF/YT_Downloader/releases\n",
+            "javascript:alert(1)//https://github.com/M7MDRAUF/YT_Downloader/",
+            None,
+        ],
+    )
+    def test_only_a_page_of_this_project(self, url: str | None) -> None:
+        # The app opens this address in the browser.
+        assert self.ask({"tag_name": "v9", "html_url": url}) is None
+        # Nor from the state file, which anything on this machine can edit.
+        record = {"checked": 1_000_000.0, "version": "9", "url": url}
+        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        assert self.ask() is None
+
+    def test_asks_once_a_day_and_remembers_the_answer(self) -> None:
+        newer = ("1.3.0", self.PAGE + "v1.3.0")
+        assert self.ask("v1.3.0") == newer
+        assert self.ask("v1.4.0", now=1_000_000.0 + self.DAY - 1) == newer
+        assert self.asked == 1
+        assert self.ask("v1.4.0", now=1_000_000.0 + self.DAY) == ("1.4.0", self.PAGE + "v1.4.0")
+        assert self.asked == 2
+
+    def test_a_clock_set_back_does_not_stop_it(self) -> None:
+        self.ask("v1.3.0", now=9_000_000.0)
+        assert self.ask("v1.4.0", now=1_000_000.0) == ("1.4.0", self.PAGE + "v1.4.0")
+
+    def test_the_answer_is_forgotten_once_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self.ask("v1.3.0") is not None
+        monkeypatch.setattr(updater, "__version__", "1.3.0")
+        assert self.ask() is None
+        assert self.asked == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        [OSError("offline"), ValueError("not JSON"), None, [], {}, {"tag_name": 3, "html_url": 4}],
+        ids=repr,
+    )
+    def test_any_failure_is_no_news_until_tomorrow(self, answer: Any) -> None:
+        assert self.ask(answer) is None
+        assert self.ask("v1.3.0") is None
+        assert self.asked == 1
+
+    @pytest.mark.parametrize(
+        "record", ["x", {"checked": "yesterday"}, {"version": 1}, {"checked": None}]
+    )
+    def test_a_damaged_record_is_replaced(self, record: Any) -> None:
+        self.state.write_text(json.dumps({"app_release": record}), encoding="utf-8")
+        assert self.ask("v1.3.0") is not None
+
+    def test_does_not_ask_when_it_cannot_remember_having_asked(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Otherwise a read-only environment would ask at every start.
+        self.state = tmp_path / "missing" / "state.json"
+        assert self.ask("v1.3.0") is None
+        assert self.asked == 0
+
+    def test_leaves_the_updater_s_own_records_alone(self) -> None:
+        self.state.write_text('{"nightly_holdover": "2026.9.20"}', encoding="utf-8")
+        self.ask("v1.3.0")
+        assert updater.read_state(str(self.state))["nightly_holdover"] == "2026.9.20"
+        # And the update leaves this one alone.
+        pip = FakePip(installed={"yt-dlp": "2026.6.9"}, latest={"yt-dlp": "2026.8.19"})
+        run_update(pip, state_path=str(self.state))
+        assert self.ask() == ("1.3.0", self.PAGE + "v1.3.0")
+
+    def test_the_request_says_nothing_about_the_user(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[tuple[Any, float]] = []
+
+        def urlopen(request: Any, timeout: float) -> io.BytesIO:
+            seen.append((request, timeout))
+            return io.BytesIO(b'{"tag_name": "v1.3.0"}')
+
+        monkeypatch.setattr(updater.urllib.request, "urlopen", urlopen)
+        assert updater._fetch_latest_release() == {"tag_name": "v1.3.0"}
+        [(request, timeout)] = seen
+        assert request.full_url == (
+            "https://api.github.com/repos/M7MDRAUF/YT_Downloader/releases/latest"
+        )
+        assert timeout == 5
+        assert request.data is None
+        assert dict(request.header_items()) == {
+            "User-agent": "YT-Downloader",
+            "Accept": "application/vnd.github+json",
+        }
 
 
 class TestSeverity:
