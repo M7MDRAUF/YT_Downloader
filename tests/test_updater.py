@@ -915,6 +915,19 @@ class TestPinnedDependencies:
             assert run_update(pip, state_path=state, now=now).outcome is Outcome.CURRENT
             assert pip.kinds() == kinds
 
+    def test_does_not_keep_asking_about_a_release_that_is_held_back(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        state = str(tmp_path / "s.json")
+        pip = self._new_pins_cannot_be_met()
+        pip.broken = {("yt-dlp", "2026.9.20")}
+        assert run_update(pip, state_path=state).outcome is Outcome.ROLLED_BACK
+        for kinds in (["check", "ask"], ["check"]):
+            pip.calls.clear()
+            run_update(pip, state_path=state)
+            assert pip.kinds() == kinds
+        assert pip.installed["yt-dlp"] == "2026.8.19"
+
     def test_a_skipped_update_is_offered_again_at_the_next_start(
         self, tmp_path: pathlib.Path
     ) -> None:
@@ -1193,6 +1206,20 @@ class TestInterruptedInstall:
         assert pip.installed == new
         assert pip.damaged == set()
 
+    def test_a_package_damaged_at_the_version_it_goes_back_to(self, tmp_path: pathlib.Path) -> None:
+        # Cut while pip was removing the old one. To pip that is "already
+        # satisfied", so it has to forget the package first.
+        state = str(tmp_path / "state.json")
+        pip = FakePip(
+            installed={"yt-dlp": "2026.8.19", "deno": "2.9.8"},
+            latest={"yt-dlp": "2026.8.19", "deno": "2.9.9"},
+        )
+        _cut_off(pip, state, damaged="deno")
+        pip.installed["deno"] = pip.latest["deno"] = "2.9.8"
+        assert run_update(pip, state_path=state).outcome is Outcome.CURRENT
+        assert pip.installed["deno"] == "2.9.8"
+        assert pip.damaged == set()
+
     @pytest.mark.parametrize("lost", ["yt-dlp", "deno", "pillow"])
     def test_a_package_that_is_gone_altogether_is_noticed(
         self, tmp_path: pathlib.Path, lost: str
@@ -1306,7 +1333,8 @@ class TestTheWayOutOfABrokenUpdate:
         state = str(tmp_path / "state.json")
         pip: FakePip = getattr(self, how)(state)
         pip.offline, pip.failing_pins = "", {"yt-dlp==2026.6.9"}
-        assert run_update(pip, state_path=state).outcome is Outcome.BROKEN  # nothing newer yet
+        for _start in range(2):  # nothing newer yet
+            assert run_update(pip, state_path=state).outcome is Outcome.BROKEN
         pip.latest["yt-dlp"] = "2026.8.20"
         assert run_update(pip, state_path=state).outcome is Outcome.UPDATED
         assert pip.installed["yt-dlp"] == "2026.8.20"
