@@ -827,9 +827,9 @@ class TestRetryFailed:
 
 # On Windows, Chrome and the browsers made from it let no other program read theirs.
 _WHERE_TO_SIGN_IN = (
-    "sign in to YouTube in Firefox, close Firefox"
+    "sign in to YouTube in Firefox, close it"
     if sys.platform == "win32"
-    else "sign in to YouTube in your browser, close your browser"
+    else "sign in to YouTube in your browser, close it"
 )
 
 

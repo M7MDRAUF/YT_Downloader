@@ -190,6 +190,13 @@ class TestEveryButtonCanBeSeen:
     NOTICE = "No YouTube sign-in was found in your browsers. " * 3
     WARNINGS = ("There are no Arabic subtitles", "The sponsor segments are there " * 5, "More")
 
+    @pytest.fixture(autouse=True)
+    def _large_screen(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Whatever this computer has. GitHub's have 1024x768: the window gets no
+        larger than that, and enlarged to 150% not everything fits."""
+        monkeypatch.setattr(gui.App, "winfo_screenwidth", lambda _self: 3840)
+        monkeypatch.setattr(gui.App, "winfo_screenheight", lambda _self: 2160)
+
     @pytest.fixture(params=[1.0, 1.5, 2.0], ids="scale-{}".format)
     def app(
         self,
@@ -297,15 +304,20 @@ def _picture(kind: str) -> bytes:
 
 
 class TestThumbnail:
+    @staticmethod
+    def _with_room(app: gui.App) -> gui.App:
+        app.maxsize(2000, 2000)  # or it gets no larger than the screen
+        app.geometry("900x1000")
+        app.update()
+        return app
+
     @pytest.mark.parametrize(
         ("kind", "shown"), [("JPEG", True), ("PNG", True), ("WEBP", True), ("GIF", False)]
     )
     def test_only_the_kinds_youtube_sends(
         self, make_app: Callable[[UpdateResult | None], gui.App], kind: str, shown: bool
     ) -> None:
-        app = make_app(None)
-        app.geometry("900x1000")
-        app.update()
+        app = self._with_room(make_app(None))
         app._display_thumbnail(_picture(kind), "Intro")
         app.update()
         assert bool(app.thumb_frame.winfo_manager()) is shown
@@ -313,9 +325,7 @@ class TestThumbnail:
     def test_it_is_below_the_buttons_and_left_out_without_room(
         self, make_app: Callable[[UpdateResult | None], gui.App]
     ) -> None:
-        app = make_app(None)
-        app.geometry("900x1000")
-        app.update()
+        app = self._with_room(make_app(None))
         app._display_thumbnail(_picture("PNG"), "Intro")
         app.update()
         assert app.thumb_frame.winfo_rooty() > app.btn.winfo_rooty() + app.btn.winfo_height()
@@ -515,6 +525,8 @@ class TestShortcutsOnAnyKeyboard:
     def test_a_real_key_does_it_exactly_once(self, app: gui.App) -> None:
         # Whatever layout this computer uses. Posted to this window alone; the
         # state of Ctrl is that of this thread.
+        if sys.platform != "win32":  # which mypy understands, unlike the mark above
+            pytest.skip("the messages of Windows")
         user32: Any = ctypes.WinDLL("user32")
         user32.PostMessageW.argtypes = [
             *(ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)

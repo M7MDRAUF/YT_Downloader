@@ -17,15 +17,31 @@ import os
 import pathlib
 import tkinter as tk
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 
 from tests.helpers import cookie_stores_locked, no_network
 
+_open_window = tk.Tk.__init__
+
+
+def _open_window_patiently(self: tk.Tk, *args: Any, **kwargs: Any) -> None:
+    """Once in some dozens of windows, the Tcl 8.6 of Python 3.13 and earlier says
+    on Windows that one of its own files is not there. The next time it is."""
+    for _ in range(3):
+        try:
+            return _open_window(self, *args, **kwargs)
+        except tk.TclError as exc:
+            if "Can't find a usable" not in str(exc):
+                raise
+    return _open_window(self, *args, **kwargs)
+
 
 def _why_tk_is_unusable() -> str | None:
     if not hasattr(tk.Tk, "mainloop"):
         return "tkinter is stubbed out: run gui_tests in their own pytest invocation"
+    tk.Tk.__init__ = _open_window_patiently  # type: ignore[method-assign]
     try:
         root = tk.Tk()
     except tk.TclError as exc:

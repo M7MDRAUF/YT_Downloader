@@ -373,7 +373,7 @@ class Video:
     automatic: dict[str, Route] = field(default_factory=dict)  # captions made by YouTube
     page_incomplete: bool = False  # what is around the video, which yt-dlp can do without
     is_live: bool = False
-    live_since: list[float] = field(default_factory=list)  # clear it to begin again
+    live_since: dict[str, float] = field(default_factory=dict)  # clear it to begin again
     live_routes: list[Route] = field(default_factory=list)
 
     def drop(self) -> None:
@@ -486,12 +486,13 @@ class Tube:
             self._serve(f"{base}/init.mp4", part, "video/mp4")
 
         def manifest() -> bytes:
-            times = video.live_since
-            times.append(time.monotonic())  # the first counts
-            end = 3 + int((times[-1] - times[0]) * _LIVE_SPEED)
-            lines = [*head, f"#EXT-X-TARGETDURATION:{pause}"]
-            lines.append(f"#EXT-X-MEDIA-SEQUENCE:{max(0, end - 40)}")
-            for n in range(max(0, end - 40), min(end, _LIVE_SEGMENTS)):
+            # Each begins when it is first asked for, and keeps all it had. ffmpeg
+            # opens the sound after the picture, and on a slow computer the second
+            # that a test waits for would have gone by.
+            now = time.monotonic()
+            end = 3 + int((now - video.live_since.setdefault(format_id, now)) * _LIVE_SPEED)
+            lines = [*head, f"#EXT-X-TARGETDURATION:{pause}", "#EXT-X-MEDIA-SEQUENCE:0"]
+            for n in range(min(end, _LIVE_SEGMENTS)):
                 lines += [f"#EXTINF:{pause}.0,", f"{n}.ts"]
             if end > 2 * _LIVE_SEGMENTS:
                 self.problems.append("nobody stopped the live stream")

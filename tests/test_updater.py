@@ -1898,14 +1898,24 @@ class TestSelfTest:
             [sys.executable, "-P", "-c", script], timeout=updater.SELF_TEST_TIMEOUT
         )
 
-    @pytest.mark.parametrize("variant", ["main", "tcl"])
+    @pytest.mark.parametrize(("variant", "player"), [("main", "tcl"), ("tcl", "main")])
     def test_a_player_variant_that_breaks_every_download_fails(
-        self, tmp_path: pathlib.Path, variant: str
+        self, tmp_path: pathlib.Path, variant: str, player: str
     ) -> None:
         # The original incident: 'main' was a valid name that built fine, and
-        # then raised KeyError for the one player yt-dlp wants as "tcl" (its
-        # signature timestamps have 8 digits, not 5). 'tcl' fails the other way.
-        result = self._run_with_variant(tmp_path, variant)
+        # then raised KeyError for the one player yt-dlp wanted as "tcl". yt-dlp
+        # has mended that since (2026.12.12), so the fault is put back here.
+        setup = (
+            "from yt_dlp.extractor.youtube import YoutubeIE\n"
+            "real = YoutubeIE._construct_player_url\n"
+            "def faulty(self, *args, **kwargs):\n"
+            "    asked = self._configuration_arg('player_js_variant', [''])[0]\n"
+            f"    if (asked, kwargs.get('variant')) == ({variant!r}, {player!r}):\n"
+            "        raise KeyError(asked)\n"
+            "    return real(self, *args, **kwargs)\n"
+            "YoutubeIE._construct_player_url = faulty\n"
+        )
+        result = self._run_with_variant(tmp_path, variant, setup)
         assert not result.ok
         assert f"KeyError: '{variant}'" in result.stderr
 
@@ -1939,10 +1949,11 @@ class TestSelfTest:
         # the app passes.
         setup = (
             "from yt_dlp.extractor.youtube import YoutubeIE\n"
-            "YoutubeIE._PLAYER_JS_VARIANT_MAP_STS_V8 = {'tcl_renamed': 'x'}\n"
-            "YoutubeIE._PLAYER_JS_VARIANT_MAP_STS_V5 = {'tv_renamed': 'x', 'main': 'y'}\n"
+            "def faulty(self, *args, **kwargs):\n"
+            "    raise KeyError('tv')\n"
+            "YoutubeIE._construct_player_url = faulty\n"
         )
-        result = self._run_with_variant(tmp_path, "recommended", setup)
+        result = self._run_with_variant(tmp_path, "actual", setup)
         assert not result.ok
         assert "KeyError: 'tv'" in result.stderr
 

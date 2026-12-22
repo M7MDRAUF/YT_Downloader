@@ -198,7 +198,7 @@ SIGN_IN_OPTION = "Use my browser's YouTube sign-in"
 _USABLE = "Firefox" if sys.platform == "win32" else "your browser"
 # Close it, because a running Firefox keeps the newest cookies in a file beside
 # the one that yt-dlp reads.
-HOW_TO_SIGN_IN = f"sign in to YouTube in {_USABLE}, close {_USABLE}"
+HOW_TO_SIGN_IN = f"sign in to YouTube in {_USABLE}, close it"
 
 _NO_SIGN_IN = (
     "No YouTube sign-in was found in your browsers, so this went on without one. If you need "

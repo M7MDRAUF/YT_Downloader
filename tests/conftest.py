@@ -27,6 +27,7 @@ def _install_tkinter_stub() -> None:
         "Frame",
         "Label",
         "Misc",
+        "Widget",
         "StringVar",
         "BooleanVar",
         "IntVar",
