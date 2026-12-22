@@ -236,7 +236,7 @@ class FakePip:
         return self.installed.get(canonical(name))
 
     def intact(self, name: str) -> bool:
-        return canonical(name) in self.installed and canonical(name) not in self.damaged
+        return canonical(name) not in self.damaged
 
     def forget(self, name: str) -> None:
         self.installed.pop(canonical(name), None)  # its files stay as they are
