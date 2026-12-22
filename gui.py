@@ -23,8 +23,9 @@ import sys
 import threading
 import time
 import tkinter as tk
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 from urllib.parse import urlparse
@@ -167,6 +168,8 @@ def _is_safe_url(url: str) -> bool:
 # Helpers
 # ---------------------------------------------------------------------------
 _HISTORY_KEYS = {"time", "title", "path", "status"}
+# "url" was added later: the entries of older versions lack it.
+_ALL_HISTORY_KEYS = {*_HISTORY_KEYS, "url"}
 
 
 def load_history() -> list[dict[str, str]]:
@@ -180,7 +183,7 @@ def load_history() -> list[dict[str, str]]:
                     if (
                         isinstance(entry, dict)  # pyright: ignore[reportUnnecessaryIsInstance]
                         and _HISTORY_KEYS <= entry.keys()  # pyright: ignore[reportUnknownArgumentType]
-                        and all(isinstance(entry[k], str) for k in _HISTORY_KEYS)
+                        and all(isinstance(entry.get(k, ""), str) for k in _ALL_HISTORY_KEYS)
                     ):
                         result.append(entry)  # pyright: ignore[reportUnknownArgumentType]
                 return result
@@ -214,6 +217,64 @@ def history_csv_rows(history: list[dict[str, str]]) -> list[list[str]]:
             ]
         )
     return rows
+
+
+# Failed videos of one playlist that get a line of their own in the history,
+# which has room for 50 lines in all.
+_MAX_FAILURES_LISTED = 10
+
+
+def history_lines(report: UrlReport) -> list[tuple[str, str, str]]:
+    """What the history says about *report*, oldest first: (title, status, url)."""
+    missing = [item for item in report.items if item.reason]
+    if len(report.items) == 1:
+        item = report.items[0]
+        title = f"Failed: {item.reason}" if missing else item.title
+        return [(title, "error" if missing else "success", report.url)]
+    lines = [
+        (f"{item.title}: {item.reason}", "error", item.url)
+        for item in missing[:_MAX_FAILURES_LISTED]
+    ]
+    if report.items:
+        failed = any(item.status is ItemStatus.FAILED for item in report.items)
+        counts = summarise([report]).splitlines()[0]
+        lines.append((f"{report.title}: {counts}", "error" if failed else "success", report.url))
+    return lines
+
+
+@dataclass(frozen=True)
+class _Job:
+    """One link to download."""
+
+    url: str
+    playlist: bool
+    # The line of the URL box to take out once this is done. Empty if that
+    # line stands for more than this, and has to stay.
+    line: str
+
+
+def _left_over(jobs: Sequence[_Job], reports: Sequence[UrlReport]) -> tuple[list[_Job], set[str]]:
+    """What to run on "Retry failed", and which lines may leave the URL box.
+
+    There is a report for every job, unless Cancel ended the run early.
+    """
+    retry: list[_Job] = []
+    keep: set[str] = {""}
+    for i, job in enumerate(jobs):
+        report = reports[i] if i < len(reports) else None
+        if report is None or report.cancelled:
+            keep.add(job.line)
+            if job.url != job.line:
+                retry.append(job)  # a video of a playlist: Download cannot start it alone
+        for item in report.items if report else ():
+            if item.status is not ItemStatus.FAILED:
+                continue
+            keep.add(job.line)
+            again = replace(job, line="") if report and report.cancelled else job
+            if job.playlist and item.url != job.url:
+                again = replace(again, url=item.url, playlist=False)
+            retry.append(again)
+    return retry, {job.line for job in jobs} - keep
 
 
 def startup_status(update_result: UpdateResult | None, ejs_status: str) -> tuple[str, str]:
@@ -337,6 +398,7 @@ class App(tk.Tk):
         self._thumb_photo: Any = None  # prevent GC of PhotoImage
 
         self._queue_total: int = 0
+        self._retry: list[_Job] = []  # what "Retry failed" would run
         self._progress_determinate: bool = False
         self._close_retries: int = 0
         self._child_procs: set[subprocess.Popen[bytes]] = set()
@@ -708,6 +770,20 @@ class App(tk.Tk):
             cursor="hand2",
             bd=0,
             command=self._open_folder,
+        )
+
+        self.retry_btn = tk.Button(
+            btn_row,
+            text="Retry failed",
+            bg=BG_CARD,
+            fg=TXT_WARN,
+            activebackground=BORDER,
+            activeforeground=TXT_WARN,
+            relief="flat",
+            font=FONT_BTN,
+            cursor="hand2",
+            bd=0,
+            command=self._retry_failed,
         )
 
         self.copy_title_btn = tk.Button(
@@ -1143,6 +1219,16 @@ class App(tk.Tk):
             )
             return
 
+        playlist = self.playlist_var.get()
+        self._start([_Job(url, playlist, url) for url in urls])
+
+    def _retry_failed(self) -> None:
+        # With the settings as they are now: the folder may have been the reason.
+        self._start(self._retry)
+
+    def _start(self, jobs: list[_Job]) -> None:
+        if self._download_active or not jobs:
+            return
         # ffmpeg is required for video formats (merge video+audio streams)
         # and for audio extraction (FFmpegExtractAudio postprocessor)
         if not has_ffmpeg():
@@ -1156,7 +1242,7 @@ class App(tk.Tk):
         self._download_active = True
         self._cancel_event.clear()
 
-        self._queue_total = len(urls)
+        self._queue_total = len(jobs)
         self._progress_determinate = False
 
         self._save_current_config()
@@ -1168,43 +1254,47 @@ class App(tk.Tk):
             format_preset=_KEY_BY_LABEL.get(self.format_var.get(), "best"),
             subtitles=self.sub_var.get(),
             sponsorblock=self.sponsor_var.get(),
-            playlist=self.playlist_var.get(),
             prefer_direct_formats=self.prefer_direct_var.get(),
         )
 
         # UI state
         self.btn.configure(state="disabled", bg="#444455")
-        self.open_btn.pack_forget()
-        self.copy_title_btn.pack_forget()
+        for button in (self.retry_btn, self.open_btn, self.copy_title_btn):
+            button.pack_forget()
         self.cancel_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
         self.progress.configure(mode="indeterminate", value=0)
         self.progress.start(10)
         self._show_speed_eta()
         self._set_status("Starting download\u2026", "loading")
 
-        threading.Thread(target=self._download_thread, args=(urls, options), daemon=True).start()
+        threading.Thread(target=self._download_thread, args=(jobs, options), daemon=True).start()
 
     def _cancel_download(self) -> None:
         self._cancel_event.set()
         self._set_status("Cancelling\u2026", "idle")
 
-    def _download_thread(self, urls: list[str], options: DownloadOptions) -> None:
+    def _download_thread(self, jobs: list[_Job], options: DownloadOptions) -> None:
         reports: list[UrlReport] = []
         try:
             # Track ffmpeg subprocesses so we can terminate them on window close.
             with _track_child_processes(self._child_procs, self._procs_lock):
-                for i, url in enumerate(urls, 1):
-                    position = f" \u2014 URL {i} / {len(urls)}" if len(urls) > 1 else ""
+                for i, job in enumerate(jobs, 1):
+                    position = f" \u2014 URL {i} / {len(jobs)}" if len(jobs) > 1 else ""
                     self._safe_after(0, self._reset_progress_for_url)
                     self._safe_after(
                         0, self._set_status, f"Fetching info{position}\u2026", "loading"
                     )
-                    report = download_url(url, options, _WindowEvents(self, i), self._cancel_event)
+                    report = download_url(
+                        job.url,
+                        replace(options, playlist=job.playlist),
+                        _WindowEvents(self, i),
+                        self._cancel_event,
+                    )
                     reports.append(report)
                     self._safe_after(0, self._add_report, report, options.output_dir)
                     if report.cancelled:
                         break
-            self._safe_after(0, self._on_finished, reports)
+            self._safe_after(0, self._on_finished, jobs, reports)
         except Exception as exc:
             # download_url() never raises, so this is a bug. Show it: under
             # pythonw there is no console to print a traceback to.
@@ -1230,22 +1320,17 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     def _add_report(self, report: UrlReport, path: str) -> None:
         """Put what came of one URL into the history."""
-        if not report.items:
-            return
-        failed = any(item.status is ItemStatus.FAILED for item in report.items)
-        if len(report.items) == 1:
-            title = f"Failed: {report.items[0].reason}" if failed else report.title
-        else:
-            title = f"{report.title}: {summarise([report]).splitlines()[0]}"
-        self._add_history(title, path, "error" if failed else "success")
+        for title, status, url in history_lines(report):
+            self._add_history(title, path, status, url)
 
-    def _add_history(self, title: str, path: str, status: str) -> None:
+    def _add_history(self, title: str, path: str, status: str, url: str) -> None:
         self._history.append(
             {
                 "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "title": title,
                 "path": path,
                 "status": status,
+                "url": url,
             }
         )
         if len(self._history) > 50:
@@ -1272,7 +1357,7 @@ class App(tk.Tk):
         self.cancel_btn.pack_forget()
         self._hide_speed_eta()
 
-    def _on_finished(self, reports: list[UrlReport]) -> None:
+    def _on_finished(self, jobs: list[_Job], reports: list[UrlReport]) -> None:
         """Say how the run went: every URL is done, or Cancel ended it."""
         items = [item for report in reports for item in report.items]
         on_disk = [i for i in items if i.status in (ItemStatus.SAVED, ItemStatus.PRESENT)]
@@ -1280,10 +1365,14 @@ class App(tk.Tk):
         clean = not cancelled and all(item.status is not ItemStatus.FAILED for item in items)
 
         self._hide_thumbnail()
+        self._retry, done = _left_over(jobs, reports)
+        self._take_out_urls(done)
+        shown = [self.retry_btn] if self._retry else []
         if on_disk:
             self._last_title = on_disk[-1].title
-            self.open_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
-            self.copy_title_btn.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
+            shown += [self.open_btn, self.copy_title_btn]
+        for button in shown:
+            button.pack(side="left", padx=(10, 0), ipadx=20, ipady=10)
         value = 0 if not on_disk else 100 if clean else 50
         self.progress.configure(mode="determinate", value=value)
 
@@ -1292,10 +1381,17 @@ class App(tk.Tk):
             self._set_status(message, "idle")
         elif on_disk and clean:
             self._set_status(message, "success")
-            self.url_text.delete("1.0", "end")
             self.url_text.focus_set()
         else:
             self._set_status(message if on_disk else f"\u274c  {message}", "error")
+
+    def _take_out_urls(self, done: set[str]) -> None:
+        """Take *done* out of the URL box. More may have been typed meanwhile."""
+        lines = self.url_text.get("1.0", "end").splitlines()
+        left = [line for line in lines if line.strip() not in done]
+        if len(left) < len(lines):
+            self.url_text.delete("1.0", "end")
+            self.url_text.insert("1.0", "\n".join(left).strip())
 
     def _on_error(self, msg: str) -> None:
         self.progress.configure(mode="determinate", value=0)

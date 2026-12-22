@@ -1,9 +1,10 @@
 """Run a whole download the way a user does, and report what they would see.
 
-``run_gui`` types links into the window and presses Download. ``run_cli`` runs
-the command. Both return what is on disk and what the user was told, and
-nothing about how the app got there, so the tests written against them survive
-moving code between modules. This file is the only one that knows private
+``run_gui`` types links into the window and presses Download, ``open_window``
+keeps the window for more than that, and ``run_cli`` runs the command. They
+return what is on disk and what the user was told, and nothing about how the
+app got there, so the tests written against them survive moving code between
+modules. This file is the only one that knows private
 names: when the app's internals move, change it here and not in the tests.
 
 Pair these with the ``tube`` fixture (see ``tests/media.py``).
@@ -52,7 +53,8 @@ class GuiRun(Run):
     status: str  # the final status line
     state: str  # and its colour: "success", "error", "warn" or "idle"
     history: list[dict[str, str]]  # entries added by this run, oldest first
-    urls_left: list[str]  # still in the URL box, so one press retries them
+    urls_left: list[str]  # still in the URL box, so one press starts them again
+    can_retry: bool  # "Retry failed" is on offer
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,7 @@ class _HeadlessApp(gui.App):
         self._last_title = ""
         self._thumb_photo = None
         self._queue_total = 0
+        self._retry = []
         self._progress_determinate = False
         self._close_retries = 0
         self._child_procs = set()
@@ -189,6 +192,7 @@ class _HeadlessApp(gui.App):
             "hist_list",
             "open_btn",
             "progress",
+            "retry_btn",
             "speed_eta_frame",
             "speed_lbl",
             "status_lbl",
@@ -214,7 +218,70 @@ class _HeadlessApp(gui.App):
             self.on_history()
 
 
-def run_gui(
+def _is_shown(button: Any) -> bool:
+    calls = [name for name, _args, _kwargs in button.method_calls if name.startswith("pack")]
+    return calls[-1:] == ["pack"]
+
+
+class Window:
+    """The open window. ``open_window`` makes one."""
+
+    def __init__(self, app: _HeadlessApp, output_dir: pathlib.Path) -> None:
+        self._app = app
+        self._output_dir = output_dir
+
+    def type(self, text: str) -> None:
+        """Add a line to the URL box, at any moment."""
+        self._app.url_text.text += f"\n{text}"
+
+    def set_folder(self, folder: pathlib.Path) -> None:
+        self._app.dir_var.set(str(folder))
+        self._output_dir = folder
+
+    def download(self, **moments: Any) -> GuiRun:
+        """Press Download and wait until it is done. See ``run_gui``."""
+        return self._press(self._app._start_download, **moments)
+
+    def retry(self, **moments: Any) -> GuiRun:
+        """The same for "Retry failed"."""
+        if not _is_shown(self._app.retry_btn):
+            raise HarnessError("there is no retry button to press")
+        return self._press(self._app._retry_failed, **moments)
+
+    def _press(
+        self,
+        button: Callable[[], None],
+        *,
+        cancel: Cancel | None = None,
+        on_history: Callable[[], object] | None = None,
+    ) -> GuiRun:
+        app = self._app
+        app.said.clear()
+        app.on_history = on_history
+        before = len(app._history)
+        connected = cancel._connected_to(app._cancel_download) if cancel else None
+        with connected or contextlib.nullcontext():
+            button()
+        if not app.said:
+            raise HarnessError("the app refused to start the download")
+        if app._download_active:
+            raise HarnessError("the worker ended without giving the window back")
+        status, state = app.said[-1]
+        history = app._history[before:]
+        return GuiRun(
+            files=_files_below(self._output_dir),
+            ok=state == "success",
+            text="\n".join([status, *(entry["title"] for entry in history)]),
+            status=status,
+            state=state,
+            history=history,
+            urls_left=app._get_urls(),
+            can_retry=_is_shown(app.retry_btn),
+        )
+
+
+@contextlib.contextmanager
+def open_window(
     urls: str | Sequence[str],
     output_dir: pathlib.Path,
     *,
@@ -223,14 +290,8 @@ def run_gui(
     sponsorblock: bool = False,
     playlist: bool = False,
     prefer_direct_formats: bool = False,
-    cancel: Cancel | None = None,
-    on_history: Callable[[], object] | None = None,
-) -> GuiRun:
-    """Put *urls* in the window, press Download and wait until it is done.
-
-    *on_history* is called after every entry added to the history, which is
-    the moment between one URL of a queue and the next.
-    """
+) -> Iterator[Window]:
+    """Open the window with *urls* in the box and the options set."""
     options = {
         "format_preset": format_preset,
         "subtitles": subtitles,
@@ -239,7 +300,6 @@ def run_gui(
         "prefer_direct_formats": prefer_direct_formats,
     }
     app = _HeadlessApp([urls] if isinstance(urls, str) else urls, output_dir, options)
-    app.on_history = on_history
     # Only gui's own view of the module: the server and yt-dlp need real threads.
     inline = types.SimpleNamespace(**{**vars(threading), "Thread": _InlineThread})
     with (
@@ -248,24 +308,26 @@ def run_gui(
         mock.patch.object(gui, "HISTORY_FILE", os.path.join(user_data, "history.json")),
         mock.patch.object(gui, "has_ffmpeg", return_value=True),
         mock.patch.object(gui, "threading", inline),
-        cancel._connected_to(app._cancel_download) if cancel else contextlib.nullcontext(),
     ):
-        app._start_download()
-    if not app.said:
-        raise HarnessError("the app refused to start the download")
-    if app._download_active:
-        raise HarnessError("the worker ended without giving the window back")
-    status, state = app.said[-1]
-    history = list(app._history)
-    return GuiRun(
-        files=_files_below(output_dir),
-        ok=state == "success",
-        text="\n".join([status, *(entry["title"] for entry in history)]),
-        status=status,
-        state=state,
-        history=history,
-        urls_left=app._get_urls(),
-    )
+        yield Window(app, output_dir)
+
+
+def run_gui(
+    urls: str | Sequence[str],
+    output_dir: pathlib.Path,
+    *,
+    cancel: Cancel | None = None,
+    on_history: Callable[[], object] | None = None,
+    **options: Any,
+) -> GuiRun:
+    """Put *urls* in the window, press Download and wait until it is done.
+
+    *on_history* is called after every entry added to the history, which is
+    the moment between one URL of a queue and the next. For the other options
+    see ``open_window``.
+    """
+    with open_window(urls, output_dir, **options) as window:
+        return window.download(cancel=cancel, on_history=on_history)
 
 
 # ---------------------------------------------------------------------------

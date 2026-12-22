@@ -15,7 +15,7 @@ from collections.abc import Iterator
 import pytest
 
 import download
-from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, run_cli, run_gui
+from tests.journeys import FRONT_ENDS, Cancel, FrontEnd, GuiRun, open_window, run_cli, run_gui
 from tests.media import (
     PRIVATE,
     REMOVED,
@@ -313,10 +313,212 @@ class TestStatusLine:
         assert run.state == "error"
         assert "private" in run.status.lower()
 
+    def test_it_counts_the_rest(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [
+            tube.video("One", progressive("first")),
+            tube.video("Two", unavailable=REMOVED),
+            tube.video("Three", progressive("third")),
+        ]
+        videos[2].media[0].status = 403
+        run = run_gui(tube.playlist("Course", videos).url, out, playlist=True)
+        assert run.status.startswith("Saved 1 \u00b7 unavailable 1 \u00b7 failed 1")
+        assert run.state == "error"
+
+    def test_a_deleted_video_alone_is_no_failure(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [
+            tube.video("One", progressive("first")),
+            tube.video("Two", unavailable=REMOVED),
+        ]
+        url = tube.playlist("Course", videos).url
+        run = run_gui(url, out, playlist=True)
+        assert run.ok, run.text
+        assert run.status == "Saved 1 \u00b7 unavailable 1"
+        assert (run.urls_left, run.can_retry) == ([], False)
+        assert run_cli([url, "--playlist"], out).exit_code == 0
+
+    def test_it_tells_what_was_there_already(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        run_gui(video.url, out)
+        run = run_gui(video.url, out)
+        assert run.ok, run.text
+        assert run.status == "Already there \u2014 Intro"
+
+    def test_a_folder_that_cannot_be_made(self, tube: Tube, tmp_path: pathlib.Path) -> None:
+        in_the_way = tmp_path / "file"
+        in_the_way.touch()
+        video = tube.video("Intro", progressive("first"))
+        with open_window([video.url, video.url], in_the_way / "videos") as window:
+            run = window.download()
+            assert run.state == "error"
+            assert "Failed 2" in run.status
+            assert "Cannot create folder" in run.status
+            window.set_folder(tmp_path / "elsewhere")
+            assert window.retry().ok
+
     def test_control_it_names_the_video_that_was_saved(self, tube: Tube, out: pathlib.Path) -> None:
         run = run_gui(tube.video("Intro", progressive("first")).url, out)
         assert run.state == "success"
         assert "Intro" in run.status
+
+
+class TestRetryFailed:
+    def test_it_runs_only_what_failed(self, tube: Tube, out: pathlib.Path) -> None:
+        good = tube.video("One", progressive("first"))
+        bad = tube.video("Two", progressive("second"))
+        bad.media[0].status = 403
+        with open_window([good.url, bad.url], out) as window:
+            run = window.download()
+            assert run.state == "error"
+            assert run.can_retry
+            assert run.urls_left == [bad.url]
+            bad.media[0].status = 200
+            run = window.retry()
+        assert run.ok, run.text
+        assert not run.can_retry
+        assert run.urls_left == []
+        assert tube.names(run.files) == ["first", "second"]
+        assert tube.extracted == [good.id, bad.id, bad.id]
+
+    def test_of_a_playlist_it_runs_the_videos_that_failed(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(4)]
+        for broken in (videos[1], videos[3]):
+            broken.media[0].status = 403
+        listing = tube.playlist("Course", videos)
+        with open_window(listing.url, out, playlist=True) as window:
+            assert window.download().urls_left == [listing.url]
+            videos[1].media[0].status = 200
+            run = window.retry()
+            # One is still missing, so the playlist is not done.
+            assert run.urls_left == [listing.url]
+            assert run.can_retry
+            videos[3].media[0].status = 200
+            run = window.retry()
+        assert run.ok, run.text
+        assert run.urls_left == []
+        assert len(run.files) == 4
+        assert tube.extracted[4:] == [videos[1].id, videos[3].id, videos[3].id]
+
+    def test_a_playlist_that_was_cancelled_stays_to_be_finished(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(3)]
+        videos[0].media[0].status = 403
+        listing, cancel = tube.playlist("Course", videos), Cancel()
+        videos[1].page.hold(cancel)
+        with open_window(listing.url, out, playlist=True) as window:
+            assert window.download(cancel=cancel).can_retry
+            videos[0].media[0].status = 200
+            run = window.retry()
+        assert tube.names(run.files) == ["lesson-0"]
+        assert run.urls_left == [listing.url]
+
+    def test_a_retry_that_was_cancelled_can_be_repeated(
+        self, tube: Tube, out: pathlib.Path
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(3)]
+        for broken in videos[:2]:
+            broken.media[0].status = 403
+        with open_window(tube.playlist("Course", videos).url, out, playlist=True) as window:
+            window.download()
+            for broken in videos[:2]:
+                broken.media[0].status = 200
+            cancel = Cancel()
+            videos[0].page.hold(cancel)
+            assert window.retry(cancel=cancel).can_retry
+            run = window.retry()
+        assert run.ok, run.text
+        assert run.urls_left == []
+        assert len(run.files) == 3
+
+    def test_a_playlist_that_could_not_be_read_is_run_as_one(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        videos = [tube.video(f"Lesson {n}", progressive(f"lesson-{n}")) for n in range(2)]
+        listing = tube.playlist("Course", videos)
+        with open_window(listing.url, out, playlist=True) as window:
+            with monkeypatch.context() as patch:
+                patch.setattr(tube, "listings", {})
+                assert window.download().can_retry
+            assert len(window.retry().files) == 2
+
+
+class TestUrlBox:
+    def test_what_is_typed_during_a_download_stays(self, tube: Tube, out: pathlib.Path) -> None:
+        first = tube.video("One", progressive("first"))
+        later = tube.video("Two", progressive("second"))
+        with open_window(first.url, out) as window:
+            run = window.download(on_history=lambda: window.type(later.url))
+            assert run.ok, run.text
+            assert run.urls_left == [later.url]
+
+    def test_after_a_cancel_only_the_rest_is_left(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [tube.video(f"Clip {n}", progressive(f"clip-{n}")) for n in range(3)]
+        cancel = Cancel()
+        videos[1].page.hold(cancel)
+        run = run_gui([video.url for video in videos], out, cancel=cancel)
+        assert run.urls_left == [videos[1].url, videos[2].url]
+        assert not run.can_retry  # Download does the same
+
+
+class TestHistory:
+    def test_it_keeps_the_link(self, tube: Tube, out: pathlib.Path) -> None:
+        videos = [
+            tube.video("One", progressive("first")),
+            tube.video("Two", unavailable=REMOVED),
+        ]
+        listing = tube.playlist("Course", videos)
+        history = run_gui([videos[0].url, listing.url], out, playlist=True).history
+        assert [(entry["status"], entry["url"]) for entry in history] == [
+            ("success", videos[0].url),
+            # The video that is missing, with its reason, and then the list.
+            ("error", videos[1].url),
+            ("success", listing.url),
+        ]
+        assert history[0]["title"] == "One"
+        assert "removed by the uploader" in history[1]["title"]
+        assert history[2]["title"] == "Course: Already there 1 \u00b7 unavailable 1"
+
+
+class TestTheWordCancelled:
+    """It used to end the queue when it stood in an error message."""
+
+    def test_in_an_error_it_does_not_stop_the_queue(self, tube: Tube, out: pathlib.Path) -> None:
+        bad = tube.video("One", unavailable="This event was Cancelled by the organiser")
+        good = tube.video("Two", progressive("second"))
+        run = run_gui([bad.url, good.url], out)
+        assert tube.names(run.files) == ["second"]
+        assert run.state == "error"
+        assert run.status.startswith("Saved 1 \u00b7 failed 1")
+
+    def test_nor_is_such_an_error_a_cancel(self, tube: Tube, out: pathlib.Path) -> None:
+        bad = tube.video("One", unavailable="This event was Cancelled by the organiser")
+        run = run_gui(bad.url, out)
+        assert run.state == "error"
+        assert "by the organiser" in run.status
+
+
+class TestTheCommand:
+    def test_a_failure_is_exit_code_1_and_no_traceback(self, tube: Tube, out: pathlib.Path) -> None:
+        video = tube.video("Intro", progressive("first"))
+        video.media[0].status = 403
+        run = run_cli([video.url], out)
+        assert run.exit_code == 1
+        assert "403" in run.text
+        assert "Traceback" not in run.text
+
+    def test_nor_for_an_error_yt_dlp_did_not_expect(
+        self, tube: Tube, out: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def crash(*_args: object) -> None:
+            raise RuntimeError("yt-dlp has a bug")
+
+        monkeypatch.setattr("tests.media.YoutubeIE._real_extract", crash)
+        run = run_cli([tube.video("Intro", progressive("first")).url], out)
+        assert run.exit_code == 1
+        assert "yt-dlp has a bug" in run.text
+        assert "Traceback" not in run.text
 
 
 # ---------------------------------------------------------------------------

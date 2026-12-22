@@ -13,7 +13,8 @@ import config
 import download
 import gui  # imported after conftest installs the tkinter stub
 import launcher
-from gui import history_csv_rows
+from engine import ItemResult, ItemStatus, UrlReport
+from gui import history_csv_rows, history_lines
 from updater import Outcome, UpdateResult
 
 
@@ -99,6 +100,14 @@ class TestLoadHistory:
             result = gui.load_history()
         assert len(result) == 1
 
+    def test_entries_of_older_versions_have_no_url(self, tmp_path: pathlib.Path) -> None:
+        old = {"time": "2024-01-01", "title": "Old", "path": "/tmp", "status": "success"}
+        new = {**old, "title": "New", "url": "https://youtu.be/x"}
+        path = tmp_path / "hist.json"
+        path.write_text(json.dumps([old, new, {**old, "url": 5}]), encoding="utf-8")
+        with mock.patch.object(gui, "HISTORY_FILE", str(path)):
+            assert gui.load_history() == [old, new]
+
     def test_survives_corrupt_file(self, tmp_path: pathlib.Path) -> None:
         path = str(tmp_path / "hist.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -160,6 +169,28 @@ class TestHistoryCsvRows:
     def test_missing_status_defaults_to_success(self) -> None:
         rows = history_csv_rows([{"time": "T", "title": "V", "path": "/d"}])
         assert rows[1][3] == "success"
+
+
+class TestHistoryLines:
+    @staticmethod
+    def _failures(count: int) -> list[ItemResult]:
+        return [
+            ItemResult(ItemStatus.FAILED, f"Lesson {n}", f"u{n}", reason="No connection")
+            for n in range(count)
+        ]
+
+    def test_one_that_failed(self) -> None:
+        report = UrlReport("url", "url", tuple(self._failures(1)))
+        assert history_lines(report) == [("Failed: No connection", "error", "url")]
+
+    def test_a_cancel_before_the_first_video(self) -> None:
+        assert history_lines(UrlReport("url", "Course", (), cancelled=True)) == []
+
+    def test_many_failures_do_not_push_everything_else_out(self) -> None:
+        lines = history_lines(UrlReport("url", "Course", tuple(self._failures(60))))
+        assert len(lines) == 11
+        assert lines[0] == ("Lesson 0: No connection", "error", "u0")
+        assert lines[-1] == ("Course: Failed 60", "error", "url")
 
 
 class TestTrackChildProcesses:

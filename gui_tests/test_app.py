@@ -9,8 +9,9 @@ import config
 import gui
 import launcher
 import updater
+from engine import ItemResult, ItemStatus, UrlReport
 from gui_tests.helpers import find_widget
-from theme import TXT_MUTED, TXT_SUCCESS, TXT_WARN
+from theme import TXT_ERROR, TXT_MUTED, TXT_SUCCESS, TXT_WARN
 from updater import Outcome, UpdateResult
 
 CHECKBOX = "Update yt-dlp & dependencies at startup"
@@ -84,6 +85,43 @@ class TestAutoUpdateCheckbox:
     ) -> None:
         config.save_config({**config.load_config(), "auto_update": False})
         assert make_app(None).auto_update_var.get() is False
+
+
+class TestAfterADownload:
+    GOOD = "https://youtu.be/good"
+    BAD = "https://youtu.be/bad"
+
+    @pytest.fixture
+    def app(self, make_app: Callable[[UpdateResult | None], gui.App]) -> gui.App:
+        app = make_app(None)
+        app.url_text.insert("1.0", f"{self.GOOD}\n{self.BAD}\n\nhttps://youtu.be/later")
+        reports = [
+            UrlReport(self.GOOD, "One", (ItemResult(ItemStatus.SAVED, "One", self.GOOD),)),
+            UrlReport(
+                self.BAD, "Two", (ItemResult(ItemStatus.FAILED, "Two", self.BAD, reason="Lost"),)
+            ),
+        ]
+        jobs = [gui._Job(report.url, False, report.url) for report in reports]
+        app._on_finished(jobs, reports)
+        app.update()
+        return app
+
+    def test_only_the_finished_link_leaves_the_box(self, app: gui.App) -> None:
+        assert app._get_urls() == [self.BAD, "https://youtu.be/later"]
+
+    def test_the_retry_button_runs_the_failed_one(
+        self, app: gui.App, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started: list[list[gui._Job]] = []
+        monkeypatch.setattr(app, "_start", started.append)
+        button = find_widget(app, tk.Button, "Retry failed")
+        assert button.winfo_manager() == "pack"
+        button.invoke()
+        assert [[job.url for job in jobs] for jobs in started] == [[self.BAD]]
+
+    def test_the_result_is_on_the_status_line(self, app: gui.App) -> None:
+        assert app.status_var.get() == "Saved 1 \u00b7 failed 1\nLost"
+        assert str(app.status_lbl.cget("fg")) == TXT_ERROR
 
 
 class TestLauncherHandsOverToTheWindow:
